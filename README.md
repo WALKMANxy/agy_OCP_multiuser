@@ -73,7 +73,18 @@ Currently supported on Windows with WSL2 only.
 
 ---
 
-## Using Locally in OpenCode 2
+## Installation
+
+### Option A: Quick Install from npm (OpenCode CLI)
+
+```bash
+opencode plugin add agy-opencode-multiuser
+opencode service restart
+```
+
+You can also install directly from GitHub (`opencode plugin add github:WALKMANxy/agy_OCP_multiuser`).
+
+### Option B: Local Checkout (`opencode.jsonc`)
 
 Clone the repository, install dependencies, and build:
 

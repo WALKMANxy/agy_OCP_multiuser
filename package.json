@@ -35,6 +35,7 @@
   ],
   "scripts": {
     "build": "vite build",
+    "prepublishOnly": "npm run typecheck && npm run build",
     "test": "bun test",
     "typecheck": "tsc --noEmit"
   },
