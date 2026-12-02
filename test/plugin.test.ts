@@ -336,6 +336,19 @@ describe("resolveAgyBinary & missing binary handling", () => {
     }
   })
 
+  test.skipIf(process.platform !== "win32")("finds Windows agy.exe under LOCALAPPDATA\\agy\\bin when not on PATH", () => {
+    const tmpLocalAppData = fs.mkdtempSync(path.join(os.tmpdir(), "agy-localappdata-test-"))
+    try {
+      const binDir = path.join(tmpLocalAppData, "agy", "bin")
+      fs.mkdirSync(binDir, { recursive: true })
+      const fakeBin = path.join(binDir, "agy.exe")
+      fs.writeFileSync(fakeBin, "")
+      expect(resolveAgyBinary({ PATH: "", LOCALAPPDATA: tmpLocalAppData, HOME: tmpLocalAppData })).toBe(fakeBin)
+    } finally {
+      fs.rmSync(tmpLocalAppData, { recursive: true, force: true })
+    }
+  })
+
   test("discoverAcpModels throws AgyNotFoundError on missing binary", async () => {
     await expect(
       discoverAcpModels("/tmp", { binaryPath: "/nonexistent/path/agy-missing-bin" }),

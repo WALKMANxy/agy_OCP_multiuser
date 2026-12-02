@@ -33,7 +33,7 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
   if (override) return override
 
   const candidates = process.platform === "win32" ? ["agy.exe", "agy.cmd", "agy"] : ["agy"]
-  const pathDirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean)
+  const pathDirs = (env.PATH ?? env.Path ?? "").split(path.delimiter).filter(Boolean)
   for (const dir of pathDirs) {
     for (const name of candidates) {
       const candidate = path.join(dir, name)
@@ -46,7 +46,10 @@ export function resolveAgyBinary(env: NodeJS.ProcessEnv = process.env): string {
     process.platform === "win32"
       ? [
           ...(env.LOCALAPPDATA
-            ? [path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe")]
+            ? [
+                path.join(env.LOCALAPPDATA, "agy", "bin", "agy.exe"),
+                path.join(env.LOCALAPPDATA, "Programs", "Antigravity", "bin", "agy.exe"),
+              ]
             : []),
           ...(home ? [path.join(home, ".local", "bin", "agy.exe")] : []),
         ]
