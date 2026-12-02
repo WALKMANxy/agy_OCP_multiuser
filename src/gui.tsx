@@ -18,7 +18,13 @@ import {
   type ComposerPillTone,
   type ComposerPillView,
 } from "@opencode/plugin/gui"
-import { AcpRpc, type AcpMode, type AcpSessionState } from "./rpc.js"
+import {
+  AcpRpc,
+  type AcpMode,
+  type AcpQuotaBucket,
+  type AcpSessionState,
+  type AcpUsageSummary,
+} from "./rpc.js"
 
 const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
@@ -54,6 +60,58 @@ function fmtErr(e: unknown): string {
   } catch {
     return String(e)
   }
+}
+
+function fmtBucketWindow(window: string, fallback: string): string {
+  if (window === "5h") return "5-hour"
+  if (window === "weekly") return "Weekly"
+  return fallback
+}
+
+function fmtResetLabel(resetTime: string | null, nowMs: number): string {
+  if (!resetTime) return ""
+  const target = Date.parse(resetTime)
+  if (!Number.isFinite(target)) return ""
+  const diffMs = target - nowMs
+  const d = new Date(target)
+  const sameDay =
+    d.getFullYear() === new Date(nowMs).getFullYear() &&
+    d.getMonth() === new Date(nowMs).getMonth() &&
+    d.getDate() === new Date(nowMs).getDate()
+  const clock = sameDay
+    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+    : d.toLocaleDateString([], { month: "short", day: "numeric" }) +
+      " " +
+      d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+
+  if (diffMs <= 0) return `resets ${clock}`
+  const totalMins = Math.max(1, Math.round(diffMs / 60_000))
+  const days = Math.floor(totalMins / (60 * 24))
+  const hours = Math.floor((totalMins % (60 * 24)) / 60)
+  const mins = totalMins % 60
+  const rel =
+    days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${mins}m` : `${mins}m`
+  return `resets ${clock} (${rel})`
+}
+
+function quotaBarTone(fraction: number): "ok" | "warn" | "low" {
+  if (fraction <= 0.15) return "low"
+  if (fraction <= 0.4) return "warn"
+  return "ok"
+}
+
+function fmtUsageToastBody(summary: AcpUsageSummary, nowMs: number): string {
+  if (summary.error) return summary.error
+  return summary.groups
+    .map((g) => {
+      const parts = g.buckets.map((b: AcpQuotaBucket) => {
+        const pct = Math.round(b.remainingFraction * 100)
+        const reset = fmtResetLabel(b.resetTime, nowMs)
+        return `${fmtBucketWindow(b.window, b.name)} ${pct}%${reset ? ` (${reset})` : ""}`
+      })
+      return `${g.name}: ${parts.join(" · ")}`
+    })
+    .join("\n")
 }
 
 const css = `
@@ -315,6 +373,106 @@ const css = `
   min-width: 0;
   justify-content: center;
 }
+
+.agy-usage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 9px;
+  border-radius: 7px;
+  background: var(--v2-background-bg-base, #161616);
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+}
+
+.agy-usage-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+  background: transparent;
+  color: var(--v2-text-text-muted, #aeaeae);
+  font-family: inherit;
+  font-size: 11px;
+  line-height: 15px;
+  cursor: pointer;
+}
+.agy-usage-refresh:hover:not(:disabled) {
+  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
+  color: var(--v2-text-text-base, #fafafa);
+}
+.agy-usage-refresh:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.agy-usage-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.agy-usage-group + .agy-usage-group {
+  padding-top: 7px;
+  border-top: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+}
+
+.agy-usage-group-title {
+  font-size: 11.5px;
+  font-weight: 540;
+  line-height: 15px;
+  color: var(--v2-text-text-base, #fafafa);
+}
+
+.agy-usage-bucket {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.agy-usage-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 15px;
+}
+
+.agy-usage-label {
+  color: var(--v2-text-text-muted, #aeaeae);
+  white-space: nowrap;
+}
+.agy-usage-pct {
+  font-weight: 560;
+  color: var(--v2-text-text-base, #fafafa);
+  margin-left: 5px;
+}
+.agy-usage-reset {
+  font-size: 11px;
+  color: var(--v2-text-text-faint, #888888);
+  text-align: right;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.agy-usage-track {
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--v2-background-bg-layer-02, #2e2e2e);
+  overflow: hidden;
+}
+
+.agy-usage-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 160ms ease;
+}
+.agy-usage-fill[data-tone="ok"] { background: var(--v2-state-fg-success, #4ade80); }
+.agy-usage-fill[data-tone="warn"] { background: var(--v2-state-fg-warning, #f59e0b); }
+.agy-usage-fill[data-tone="low"] { background: var(--v2-state-fg-danger, #f87171); }
 `
 
 interface RpcCallOptions {
@@ -341,6 +499,10 @@ interface AcpRpcClient {
     input: Record<string, never>,
     options?: RpcCallOptions,
   ): Promise<{ readonly modelCount: number }>
+  getUsage(
+    input: { readonly force?: boolean },
+    options?: RpcCallOptions,
+  ): Promise<AcpUsageSummary>
 }
 
 export default Plugin.define({
@@ -521,6 +683,8 @@ export default Plugin.define({
       const [modeSaving, setModeSaving] = createSignal<AcpMode | null>(null)
       const [codeModeSaving, setCodeModeSaving] = createSignal(false)
       const [reloading, setReloading] = createSignal(false)
+      const [usage, setUsage] = createSignal<AcpUsageSummary | undefined>(undefined)
+      const [usageLoading, setUsageLoading] = createSignal(false)
       const [actionError, setActionError] = createSignal<string | null>(null)
       const [now, setNow] = createSignal(Date.now())
 
@@ -528,11 +692,32 @@ export default Plugin.define({
       const directory = () => input.session.directory
       const state = () => getSessionSignal(sessionID())[0]()
 
-      // Refresh live status each time the popover opens or navigates to another session
+      const loadUsage = async (force = false) => {
+        if (usageLoading()) return
+        setUsageLoading(true)
+        try {
+          const res = await getRpc().getUsage({ force }, buildOpts(directory()))
+          if (!ctx.signal.aborted) {
+            setUsage(res)
+            setNow(Date.now())
+          }
+        } catch (err) {
+          if (!ctx.signal.aborted) {
+            setUsage({ fetchedAt: Date.now(), groups: [], error: fmtErr(err) })
+          }
+        } finally {
+          setUsageLoading(false)
+        }
+      }
+
+      // Refresh live status & quota each time the popover opens or navigates to another session
       createEffect(() => {
         const sid = sessionID()
         const dir = directory()
-        untrack(() => fetchState(sid, dir, true))
+        untrack(() => {
+          void fetchState(sid, dir, true)
+          void loadUsage(false)
+        })
       })
 
       // Live countdown ticker only while popover is open AND cooldown is active
@@ -783,6 +968,75 @@ export default Plugin.define({
             </p>
           </div>
 
+          <div class="agy-sec">
+            <div class="agy-sec-head">
+              <span class="agy-sec-title">Quota &amp; resets</span>
+              <button
+                type="button"
+                class="agy-usage-refresh"
+                disabled={usageLoading()}
+                onClick={() => void loadUsage(true)}
+              >
+                <Show when={usageLoading()} fallback={<ctx.ui.Icon name="refresh" size="small" />}>
+                  <ctx.ui.Loader size="small" />
+                </Show>
+                <span>Refresh</span>
+              </button>
+            </div>
+            <div class="agy-usage-card">
+              <Show
+                when={usage()}
+                fallback={
+                  <p class="agy-hint">
+                    {usageLoading() ? "Loading quota..." : "Click Refresh to load quota."}
+                  </p>
+                }
+              >
+                {(u) => (
+                  <Show
+                    when={!u().error && u().groups.length > 0}
+                    fallback={<p class="agy-hint">{u().error ?? "No quota data available."}</p>}
+                  >
+                    <For each={u().groups}>
+                      {(group) => (
+                        <div class="agy-usage-group">
+                          <span class="agy-usage-group-title" title={group.description}>
+                            {group.name}
+                          </span>
+                          <For each={group.buckets}>
+                            {(bucket) => {
+                              const pct = Math.round(bucket.remainingFraction * 100)
+                              const tone = quotaBarTone(bucket.remainingFraction)
+                              const resetText = () => fmtResetLabel(bucket.resetTime, now())
+                              return (
+                                <div class="agy-usage-bucket" title={bucket.description}>
+                                  <div class="agy-usage-row">
+                                    <span class="agy-usage-label">
+                                      {fmtBucketWindow(bucket.window, bucket.name)}
+                                      <span class="agy-usage-pct">{`${pct}%`}</span>
+                                    </span>
+                                    <span class="agy-usage-reset">{resetText()}</span>
+                                  </div>
+                                  <div class="agy-usage-track">
+                                    <div
+                                      class="agy-usage-fill"
+                                      data-tone={tone}
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                  </div>
+                                </div>
+                              )
+                            }}
+                          </For>
+                        </div>
+                      )}
+                    </For>
+                  </Show>
+                )}
+              </Show>
+            </div>
+          </div>
+
           <div class="agy-actions">
             <ctx.ui.Button
               size="small"
@@ -897,6 +1151,26 @@ export default Plugin.define({
             title: "Antigravity models refreshed",
             description: `${res.modelCount} models available`,
             variant: "success",
+          })
+        },
+      }),
+    )
+
+    ctx.add(
+      Command,
+      (): Command => ({
+        id: "usage",
+        title: "Antigravity ACP: Show Quota & Resets",
+        section: "session",
+        slash: { name: "agy-usage" },
+        run: async () => {
+          const target = currentSessionTarget()
+          const summary = await getRpc().getUsage({ force: true }, buildOpts(target?.directory))
+          ctx.toast.show({
+            title: summary.error ? "Antigravity quota error" : "Antigravity Quota & Resets",
+            description: fmtUsageToastBody(summary, Date.now()),
+            variant: summary.error ? "error" : "default",
+            duration: 10_000,
           })
         },
       }),

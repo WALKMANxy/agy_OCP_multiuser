@@ -8,6 +8,7 @@ import {
 } from "./history-sanitizer.js"
 import { AcpRpc } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
+import { createAgyUsageFetcher } from "./usage.js"
 
 function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
   return models.map((m) => ({
@@ -164,6 +165,8 @@ export default Plugin.define({
         { providerID: ACP_PROVIDER_ID as any },
       )
 
+      const getUsage = createAgyUsageFetcher({ cwd: ctx.location.directory })
+
       yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
           const { sessionID } = input as { sessionID: string }
@@ -197,6 +200,10 @@ export default Plugin.define({
             yield* ctx.provider.reload()
             return { modelCount: models.length }
           }).pipe(Effect.orDie),
+        getUsage: (input) => {
+          const { force } = (input ?? {}) as { force?: boolean }
+          return Effect.promise(() => getUsage(Boolean(force)))
+        },
       })
 
       if (cacheStatus.stale) {

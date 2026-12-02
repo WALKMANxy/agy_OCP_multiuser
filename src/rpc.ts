@@ -56,6 +56,65 @@ const stateSchema = {
   additionalProperties: false,
 } as const
 
+export interface AcpQuotaBucket {
+  readonly id: string
+  readonly name: string
+  readonly window: string
+  readonly remainingFraction: number
+  readonly resetTime: string | null
+  readonly description: string
+}
+
+export interface AcpQuotaGroup {
+  readonly name: string
+  readonly description: string
+  readonly buckets: readonly AcpQuotaBucket[]
+}
+
+export interface AcpUsageSummary {
+  readonly fetchedAt: number
+  readonly groups: readonly AcpQuotaGroup[]
+  readonly error: string | null
+}
+
+const usageSchema = {
+  type: "object",
+  properties: {
+    fetchedAt: { type: "number" },
+    groups: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          description: { type: "string" },
+          buckets: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                id: { type: "string" },
+                name: { type: "string" },
+                window: { type: "string" },
+                remainingFraction: { type: "number" },
+                resetTime: { anyOf: [{ type: "string" }, { type: "null" }] },
+                description: { type: "string" },
+              },
+              required: ["id", "name", "window", "remainingFraction", "resetTime", "description"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["name", "description", "buckets"],
+        additionalProperties: false,
+      },
+    },
+    error: { anyOf: [{ type: "string" }, { type: "null" }] },
+  },
+  required: ["fetchedAt", "groups", "error"],
+  additionalProperties: false,
+} as const
+
 export const AcpRpc = Rpc.define({
   id: "antigravity-acp",
   methods: {
@@ -115,6 +174,16 @@ export const AcpRpc = Rpc.define({
         required: ["modelCount"],
         additionalProperties: false,
       },
+    },
+    getUsage: {
+      input: {
+        type: "object",
+        properties: {
+          force: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: usageSchema,
     },
   },
   events: {},

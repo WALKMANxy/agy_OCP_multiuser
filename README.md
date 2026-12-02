@@ -15,6 +15,7 @@ For full documentation, architecture notes, configuration options, and troublesh
 ### GUI Tweaks
 - **Compact ACP composer pill:** Simplified the composer pill in `src/gui.tsx` (and rebuilt `dist/gui-experimental.cjs`) to show only the status-colored icon and active mode (`Auto`, `Accept edits`, `Ask`, `Plan`), with live connection status (`Connected`, `Running`, `Starting...`, `Cooldown`, `Error`, `Standby`) in the hover/accessible title and `order: 1000`.
   - *Tip:* To place the pill on the right edge above the chat composer, set **Background activity alignment → Right** in OpenCode Desktop Settings.
+- **Live Quota & Resets card + `/agy-usage`:** Added `src/usage.ts` and the `getUsage` RPC (`agy --print /usage --output-format json` with `windowsHide: true` and 60s caching) to render a **Quota & resets** card inside the ACP popover with color-coded 5-hour and weekly progress bars, local reset times + countdowns, a manual refresh button, and a `/agy-usage` slash command.
 
 ### Integrated Upstream PRs
 - **[system1970/opencode-antigravity-acp#6](https://github.com/system1970/opencode-antigravity-acp/pull/6):** Reject late and queued MCP relay calls after a prompt settles.
