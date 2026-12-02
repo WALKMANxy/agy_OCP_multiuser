@@ -497,6 +497,7 @@ export class AcpProcess {
       stdio: ["pipe", "pipe", "pipe"],
       env: buildAgySpawnEnv(),
       detached: process.platform !== "win32",
+      windowsHide: true,
     })
 
     this.proc.stdin.on("error", (err) => {
