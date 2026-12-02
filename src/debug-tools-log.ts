@@ -56,7 +56,10 @@ export function logNativeTool(name: string, kind: string | undefined, rawInput: 
         fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK, 0o600)
     try {
       const stat = fstatSync(fd)
-      if (stat.isFile() && stat.uid === process.getuid?.() && stat.nlink === 1 && (stat.mode & 0o077) === 0) {
+      const isOwnerOnly =
+        process.platform === "win32" ||
+        (stat.uid === process.getuid?.() && stat.nlink === 1 && (stat.mode & 0o077) === 0)
+      if (stat.isFile() && isOwnerOnly) {
         if (!warnedDebugLog) {
           warnedDebugLog = true
           console.warn(`antigravity-acp: tool debug log enabled -> ${file}; it may contain command and file snippets`)

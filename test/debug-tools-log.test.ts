@@ -91,8 +91,10 @@ test("logNativeTool redacts before 300-char truncation and warns once per proces
       `antigravity-acp: tool debug log enabled -> ${logFile}; it may contain command and file snippets`,
     )
 
-    const stat = statSync(logFile)
-    expect(stat.mode & 0o077).toBe(0)
+    if (process.platform !== "win32") {
+      const stat = statSync(logFile)
+      expect(stat.mode & 0o077).toBe(0)
+    }
 
     const lines = readFileSync(logFile, "utf8").trim().split("\n").map((line) => JSON.parse(line))
     expect(lines).toHaveLength(2)

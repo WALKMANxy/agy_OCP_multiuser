@@ -1,4 +1,5 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import * as childProcess from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -339,6 +340,24 @@ describe("resolveAgyBinary & missing binary handling", () => {
     await expect(
       discoverAcpModels("/tmp", { binaryPath: "/nonexistent/path/agy-missing-bin" }),
     ).rejects.toBeInstanceOf(AgyNotFoundError)
+  })
+
+  test("AcpProcess spawns agy with windowsHide: true", async () => {
+    const spawnSpy = spyOn(childProcess, "spawn")
+    const missingBin = path.join(os.tmpdir(), "nonexistent-agy-windows-hide-test")
+    try {
+      await expect(
+        discoverAcpModels(os.tmpdir(), { binaryPath: missingBin }),
+      ).rejects.toBeInstanceOf(AgyNotFoundError)
+
+      const call = spawnSpy.mock.calls.find(([bin]) => bin === missingBin)
+      expect(call).toBeDefined()
+      const opts = call?.[2] as childProcess.SpawnOptions | undefined
+      expect(opts?.windowsHide).toBe(true)
+      expect(opts?.detached).toBe(process.platform !== "win32")
+    } finally {
+      spawnSpy.mockRestore()
+    }
   })
 })
 
