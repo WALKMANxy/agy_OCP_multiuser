@@ -6,19 +6,33 @@ import {
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
-import { AcpRpc } from "./rpc.js"
+import {
+  addWslProfileToRegistry,
+  checkWslAgyBinary,
+  listWslDistros,
+  removeProfileFromRegistry,
+  resolveEffectiveProfiles,
+  type AcpProfileConfig,
+} from "./profiles.js"
+import { AcpRpc, type AcpProfileInfo } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 import { createAgyUsageFetcher } from "./usage.js"
 
-function buildModelEntries(models: readonly AcpDiscoveredModel[], bridgeGeneration: string): any[] {
+const PACKAGE_ID = "aisdk:antigravity-acp"
+
+function buildModelEntries(
+  providerID: string,
+  models: readonly AcpDiscoveredModel[],
+  bridgeGeneration: string,
+): any[] {
   return models.map((m) => ({
     id: m.id,
     modelID: m.id,
-    providerID: ACP_PROVIDER_ID,
+    providerID,
     type: "chat",
     family: m.family ?? m.id,
     name: m.name,
-    package: "aisdk:antigravity-acp",
+    package: PACKAGE_ID,
     // Per-bridge-generation marker. OpenCode caches LanguageModelV3 objects
     // keyed by {providerID, id, modelID, package, settings, headers, body,
     // limit} and never evicts on plugin reload, so a reloaded plugin would
@@ -58,79 +72,175 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
   return undefined
 }
 
+interface ProfileRuntime {
+  profile: AcpProfileConfig
+  readonly bridge: SessionBridgeManager
+  readonly getUsage: ReturnType<typeof createAgyUsageFetcher>
+  generation: string
+}
+
+function toProfileInfo(rt: ProfileRuntime): AcpProfileInfo {
+  const { profile, bridge } = rt
+  return {
+    id: profile.id,
+    name: profile.name,
+    runnerType: profile.runner.type,
+    distro: profile.runner.type === "wsl" ? profile.runner.distro : null,
+    binaryPath: profile.runner.binaryPath ?? null,
+    source: profile.source,
+    removable: profile.removable,
+    modelCount: bridge.getModels().length,
+  }
+}
+
 export default Plugin.define({
   id: ACP_PROVIDER_ID,
   effect: (ctx) =>
     Effect.gen(function* () {
-      const bridgeGeneration = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
-      const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
-        onCatalogChanged: () => {
-          Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
-        },
-      })
+      const rawOptions = (ctx.options ?? {}) as Record<string, unknown>
+      const optionProfiles = Array.isArray(rawOptions.profiles) ? rawOptions.profiles : undefined
+      const initial = resolveEffectiveProfiles({ optionProfiles })
+      const registryPath = initial.registryPath
 
-      yield* Effect.addFinalizer(() => Effect.promise(() => bridge.disposeAll()))
+      const generationSalt = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+      let generationSeq = 0
+      const nextGeneration = () => `${generationSalt}-${++generationSeq}`
 
-      const cacheStatus = yield* Effect.promise(() => bridge.loadCachedModels())
+      const runtimes = new Map<string, ProfileRuntime>()
+      const managedProviderIds = new Set<string>()
 
-      yield* ctx.provider.transform((editor) => {
-        if (editor.get(ACP_PROVIDER_ID as any)) {
-          editor.remove(ACP_PROVIDER_ID as any)
-        }
-        editor.add({
-          info: {
-            id: ACP_PROVIDER_ID as any,
-            name: "Antigravity (ACP)",
-            activation: "enabled",
-            package: "aisdk:antigravity-acp",
-          } as any,
-          models: buildModelEntries(bridge.getModels(), bridgeGeneration) as any,
+      const createProfileRuntime = (profile: AcpProfileConfig): ProfileRuntime => {
+        const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+          profileId: profile.id,
+          runner: profile.runner,
+          onCatalogChanged: () => {
+            Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
+          },
         })
-      })
+        const getUsage = createAgyUsageFetcher({
+          cwd: ctx.location.directory,
+          runnerConfig: profile.runner,
+        })
+        return {
+          profile,
+          bridge,
+          getUsage,
+          generation: nextGeneration(),
+        }
+      }
 
-      // Both sdk and language AISDK hooks are required when using "aisdk:antigravity-acp"
-      yield* ctx.aisdk.hook(
-        "sdk",
-        (input) =>
-          Effect.sync(() => {
-            input.sdk = {
-              languageModel: (id: string) => bridge.createLanguageModel(id),
-            }
-          }),
-        { providerID: ACP_PROVIDER_ID as any },
+      const ensureRuntimeLoadedSync = (providerID: string, isOurPackage: boolean): ProfileRuntime | undefined => {
+        const existing = runtimes.get(providerID)
+        if (existing) return existing
+        if (!isOurPackage) return undefined
+        try {
+          const latest = resolveEffectiveProfiles({ registryPath, optionProfiles })
+          const found = latest.profiles.find((p) => p.id === providerID)
+          if (found) {
+            const rt = createProfileRuntime(found)
+            runtimes.set(found.id, rt)
+            return rt
+          }
+        } catch {}
+        return undefined
+      }
+
+      const resolveRuntime = (profileId?: string): ProfileRuntime => {
+        const targetId = profileId?.trim() || ACP_PROVIDER_ID
+        const rt = runtimes.get(targetId) ?? runtimes.get(ACP_PROVIDER_ID)
+        if (!rt) {
+          throw new Error(`Unknown Antigravity profile: ${targetId}`)
+        }
+        return rt
+      }
+
+      const listProfileInfos = (): AcpProfileInfo[] =>
+        [...runtimes.values()].map(toProfileInfo)
+
+      for (const profile of initial.profiles) {
+        runtimes.set(profile.id, createProfileRuntime(profile))
+      }
+
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(async () => {
+          await Promise.allSettled([...runtimes.values()].map((rt) => rt.bridge.disposeAll()))
+        }),
       )
 
-      yield* ctx.aisdk.hook(
-        "language",
-        (input) =>
-          Effect.sync(() => {
-            const id = String(input.model.modelID ?? input.model.id)
-            input.language = bridge.createLanguageModel(id)
-          }),
-        { providerID: ACP_PROVIDER_ID as any },
+      const staleRuntimes: ProfileRuntime[] = []
+      for (const rt of runtimes.values()) {
+        const cacheStatus = yield* Effect.promise(() => rt.bridge.loadCachedModels())
+        if (cacheStatus.stale) staleRuntimes.push(rt)
+      }
+
+      yield* ctx.provider.transform((editor) => {
+        for (const oldId of managedProviderIds) {
+          if (!runtimes.has(oldId) && editor.get(oldId as any)) {
+            editor.remove(oldId as any)
+          }
+        }
+        managedProviderIds.clear()
+
+        for (const rt of runtimes.values()) {
+          managedProviderIds.add(rt.profile.id)
+          if (editor.get(rt.profile.id as any)) {
+            editor.remove(rt.profile.id as any)
+          }
+          editor.add({
+            info: {
+              id: rt.profile.id as any,
+              name: rt.profile.name,
+              activation: "enabled",
+              package: PACKAGE_ID,
+            } as any,
+            models: buildModelEntries(rt.profile.id, rt.bridge.getModels(), rt.generation) as any,
+          })
+        }
+      })
+
+      // Register unscoped AISDK hooks once during setup so dynamically added profiles
+      // resolve immediately without falling back to npm-installing the virtual package ID.
+      yield* ctx.aisdk.hook("sdk", (input) =>
+        Effect.sync(() => {
+          const providerID = input.model?.providerID
+          if (!providerID) return
+          const isOurPackage =
+            input.package === PACKAGE_ID || input.model?.package === PACKAGE_ID
+          const rt = ensureRuntimeLoadedSync(providerID, isOurPackage)
+          if (!rt) return
+          input.sdk = {
+            languageModel: (id: string) => rt.bridge.createLanguageModel(id),
+          }
+        }),
+      )
+
+      yield* ctx.aisdk.hook("language", (input) =>
+        Effect.sync(() => {
+          const providerID = input.model?.providerID
+          if (!providerID) return
+          const isOurPackage = input.model?.package === PACKAGE_ID
+          const rt = ensureRuntimeLoadedSync(providerID, isOurPackage)
+          if (!rt) return
+          const id = String(input.model.modelID ?? input.model.id)
+          input.language = rt.bridge.createLanguageModel(id)
+        }),
       )
 
       // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
-      // catalog for the Code Mode MCP relay (default), then always clear outer
-      // system instructions. `input.tools` is preserved in Code Mode so
-      // `mcp_oc_*` round-trips are permitted, cleared (`{}`) in Pure ACP
-      // opt-out (schemas are never injected either way).
+      // catalog for the Code Mode MCP relay (default on native), then always clear
+      // outer system instructions.
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
-          if (input.model.providerID === ACP_PROVIDER_ID) {
+          const rt = runtimes.get(input.model.providerID)
+          if (rt) {
             sanitizeForAcpModel(input.messages as any[])
-            bridge.updateContextSnapshot(input.sessionID, {
+            rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
               tools: input.tools,
             })
             input.system = []
-            // Only clear OpenCode's request tool allowlist in Pure ACP mode;
-            // when + Code Mode is enabled, OpenCode needs `input.tools` intact
-            // so `mcp_oc_*` tool-call round-trips (e.g. `execute`) are permitted
-            // (our `doStream` ignores `options.tools` and never injects schemas).
-            // Pure ACP still keeps `question` so agy's ask_question can be answered.
-            if (!bridge.getState(input.sessionID).codeModeEnabled) {
+            if (!rt.bridge.getState(input.sessionID).codeModeEnabled) {
               const question = input.tools.question
               input.tools = question ? { question } : {}
             }
@@ -141,74 +251,157 @@ export default Plugin.define({
       )
 
       // Pass exact sessionID, request kind, and selected variant into LanguageModelV3.doStream via headers
-      yield* ctx.session.hook(
-        "model.request",
-        (input) =>
-          Effect.sync(() => {
-            input.headers["x-opencode-session-id"] = input.sessionID
-            input.headers["x-opencode-request-kind"] = input.kind
-            input.headers["x-opencode-agent"] = input.agent
-            input.headers["x-opencode-variant"] = input.model.variant ?? ""
-          }),
-        { providerID: ACP_PROVIDER_ID as any },
+      yield* ctx.session.hook("model.request", (input) =>
+        Effect.sync(() => {
+          if (!runtimes.has(input.model.providerID)) return
+          input.headers["x-opencode-session-id"] = input.sessionID
+          input.headers["x-opencode-request-kind"] = input.kind
+          input.headers["x-opencode-agent"] = input.agent
+          input.headers["x-opencode-variant"] = input.model.variant ?? ""
+        }),
       )
 
       // Avoid burning an ACP session/turn just to auto-title new threads
-      yield* ctx.session.hook(
-        "title",
-        (input) =>
-          Effect.sync(() => {
-            if (input.result) return
-            const derived = summarizeTitleFromMessages(input.messages as any[])
-            if (derived) input.result = derived
-          }),
-        { providerID: ACP_PROVIDER_ID as any },
+      yield* ctx.session.hook("title", (input) =>
+        Effect.sync(() => {
+          if (!runtimes.has(input.model.providerID)) return
+          if (input.result) return
+          const derived = summarizeTitleFromMessages(input.messages as any[])
+          if (derived) input.result = derived
+        }),
       )
-
-      const getUsage = createAgyUsageFetcher({ cwd: ctx.location.directory })
 
       yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
-          const { sessionID } = input as { sessionID: string }
-          return Effect.sync(() => bridge.getState(sessionID))
+          const { sessionID, profileId } = input as { sessionID: string; profileId?: string }
+          return Effect.sync(() => resolveRuntime(profileId).bridge.getState(sessionID))
         },
         setMode: (input) => {
-          const { sessionID, mode } = input as {
+          const { sessionID, profileId, mode } = input as {
             sessionID: string
+            profileId?: string
             mode: "auto" | "accept-edits" | "default" | "plan"
           }
-          return Effect.promise(() => bridge.setMode(sessionID, mode))
+          return Effect.promise(() => resolveRuntime(profileId).bridge.setMode(sessionID, mode))
         },
         setCodeMode: (input) => {
-          const { sessionID, codeModeEnabled } = input as {
+          const { sessionID, profileId, codeModeEnabled } = input as {
             sessionID: string
+            profileId?: string
             codeModeEnabled: boolean
           }
-          return Effect.promise(() => bridge.setCodeMode(sessionID, codeModeEnabled))
+          return Effect.promise(() =>
+            resolveRuntime(profileId).bridge.setCodeMode(sessionID, codeModeEnabled),
+          )
         },
         resetSession: (input) => {
-          const { sessionID } = input as { sessionID: string }
-          return Effect.promise(() => bridge.resetSession(sessionID))
+          const { sessionID, profileId } = input as { sessionID: string; profileId?: string }
+          return Effect.promise(() => resolveRuntime(profileId).bridge.resetSession(sessionID))
         },
         warmSession: (input) => {
-          const { sessionID } = input as { sessionID?: string }
-          return Effect.promise(() => bridge.warmSession(sessionID))
+          const { sessionID, profileId } = input as { sessionID?: string; profileId?: string }
+          return Effect.promise(() => resolveRuntime(profileId).bridge.warmSession(sessionID))
         },
-        reloadModels: () =>
-          Effect.gen(function* () {
-            const { models } = yield* Effect.promise(() => bridge.refreshModels({ force: true }))
+        reloadModels: (input) => {
+          const { profileId } = (input ?? {}) as { profileId?: string }
+          return Effect.gen(function* () {
+            const rt = resolveRuntime(profileId)
+            const { models } = yield* Effect.promise(() => rt.bridge.refreshModels({ force: true }))
+            rt.generation = nextGeneration()
             yield* ctx.provider.reload()
             return { modelCount: models.length }
-          }).pipe(Effect.orDie),
+          }).pipe(Effect.orDie)
+        },
         getUsage: (input) => {
-          const { force } = (input ?? {}) as { force?: boolean }
-          return Effect.promise(() => getUsage(Boolean(force)))
+          const { force, profileId } = (input ?? {}) as { force?: boolean; profileId?: string }
+          return Effect.promise(() => resolveRuntime(profileId).getUsage(Boolean(force)))
+        },
+        listProfiles: () =>
+          Effect.promise(async () => {
+            const wslDistros = await listWslDistros()
+            return {
+              profiles: listProfileInfos(),
+              platform: process.platform,
+              wslSupported: process.platform === "win32",
+              wslDistros: [...wslDistros],
+            }
+          }),
+        checkWslDistro: (input) => {
+          const { distro, binaryPath } = input as { distro: string; binaryPath?: string }
+          return Effect.promise(() => checkWslAgyBinary(distro, binaryPath))
+        },
+        addProfile: (input) => {
+          const { name, id, distro, binaryPath } = input as {
+            name: string
+            id?: string
+            distro: string
+            binaryPath?: string
+          }
+          return Effect.gen(function* () {
+            if (process.platform !== "win32") {
+              return yield* Effect.fail(
+                new Error("Adding WSL2 Antigravity profiles is currently supported on Windows only."),
+              )
+            }
+            const stored = addWslProfileToRegistry(
+              registryPath,
+              { name, id, distro, binaryPath },
+              new Set(runtimes.keys()),
+            )
+            const profile: AcpProfileConfig = {
+              id: stored.id,
+              name: stored.name,
+              runner: stored.runner,
+              source: "registry",
+              removable: true,
+            }
+            const rt = createProfileRuntime(profile)
+            runtimes.set(profile.id, rt)
+            yield* Effect.promise(() => rt.bridge.loadCachedModels())
+            const check = yield* Effect.promise(() => checkWslAgyBinary(distro, binaryPath))
+            yield* ctx.provider.reload()
+            if (check.installed) {
+              Effect.runFork(
+                Effect.promise(() => rt.bridge.refreshModelsInBackground()).pipe(
+                  Effect.catch(() => Effect.void),
+                ),
+              )
+            }
+            const warning = check.installed
+              ? null
+              : `agy was not found in WSL2 distro "${distro}". Run: wsl -d ${distro} -- bash -lc "curl -fsSL https://antigravity.google/cli/install.sh | bash && agy acp --login"`
+            return {
+              profile: toProfileInfo(rt),
+              profiles: listProfileInfos(),
+              agyInstalled: check.installed,
+              agyPath: check.resolvedPath,
+              warning,
+            }
+          }).pipe(Effect.orDie)
+        },
+        removeProfile: (input) => {
+          const { profileId } = input as { profileId: string }
+          return Effect.gen(function* () {
+            const id = profileId.trim().toLowerCase()
+            const rt = runtimes.get(id)
+            if (!rt || !rt.profile.removable) {
+              return yield* Effect.fail(new Error(`Profile "${id}" cannot be removed.`))
+            }
+            removeProfileFromRegistry(registryPath, id)
+            runtimes.delete(id)
+            yield* Effect.promise(() => rt.bridge.disposeAll())
+            yield* ctx.provider.reload()
+            return {
+              removedId: id,
+              profiles: listProfileInfos(),
+            }
+          }).pipe(Effect.orDie)
         },
       })
 
-      if (cacheStatus.stale) {
+      for (const rt of staleRuntimes) {
         yield* Effect.forkScoped(
-          Effect.promise(() => bridge.refreshModelsInBackground()).pipe(
+          Effect.promise(() => rt.bridge.refreshModelsInBackground()).pipe(
             Effect.catch(() => Effect.void),
           ),
         )
@@ -223,19 +416,23 @@ export default Plugin.define({
           .pipe(
             Stream.runForEach((evt: any) => {
               const sid = evt?.data?.sessionID
-              if (typeof sid !== "string" || sid.length === 0 || !bridge.hasSession(sid)) {
+              if (typeof sid !== "string" || sid.length === 0) {
                 return Effect.void
               }
+              const targets = [...runtimes.values()].filter((rt) => rt.bridge.hasSession(sid))
+              if (targets.length === 0) return Effect.void
               return Effect.promise(async () => {
-                if (evt.type === "session.deleted") {
-                  await bridge.deleteSession(sid)
-                  return
-                }
-                await bridge.handleInterrupt(
-                  sid,
-                  evt.type === "session.execution.interrupted"
-                    ? "Interrupted by user"
-                    : "Session execution failed",
+                await Promise.allSettled(
+                  targets.map((rt) =>
+                    evt.type === "session.deleted"
+                      ? rt.bridge.deleteSession(sid)
+                      : rt.bridge.handleInterrupt(
+                          sid,
+                          evt.type === "session.execution.interrupted"
+                            ? "Interrupted by user"
+                            : "Session execution failed",
+                        ),
+                  ),
                 )
               })
             }),
@@ -245,7 +442,7 @@ export default Plugin.define({
 
       yield* Effect.logInfo("Antigravity ACP plugin loaded", {
         directory: ctx.location.directory,
-        models: bridge.getModels().length,
+        profiles: [...runtimes.keys()],
       })
     }).pipe(Effect.orDie),
 })

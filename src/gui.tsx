@@ -4,9 +4,12 @@ import {
   createEffect,
   createSignal,
   createUniqueId,
+  getOwner,
   onCleanup,
+  runWithOwner,
   untrack,
   type Accessor,
+  type JSX,
   type Setter,
 } from "solid-js"
 import {
@@ -17,10 +20,12 @@ import {
   type ComposerPillMenuProps,
   type ComposerPillTone,
   type ComposerPillView,
+  type DialogHandle,
 } from "@opencode/plugin/gui"
 import {
   AcpRpc,
   type AcpMode,
+  type AcpProfileInfo,
   type AcpQuotaBucket,
   type AcpSessionState,
   type AcpUsageSummary,
@@ -54,12 +59,29 @@ const MODE_OPTIONS: ReadonlyArray<{
 function fmtErr(e: unknown): string {
   if (e instanceof Error) return e.message
   if (typeof e === "string") return e
+  if (e && typeof e === "object" && typeof (e as { message?: unknown }).message === "string") {
+    return (e as { message: string }).message
+  }
   try {
     const s = JSON.stringify(e)
     return s === undefined ? String(e) : s
   } catch {
     return String(e)
   }
+}
+
+function slugifyAgyProfileId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .replace(/-{2,}/g, "-")
+  if (!cleaned) return ""
+  if (cleaned === ACP_PROVIDER_ID || cleaned.startsWith(`${ACP_PROVIDER_ID}-`)) {
+    return cleaned.slice(0, 48).replace(/-+$/, "")
+  }
+  return `${ACP_PROVIDER_ID}-${cleaned}`.slice(0, 48).replace(/-+$/, "")
 }
 
 function fmtBucketWindow(window: string, fallback: string): string {
@@ -473,6 +495,144 @@ const css = `
 .agy-usage-fill[data-tone="ok"] { background: var(--v2-state-fg-success, #4ade80); }
 .agy-usage-fill[data-tone="warn"] { background: var(--v2-state-fg-warning, #f59e0b); }
 .agy-usage-fill[data-tone="low"] { background: var(--v2-state-fg-danger, #f87171); }
+
+.agy-actions-row {
+  display: flex;
+  gap: 6px;
+}
+
+.agy-actions-row > * {
+  flex: 1;
+}
+
+.agy-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 0;
+  font-family: var(--v2-font-family-sans, ui-sans-serif, system-ui, -apple-system, sans-serif);
+  font-size: 13px;
+  color: var(--v2-text-text-base, #fafafa);
+}
+
+.agy-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.agy-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--v2-text-text-base, #fafafa);
+}
+
+.agy-field-hint {
+  font-size: 11px;
+  color: var(--v2-text-text-muted, rgba(255, 255, 255, 0.55));
+}
+
+.agy-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 9px;
+  border-radius: 6px;
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.14));
+  background: var(--v2-background-bg-base, #141414);
+  color: var(--v2-text-text-base, #fafafa);
+  font-size: 13px;
+  font-family: inherit;
+  outline: none;
+}
+
+.agy-input:focus {
+  border-color: var(--v2-state-fg-info, #60a5fa);
+}
+
+.agy-distro-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.agy-distro-chip {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.14));
+  background: var(--v2-background-bg-layer-01, #222);
+  color: var(--v2-text-text-base, #fafafa);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.agy-distro-chip[aria-pressed="true"] {
+  border-color: var(--v2-state-fg-info, #60a5fa);
+  background: rgba(96, 165, 250, 0.16);
+}
+
+.agy-cmd-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 6px;
+  background: var(--v2-background-bg-base, #141414);
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.1));
+  font-family: var(--v2-font-family-mono, ui-monospace, monospace);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.agy-profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agy-profile-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 7px;
+  background: var(--v2-background-bg-base, #161616);
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+}
+
+.agy-profile-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.agy-profile-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+
+.agy-profile-sub {
+  font-size: 11px;
+  color: var(--v2-text-text-muted, rgba(255, 255, 255, 0.55));
+}
+
+.agy-profile-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.agy-dialog-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
 `
 
 interface RpcCallOptions {
@@ -480,36 +640,123 @@ interface RpcCallOptions {
   readonly signal?: AbortSignal
 }
 
+interface ListProfilesOutput {
+  readonly profiles: readonly AcpProfileInfo[]
+  readonly platform: string
+  readonly wslSupported: boolean
+  readonly wslDistros: readonly string[]
+}
+
+interface CheckWslDistroOutput {
+  readonly installed: boolean
+  readonly resolvedPath: string | null
+  readonly error: string | null
+}
+
+interface AddProfileOutput {
+  readonly profile: AcpProfileInfo
+  readonly profiles: readonly AcpProfileInfo[]
+  readonly agyInstalled: boolean
+  readonly agyPath: string | null
+  readonly warning: string | null
+}
+
+interface RemoveProfileOutput {
+  readonly removedId: string
+  readonly profiles: readonly AcpProfileInfo[]
+}
+
 interface AcpRpcClient {
-  getState(input: { readonly sessionID: string }, options?: RpcCallOptions): Promise<AcpSessionState>
+  getState(
+    input: { readonly sessionID: string; readonly profileId?: string },
+    options?: RpcCallOptions,
+  ): Promise<AcpSessionState>
   setMode(
-    input: { readonly sessionID: string; readonly mode: AcpMode },
+    input: { readonly sessionID: string; readonly profileId?: string; readonly mode: AcpMode },
     options?: RpcCallOptions,
   ): Promise<AcpSessionState>
   setCodeMode(
     input: {
       readonly sessionID: string
+      readonly profileId?: string
       readonly codeModeEnabled: boolean
     },
     options?: RpcCallOptions,
   ): Promise<AcpSessionState>
-  resetSession(input: { readonly sessionID: string }, options?: RpcCallOptions): Promise<AcpSessionState>
-  warmSession(input: { readonly sessionID?: string }, options?: RpcCallOptions): Promise<AcpSessionState>
+  resetSession(
+    input: { readonly sessionID: string; readonly profileId?: string },
+    options?: RpcCallOptions,
+  ): Promise<AcpSessionState>
+  warmSession(
+    input: { readonly sessionID?: string; readonly profileId?: string },
+    options?: RpcCallOptions,
+  ): Promise<AcpSessionState>
   reloadModels(
-    input: Record<string, never>,
+    input: { readonly profileId?: string },
     options?: RpcCallOptions,
   ): Promise<{ readonly modelCount: number }>
   getUsage(
-    input: { readonly force?: boolean },
+    input: { readonly force?: boolean; readonly profileId?: string },
     options?: RpcCallOptions,
   ): Promise<AcpUsageSummary>
+  listProfiles(
+    input: Record<string, never>,
+    options?: RpcCallOptions,
+  ): Promise<ListProfilesOutput>
+  checkWslDistro(
+    input: { readonly distro: string; readonly binaryPath?: string },
+    options?: RpcCallOptions,
+  ): Promise<CheckWslDistroOutput>
+  addProfile(
+    input: {
+      readonly name: string
+      readonly id?: string
+      readonly distro: string
+      readonly binaryPath?: string
+    },
+    options?: RpcCallOptions,
+  ): Promise<AddProfileOutput>
+  removeProfile(
+    input: { readonly profileId: string },
+    options?: RpcCallOptions,
+  ): Promise<RemoveProfileOutput>
 }
 
 export default Plugin.define({
   setup(ctx) {
     ctx.add(Style, css)
 
+    const pluginOwner = getOwner()
+    const openDialog = (
+      render: (handle: DialogHandle) => JSX.Element,
+      options?: Parameters<typeof ctx.dialogs.open>[1],
+    ): DialogHandle | undefined =>
+      runWithOwner(pluginOwner, () => ctx.dialogs.open(render, options))
+
     const getRpc = () => ctx.client.rpc(AcpRpc) as unknown as AcpRpcClient
+    const [profiles, setProfiles] = createSignal<readonly AcpProfileInfo[]>([
+      {
+        id: ACP_PROVIDER_ID,
+        name: "Antigravity (ACP)",
+        runnerType: "native",
+        distro: null,
+        binaryPath: null,
+        source: "builtin",
+        removable: false,
+        modelCount: 9,
+      },
+    ])
+    const [wslSupported, setWslSupported] = createSignal(true)
+    const [wslDistros, setWslDistros] = createSignal<readonly string[]>([])
+
+    const isAgyProvider = (providerID: string | undefined): boolean => {
+      if (!providerID) return false
+      if (providerID === ACP_PROVIDER_ID || providerID.startsWith(`${ACP_PROVIDER_ID}-`)) return true
+      return profiles().some((p) => p.id === providerID)
+    }
+
+    const stateKey = (sessionID: string, profileId: string) => `${profileId}:${sessionID}`
+
     const signals = new Map<string, [Accessor<AcpSessionState | undefined>, Setter<AcpSessionState | undefined>]>()
     const loaded = new Set<string>()
     const inFlight = new Set<string>()
@@ -517,25 +764,21 @@ export default Plugin.define({
     const warmedSessions = new Set<string>()
     const startingPollTimers = new Map<string, ReturnType<typeof setTimeout>>()
     const startingPollAttempts = new Map<string, number>()
-    // Per-session request ordering: every state-changing RPC captures a
-    // generation at issue time; only the newest generation may install state.
-    // This stops an older getState arriving after a newer warm/setMode from
-    // overwriting Starting/Connected with stale Standby.
     const requestGen = new Map<string, number>()
     const appliedGen = new Map<string, number>()
     const fetchStatePromises = new Map<string, Promise<void>>()
 
-    const nextGen = (sessionID: string): number => {
-      const g = (requestGen.get(sessionID) ?? 0) + 1
-      requestGen.set(sessionID, g)
+    const nextGen = (key: string): number => {
+      const g = (requestGen.get(key) ?? 0) + 1
+      requestGen.set(key, g)
       return g
     }
 
-    const getSessionSignal = (sessionID: string) => {
-      let entry = signals.get(sessionID)
+    const getSessionSignal = (key: string) => {
+      let entry = signals.get(key)
       if (!entry) {
         entry = createSignal<AcpSessionState | undefined>(undefined)
-        signals.set(sessionID, entry)
+        signals.set(key, entry)
       }
       return entry
     }
@@ -545,137 +788,519 @@ export default Plugin.define({
       signal: ctx.signal,
     })
 
-    const updateSessionState = (sessionID: string, next: AcpSessionState, gen?: number) => {
-      if (gen !== undefined) {
-        const applied = appliedGen.get(sessionID) ?? 0
-        if (gen < applied) return
-        appliedGen.set(sessionID, gen)
-      } else {
-        appliedGen.set(sessionID, requestGen.get(sessionID) ?? 0)
+    const refreshProfiles = async (directory?: string): Promise<ListProfilesOutput | undefined> => {
+      if (ctx.signal.aborted) return undefined
+      try {
+        const res = await getRpc().listProfiles({}, buildOpts(directory))
+        if (!ctx.signal.aborted) {
+          setProfiles(res.profiles)
+          setWslSupported(res.wslSupported)
+          setWslDistros(res.wslDistros)
+        }
+        return res
+      } catch {
+        return undefined
       }
-      const [readState, setState] = getSessionSignal(sessionID)
+    }
+
+    void refreshProfiles()
+
+    const updateSessionState = (
+      sessionID: string,
+      profileId: string,
+      next: AcpSessionState,
+      gen?: number,
+    ) => {
+      const key = stateKey(sessionID, profileId)
+      if (gen !== undefined) {
+        const applied = appliedGen.get(key) ?? 0
+        if (gen < applied) return
+        appliedGen.set(key, gen)
+      } else {
+        appliedGen.set(key, requestGen.get(key) ?? 0)
+      }
+      const [readState, setState] = getSessionSignal(key)
       const prev = untrack(readState)
-      loaded.add(sessionID)
-      failedAt.delete(sessionID)
+      loaded.add(key)
+      failedAt.delete(key)
       setState(next)
       if (prev?.starting && !next.starting && !next.connected) {
-        // A previously-starting session settled without connecting (warm failed
-        // quietly or the proc died on arrival): clear the warm marker so a
-        // later selection retries instead of pinning the miss forever.
-        warmedSessions.delete(sessionID)
+        warmedSessions.delete(key)
       }
-      if (!next.starting) startingPollAttempts.delete(sessionID)
-      // Keep polling while the session is still starting so the pill animates
-      // Standby -> Starting... -> Connected even for slow cold spawns.
+      if (!next.starting) startingPollAttempts.delete(key)
       if (next.starting && !ctx.signal.aborted) {
-        // Directory is best-effort here; the poll's force-fetch works without it.
-        untrack(() => scheduleStartingPoll(sessionID, undefined))
+        untrack(() => scheduleStartingPoll(sessionID, profileId, undefined))
       }
     }
 
     const fetchState = (
       sessionID: string,
+      profileId: string,
       directory?: string,
       force = false,
     ): Promise<void> => {
       if (!sessionID || ctx.signal.aborted) return Promise.resolve()
+      const key = stateKey(sessionID, profileId)
       if (!force) {
-        if (loaded.has(sessionID) || inFlight.has(sessionID)) return Promise.resolve()
-        const lastFail = failedAt.get(sessionID)
+        if (loaded.has(key) || inFlight.has(key)) return Promise.resolve()
+        const lastFail = failedAt.get(key)
         if (lastFail !== undefined && Date.now() - lastFail < ERROR_BACKOFF_MS)
           return Promise.resolve()
       }
-      const gen = nextGen(sessionID)
-      inFlight.add(sessionID)
+      const gen = nextGen(key)
+      inFlight.add(key)
       const p: Promise<void> = getRpc()
-        .getState({ sessionID }, buildOpts(directory))
+        .getState({ sessionID, profileId }, buildOpts(directory))
         .then((next: AcpSessionState) => {
           if (ctx.signal.aborted) return
-          updateSessionState(sessionID, next, gen)
+          updateSessionState(sessionID, profileId, next, gen)
         })
         .catch(() => {
-          failedAt.set(sessionID, Date.now())
+          failedAt.set(key, Date.now())
         })
         .finally(() => {
-          inFlight.delete(sessionID)
+          inFlight.delete(key)
         })
-      fetchStatePromises.set(sessionID, p)
+      fetchStatePromises.set(key, p)
       void p.finally(() => {
-        if (fetchStatePromises.get(sessionID) === p) fetchStatePromises.delete(sessionID)
+        if (fetchStatePromises.get(key) === p) fetchStatePromises.delete(key)
       })
       return p
     }
 
-    const scheduleInitialFetch = (sessionID: string, directory?: string) => {
-      if (!sessionID || loaded.has(sessionID) || inFlight.has(sessionID)) return
-      const lastFail = failedAt.get(sessionID)
+    const scheduleInitialFetch = (sessionID: string, profileId: string, directory?: string) => {
+      const key = stateKey(sessionID, profileId)
+      if (!sessionID || loaded.has(key) || inFlight.has(key)) return
+      const lastFail = failedAt.get(key)
       if (lastFail !== undefined && Date.now() - lastFail < ERROR_BACKOFF_MS) return
       queueMicrotask(() => {
-        untrack(() => fetchState(sessionID, directory, false))
+        untrack(() => fetchState(sessionID, profileId, directory, false))
       })
     }
 
-    // Pre-warm `agy acp` the moment an Antigravity model is selected so the
-    // first turn doesn't pay a cold spawn. Server-side deduplicated; quiet on failure.
-    // Poll scheduling happens from the warm result, not the (necessarily stale)
-    // synchronous state read in show().
-    const warmAcpSession = (sessionID: string, directory?: string) => {
+    const warmAcpSession = (sessionID: string, profileId: string, directory?: string) => {
       if (!sessionID || ctx.signal.aborted) return
-      if (warmedSessions.has(sessionID)) {
-        // An evicted/disconnected session may re-warm when reselected: a stale
-        // warm marker must not pin the miss forever.
-        const cur = untrack(() => getSessionSignal(sessionID)[0]())
+      const key = stateKey(sessionID, profileId)
+      if (warmedSessions.has(key)) {
+        const cur = untrack(() => getSessionSignal(key)[0]())
         if (cur?.connected || cur?.starting) return
-        warmedSessions.delete(sessionID)
+        warmedSessions.delete(key)
       }
-      warmedSessions.add(sessionID)
-      const gen = nextGen(sessionID)
+      warmedSessions.add(key)
+      const gen = nextGen(key)
       void getRpc()
-        .warmSession({ sessionID }, buildOpts(directory))
+        .warmSession({ sessionID, profileId }, buildOpts(directory))
         .then((next: AcpSessionState) => {
           if (ctx.signal.aborted) return
           if (!next.starting && !next.connected) {
-            // Quiet no-op (circuit open / disposed): allow a later retry.
-            warmedSessions.delete(sessionID)
+            warmedSessions.delete(key)
           }
-          updateSessionState(sessionID, next, gen)
+          updateSessionState(sessionID, profileId, next, gen)
         })
         .catch(() => {
-          warmedSessions.delete(sessionID)
+          warmedSessions.delete(key)
         })
     }
 
-    // While a session reports starting, re-fetch with backoff until it settles
-    // to Connected/Error (or the plugin unloads). Attempts reset on settle.
-    const scheduleStartingPoll = (sessionID: string, directory?: string) => {
-      if (!sessionID || ctx.signal.aborted || startingPollTimers.has(sessionID)) return
-      const attempts = startingPollAttempts.get(sessionID) ?? 0
-      startingPollAttempts.set(sessionID, attempts + 1)
+    const scheduleStartingPoll = (sessionID: string, profileId: string, directory?: string) => {
+      const key = stateKey(sessionID, profileId)
+      if (!sessionID || ctx.signal.aborted || startingPollTimers.has(key)) return
+      const attempts = startingPollAttempts.get(key) ?? 0
+      startingPollAttempts.set(key, attempts + 1)
       const delay = Math.min(1500 * Math.pow(2, attempts), 12000)
       startingPollTimers.set(
-        sessionID,
+        key,
         setTimeout(() => {
-          startingPollTimers.delete(sessionID)
+          startingPollTimers.delete(key)
           if (ctx.signal.aborted) return
-          const cur = untrack(() => getSessionSignal(sessionID)[0]())
+          const cur = untrack(() => getSessionSignal(key)[0]())
           if (!cur?.starting) {
-            startingPollAttempts.delete(sessionID)
+            startingPollAttempts.delete(key)
             return
           }
-          // Wait for the current fetchState promise to settle before
-          // scheduling the next poll so polls never overlap or reorder.
-          const run = () => fetchState(sessionID, directory, true)
-          const inFlightPoll = fetchStatePromises.get(sessionID)
+          const run = () => fetchState(sessionID, profileId, directory, true)
+          const inFlightPoll = fetchStatePromises.get(key)
           const after: Promise<void> = inFlightPoll
             ? inFlightPoll.then(run, run)
             : run()
           void after.finally(() => {
             if (ctx.signal.aborted) return
-            const latest = untrack(() => getSessionSignal(sessionID)[0]())
-            if (latest?.starting) untrack(() => scheduleStartingPoll(sessionID, directory))
+            const latest = untrack(() => getSessionSignal(key)[0]())
+            if (latest?.starting) untrack(() => scheduleStartingPoll(sessionID, profileId, directory))
           })
         }, delay),
       )
+    }
+
+    const currentSessionTarget = () => {
+      const cur = ctx.sessions.current()
+      if (!cur) return undefined
+      const directory = (cur as { readonly directory?: string }).directory ?? cur.location?.directory
+      return { sessionID: cur.id, directory }
+    }
+
+    const selectProfileInComposer = (profileId: string): boolean => {
+      const screen = ctx.screen.current()
+      if (!screen?.composer?.setModel) return false
+      const candidates = [
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "claude-sonnet-5-5",
+        "claude-opus-5-5",
+      ]
+      for (const modelID of candidates) {
+        if (screen.composer.setModel({ providerID: profileId, modelID })) {
+          return true
+        }
+      }
+      return false
+    }
+
+    const activeProfileIdFromComposer = (): string => {
+      const screen = ctx.screen.current()
+      const pid = screen?.composer?.model()?.providerID
+      return isAgyProvider(pid) ? pid! : ACP_PROVIDER_ID
+    }
+
+    const openAddProfileDialog = (initialName?: string) => {
+      const target = currentSessionTarget()
+      void refreshProfiles(target?.directory)
+
+      openDialog((handle) => {
+        const defaultName = initialName?.trim() || "Antigravity 2 (WSL)"
+        const [name, setName] = createSignal(defaultName)
+        const [customId, setCustomId] = createSignal("")
+        const [distro, setDistro] = createSignal(wslDistros()[0] ?? "Ubuntu")
+        const [selectInComposer, setSelectInComposer] = createSignal(true)
+        const [checking, setChecking] = createSignal(false)
+        const [checkResult, setCheckResult] = createSignal<CheckWslDistroOutput | null>(null)
+        const [saving, setSaving] = createSignal(false)
+        const [error, setError] = createSignal<string | null>(null)
+        const [copied, setCopied] = createSignal(false)
+
+        createEffect(() => {
+          const distros = wslDistros()
+          if (distros.length > 0 && !distro().trim()) {
+            setDistro(distros[0]!)
+          }
+        })
+
+        const resolvedId = () => customId().trim() || slugifyAgyProfileId(name())
+        const setupCmd = () =>
+          `wsl -d ${distro().trim() || "Ubuntu"} -- bash -lc "curl -fsSL https://antigravity.google/cli/install.sh | bash && agy acp --login"`
+
+        const handleCheck = async () => {
+          const d = distro().trim()
+          if (!d || checking()) return
+          setChecking(true)
+          setError(null)
+          try {
+            const res = await getRpc().checkWslDistro({ distro: d }, buildOpts(target?.directory))
+            setCheckResult(res)
+          } catch (err) {
+            setCheckResult({ installed: false, resolvedPath: null, error: fmtErr(err) })
+          } finally {
+            setChecking(false)
+          }
+        }
+
+        const handleCopyCmd = async () => {
+          try {
+            await ctx.system.copy(setupCmd())
+            setCopied(true)
+            setTimeout(() => setCopied(false), 2000)
+          } catch {}
+        }
+
+        const handleCreate = async () => {
+          if (saving()) return
+          setError(null)
+          setSaving(true)
+          try {
+            const res = await getRpc().addProfile(
+              {
+                name: name().trim(),
+                ...(customId().trim() ? { id: customId().trim() } : {}),
+                distro: distro().trim(),
+              },
+              buildOpts(target?.directory),
+            )
+            setProfiles(res.profiles)
+            if (selectInComposer()) {
+              setTimeout(() => {
+                selectProfileInComposer(res.profile.id)
+              }, 150)
+            }
+            ctx.toast.show({
+              title: `Added ${res.profile.name}`,
+              description: res.warning
+                ? res.warning
+                : `WSL2 (${res.profile.distro}) profile ready and hot-reloaded.`,
+              variant: res.warning ? "default" : "success",
+              duration: res.warning ? 12_000 : 5_000,
+            })
+            handle.close()
+          } catch (err) {
+            setError(fmtErr(err))
+          } finally {
+            setSaving(false)
+          }
+        }
+
+        return (
+          <ctx.ui.Dialog
+            title="Add Antigravity Profile (WSL2)"
+            description="Run a second isolated Antigravity account concurrently inside WSL2 on Windows."
+            size="normal"
+          >
+            <div class="agy-dialog-body">
+              <Show when={!wslSupported()}>
+                <div role="alert" class="agy-alert" data-tone="warning">
+                  <span class="agy-alert-body">
+                    Adding a WSL2 Antigravity profile is currently supported on Windows only.
+                  </span>
+                </div>
+              </Show>
+
+              <Show when={error()}>
+                {(msg) => (
+                  <div role="alert" class="agy-alert" data-tone="danger">
+                    <span class="agy-alert-body">{msg()}</span>
+                  </div>
+                )}
+              </Show>
+
+              <label class="agy-field">
+                <span class="agy-field-label">Display name</span>
+                <input
+                  type="text"
+                  class="agy-input"
+                  value={name()}
+                  onInput={(e) => setName(e.currentTarget.value)}
+                  placeholder="Antigravity 2 (WSL)"
+                />
+              </label>
+
+              <label class="agy-field">
+                <span class="agy-field-label">Profile ID</span>
+                <input
+                  type="text"
+                  class="agy-input"
+                  value={customId()}
+                  onInput={(e) => setCustomId(e.currentTarget.value)}
+                  placeholder={resolvedId() || "antigravity-acp-2"}
+                />
+                <span class="agy-field-hint">{`Provider ID: ${resolvedId() || "(enter a name)"}`}</span>
+              </label>
+
+              <Show when={wslDistros().length > 0}>
+                <div class="agy-sec">
+                  <span class="agy-sec-title">Detected WSL2 distributions</span>
+                  <div class="agy-distro-chips">
+                    <For each={wslDistros()}>
+                      {(d) => (
+                        <button
+                          type="button"
+                          class="agy-distro-chip"
+                          aria-pressed={distro() === d}
+                          onClick={() => {
+                            setDistro(d)
+                            setCheckResult(null)
+                          }}
+                        >
+                          {d}
+                        </button>
+                      )}
+                    </For>
+                  </div>
+                </div>
+              </Show>
+
+              <label class="agy-field">
+                <span class="agy-field-label">WSL2 distribution</span>
+                <input
+                  type="text"
+                  class="agy-input"
+                  value={distro()}
+                  onInput={(e) => {
+                    setDistro(e.currentTarget.value)
+                    setCheckResult(null)
+                  }}
+                  placeholder="Ubuntu"
+                />
+              </label>
+
+              <div class="agy-actions-row">
+                <ctx.ui.Button
+                  size="small"
+                  variant="neutral"
+                  busy={checking()}
+                  disabled={!wslSupported() || !distro().trim()}
+                  onClick={() => void handleCheck()}
+                >
+                  Check WSL agy
+                </ctx.ui.Button>
+              </div>
+
+              <Show when={checkResult()}>
+                {(res) => (
+                  <Show
+                    when={res().installed}
+                    fallback={
+                      <div class="agy-sec">
+                        <div role="alert" class="agy-alert" data-tone="warning">
+                          <span class="agy-alert-body">
+                            {res().error || "agy not found in this WSL2 distro. Install and sign in first:"}
+                          </span>
+                        </div>
+                        <div class="agy-cmd-box">
+                          <span>{setupCmd()}</span>
+                          <ctx.ui.Button size="small" variant="ghost" onClick={() => void handleCopyCmd()}>
+                            {copied() ? "Copied" : "Copy"}
+                          </ctx.ui.Button>
+                        </div>
+                      </div>
+                    }
+                  >
+                    <div class="agy-alert" data-tone="warning" style={{ background: "rgba(74, 222, 128, 0.12)", "border-color": "rgba(74, 222, 128, 0.3)", color: "#86efac" }}>
+                      <span class="agy-alert-body">{`Found agy in WSL2: ${res().resolvedPath}`}</span>
+                    </div>
+                  </Show>
+                )}
+              </Show>
+
+              <ctx.ui.Switch
+                label="Select in current composer"
+                description="Switch the active session's model selector to this profile after creating it."
+                checked={selectInComposer()}
+                onChange={setSelectInComposer}
+              />
+
+              <div class="agy-dialog-footer">
+                <ctx.ui.Button size="small" variant="ghost" onClick={() => handle.close()}>
+                  Cancel
+                </ctx.ui.Button>
+                <ctx.ui.Button
+                  size="small"
+                  variant="contrast"
+                  busy={saving()}
+                  disabled={!wslSupported() || !name().trim() || !distro().trim()}
+                  onClick={() => void handleCreate()}
+                >
+                  Add profile
+                </ctx.ui.Button>
+              </div>
+            </div>
+          </ctx.ui.Dialog>
+        )
+      })
+    }
+
+    const openManageProfilesDialog = () => {
+      const target = currentSessionTarget()
+      void refreshProfiles(target?.directory)
+
+      openDialog((handle) => {
+        const [removingId, setRemovingId] = createSignal<string | null>(null)
+        const [error, setError] = createSignal<string | null>(null)
+
+        const handleRemove = async (profile: AcpProfileInfo) => {
+          if (removingId()) return
+          setError(null)
+          setRemovingId(profile.id)
+          try {
+            const res = await getRpc().removeProfile(
+              { profileId: profile.id },
+              buildOpts(target?.directory),
+            )
+            setProfiles(res.profiles)
+            ctx.toast.show({
+              title: `Removed ${profile.name}`,
+              variant: "success",
+            })
+          } catch (err) {
+            setError(fmtErr(err))
+          } finally {
+            setRemovingId(null)
+          }
+        }
+
+        return (
+          <ctx.ui.Dialog
+            title="Manage Antigravity Profiles"
+            description="Switch between or manage isolated Antigravity ACP profiles."
+            size="normal"
+          >
+            <div class="agy-dialog-body">
+              <Show when={error()}>
+                {(msg) => (
+                  <div role="alert" class="agy-alert" data-tone="danger">
+                    <span class="agy-alert-body">{msg()}</span>
+                  </div>
+                )}
+              </Show>
+
+              <div class="agy-profile-list">
+                <For each={profiles()}>
+                  {(p) => (
+                    <div class="agy-profile-row">
+                      <div class="agy-profile-meta">
+                        <div class="agy-profile-title">
+                          <span>{p.name}</span>
+                          <span class="agy-chip">
+                            {p.runnerType === "wsl" ? `WSL2 · ${p.distro}` : "Native"}
+                          </span>
+                        </div>
+                        <span class="agy-profile-sub">
+                          {`${p.id} · ${p.modelCount} models`}
+                        </span>
+                      </div>
+                      <div class="agy-profile-actions">
+                        <ctx.ui.Button
+                          size="small"
+                          variant="neutral"
+                          onClick={() => {
+                            selectProfileInComposer(p.id)
+                            handle.close()
+                          }}
+                        >
+                          Use
+                        </ctx.ui.Button>
+                        <Show when={p.removable}>
+                          <ctx.ui.Button
+                            size="small"
+                            variant="ghost"
+                            busy={removingId() === p.id}
+                            onClick={() => void handleRemove(p)}
+                          >
+                            Remove
+                          </ctx.ui.Button>
+                        </Show>
+                      </div>
+                    </div>
+                  )}
+                </For>
+              </div>
+
+              <div class="agy-dialog-footer">
+                <ctx.ui.Button
+                  size="small"
+                  variant="neutral"
+                  onClick={() => {
+                    handle.close()
+                    openAddProfileDialog()
+                  }}
+                >
+                  + Add profile
+                </ctx.ui.Button>
+                <ctx.ui.Button size="small" variant="contrast" onClick={() => handle.close()}>
+                  Done
+                </ctx.ui.Button>
+              </div>
+            </div>
+          </ctx.ui.Dialog>
+        )
+      })
     }
 
     function AcpControlsPopover(input: ComposerPillMenuProps) {
@@ -690,13 +1315,21 @@ export default Plugin.define({
 
       const sessionID = () => input.session.id
       const directory = () => input.session.directory
-      const state = () => getSessionSignal(sessionID())[0]()
+      const profileId = () => {
+        const pid = input.screen.composer.model()?.providerID
+        return isAgyProvider(pid) ? pid! : ACP_PROVIDER_ID
+      }
+      const profileInfo = () => profiles().find((p) => p.id === profileId())
+      const state = () => getSessionSignal(stateKey(sessionID(), profileId()))[0]()
 
       const loadUsage = async (force = false) => {
         if (usageLoading()) return
         setUsageLoading(true)
         try {
-          const res = await getRpc().getUsage({ force }, buildOpts(directory()))
+          const res = await getRpc().getUsage(
+            { force, profileId: profileId() },
+            buildOpts(directory()),
+          )
           if (!ctx.signal.aborted) {
             setUsage(res)
             setNow(Date.now())
@@ -710,12 +1343,13 @@ export default Plugin.define({
         }
       }
 
-      // Refresh live status & quota each time the popover opens or navigates to another session
+      // Refresh live status & quota each time the popover opens or navigates to another session/profile
       createEffect(() => {
         const sid = sessionID()
+        const pid = profileId()
         const dir = directory()
         untrack(() => {
-          void fetchState(sid, dir, true)
+          void fetchState(sid, pid, dir, true)
           void loadUsage(false)
         })
       })
@@ -792,13 +1426,14 @@ export default Plugin.define({
       const selectMode = async (mode: AcpMode) => {
         if (modeSaving() !== null || activeMode() === mode) return
         const sid = sessionID()
+        const pid = profileId()
         const dir = directory()
         setActionError(null)
         setModeSaving(mode)
-        const gen = nextGen(sid)
+        const gen = nextGen(stateKey(sid, pid))
         try {
-          const next = await getRpc().setMode({ sessionID: sid, mode }, buildOpts(dir))
-          updateSessionState(sid, next, gen)
+          const next = await getRpc().setMode({ sessionID: sid, profileId: pid, mode }, buildOpts(dir))
+          updateSessionState(sid, pid, next, gen)
         } catch (err) {
           setActionError(fmtErr(err))
         } finally {
@@ -809,16 +1444,17 @@ export default Plugin.define({
       const selectCodeMode = async (nextCodeMode: boolean) => {
         if (codeModeSaving() || codeModeEnabled() === nextCodeMode) return
         const sid = sessionID()
+        const pid = profileId()
         const dir = directory()
         setActionError(null)
         setCodeModeSaving(true)
-        const gen = nextGen(sid)
+        const gen = nextGen(stateKey(sid, pid))
         try {
           const next = await getRpc().setCodeMode(
-            { sessionID: sid, codeModeEnabled: nextCodeMode },
+            { sessionID: sid, profileId: pid, codeModeEnabled: nextCodeMode },
             buildOpts(dir),
           )
-          updateSessionState(sid, next, gen)
+          updateSessionState(sid, pid, next, gen)
           ctx.toast.show({
             title: "ACP mode updated",
             description: nextCodeMode
@@ -836,12 +1472,13 @@ export default Plugin.define({
       const handleReloadModels = async () => {
         if (reloading()) return
         const sid = sessionID()
+        const pid = profileId()
         const dir = directory()
         setActionError(null)
         setReloading(true)
         try {
-          const res = await getRpc().reloadModels({}, buildOpts(dir))
-          void fetchState(sid, dir, true)
+          const res = await getRpc().reloadModels({ profileId: pid }, buildOpts(dir))
+          void fetchState(sid, pid, dir, true)
           ctx.toast.show({
             title: "Antigravity models refreshed",
             description: `${res.modelCount} models available`,
@@ -864,9 +1501,16 @@ export default Plugin.define({
           <div class="agy-status">
             <div class="agy-status-main">
               <span class="agy-dot" data-state={dotState()} aria-hidden="true" />
-              <span class="agy-status-text">{statusText()}</span>
+              <span class="agy-status-text">
+                {profileInfo()?.runnerType === "wsl"
+                  ? `${profileInfo()!.name} · ${statusText()}`
+                  : statusText()}
+              </span>
             </div>
             <div class="agy-meta-chips">
+              <Show when={profileInfo()?.runnerType === "wsl"}>
+                <span class="agy-chip">{`WSL2 · ${profileInfo()!.distro}`}</span>
+              </Show>
               <span class="agy-chip">{bridgeBadgeText()}</span>
             </div>
           </div>
@@ -1049,6 +1693,24 @@ export default Plugin.define({
               {`Models (${state()?.modelCount ?? 9})`}
             </ctx.ui.Button>
           </div>
+
+          <div class="agy-actions-row">
+            <ctx.ui.Button
+              size="small"
+              variant="neutral"
+              icon="plus"
+              onClick={() => openAddProfileDialog()}
+            >
+              Add profile
+            </ctx.ui.Button>
+            <ctx.ui.Button
+              size="small"
+              variant="neutral"
+              onClick={() => openManageProfilesDialog()}
+            >
+              Manage
+            </ctx.ui.Button>
+          </div>
         </div>
       )
     }
@@ -1058,22 +1720,22 @@ export default Plugin.define({
       order: 1000,
       show(input): ComposerPillView | undefined {
         const model = input.screen.composer.model()
-        if (model?.providerID !== ACP_PROVIDER_ID) return undefined
+        if (!isAgyProvider(model?.providerID)) return undefined
 
+        const profileId = model!.providerID
         const sessionID = input.session.id
         const directory = input.session.directory
-        const [readState] = untrack(() => getSessionSignal(sessionID))
-        scheduleInitialFetch(sessionID, directory)
-        // Pre-warm `agy acp` on selection/mount and on session switches while
-        // an Antigravity model stays selected — pill goes Standby -> Starting... -> Connected.
-        untrack(() => warmAcpSession(sessionID, directory))
+        const key = stateKey(sessionID, profileId)
+        const [readState] = untrack(() => getSessionSignal(key))
+        scheduleInitialFetch(sessionID, profileId, directory)
+        untrack(() => warmAcpSession(sessionID, profileId, directory))
 
         const state = readState()
         const activeMode: AcpMode = state?.mode ?? "auto"
         const cooldownActive = Boolean(state?.cooldownUntil && state.cooldownUntil > Date.now())
 
         if (state?.starting) {
-          untrack(() => scheduleStartingPoll(sessionID, directory))
+          untrack(() => scheduleStartingPoll(sessionID, profileId, directory))
         }
 
         const label = MODE_LABELS[activeMode]
@@ -1095,22 +1757,49 @@ export default Plugin.define({
           status = "Connected"
         }
 
+        const profileName =
+          profiles().find((p) => p.id === profileId)?.name ?? "Antigravity ACP"
+
         return {
           icon: "brain",
           label,
-          title: `Antigravity ACP — ${status}`,
+          title: `${profileName} — ${status}`,
           tone,
         }
       },
       menu: (input) => AcpControlsPopover(input),
     })
 
-    const currentSessionTarget = () => {
-      const cur = ctx.sessions.current()
-      if (!cur) return undefined
-      const directory = (cur as { readonly directory?: string }).directory ?? cur.location?.directory
-      return { sessionID: cur.id, directory }
-    }
+    ctx.add(
+      Command,
+      (): Command => ({
+        id: "add-profile",
+        title: "Antigravity ACP: Add Profile",
+        description: "Add a second isolated Antigravity account via WSL2 (Windows)",
+        keywords: "antigravity agy profile wsl account add new setup",
+        section: "model",
+        slash: { name: "agy-add-profile", arguments: true },
+        run: (input) => {
+          const rawArg = typeof input === "string" ? input : undefined
+          openAddProfileDialog(rawArg)
+        },
+      }),
+    )
+
+    ctx.add(
+      Command,
+      (): Command => ({
+        id: "profiles",
+        title: "Antigravity ACP: Manage Profiles",
+        description: "View, switch, or remove Antigravity ACP profiles",
+        keywords: "antigravity agy profiles accounts manage wsl remove",
+        section: "model",
+        slash: { name: "agy-profiles" },
+        run: () => {
+          openManageProfilesDialog()
+        },
+      }),
+    )
 
     ctx.add(
       Command,
@@ -1122,15 +1811,13 @@ export default Plugin.define({
         run: async () => {
           const target = currentSessionTarget()
           if (!target) return
-          // Capture the generation BEFORE the reset RPC: only this reset may
-          // install its result, so a late reset response cannot overwrite a
-          // newer setCodeMode update that landed mid-flight.
-          const gen = nextGen(target.sessionID)
+          const pid = activeProfileIdFromComposer()
+          const gen = nextGen(stateKey(target.sessionID, pid))
           const next = await getRpc().resetSession(
-            { sessionID: target.sessionID },
+            { sessionID: target.sessionID, profileId: pid },
             buildOpts(target.directory),
           )
-          updateSessionState(target.sessionID, next, gen)
+          updateSessionState(target.sessionID, pid, next, gen)
           ctx.toast.show({ title: "Antigravity ACP session reset", variant: "success" })
         },
       }),
@@ -1145,8 +1832,9 @@ export default Plugin.define({
         slash: { name: "agy-reload" },
         run: async () => {
           const target = currentSessionTarget()
-          const res = await getRpc().reloadModels({}, buildOpts(target?.directory))
-          if (target) void fetchState(target.sessionID, target.directory, true)
+          const pid = activeProfileIdFromComposer()
+          const res = await getRpc().reloadModels({ profileId: pid }, buildOpts(target?.directory))
+          if (target) void fetchState(target.sessionID, pid, target.directory, true)
           ctx.toast.show({
             title: "Antigravity models refreshed",
             description: `${res.modelCount} models available`,
@@ -1165,7 +1853,11 @@ export default Plugin.define({
         slash: { name: "agy-usage" },
         run: async () => {
           const target = currentSessionTarget()
-          const summary = await getRpc().getUsage({ force: true }, buildOpts(target?.directory))
+          const pid = activeProfileIdFromComposer()
+          const summary = await getRpc().getUsage(
+            { force: true, profileId: pid },
+            buildOpts(target?.directory),
+          )
           ctx.toast.show({
             title: summary.error ? "Antigravity quota error" : "Antigravity Quota & Resets",
             description: fmtUsageToastBody(summary, Date.now()),

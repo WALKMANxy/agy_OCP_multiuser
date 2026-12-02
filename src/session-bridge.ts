@@ -37,6 +37,7 @@ import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "
 import { acquireConversationLock, LockHold } from "./conversation-lock.js"
 import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
+import type { AcpRunnerConfig } from "./profiles.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -256,14 +257,25 @@ function isGlobalBreakerError(message: string): boolean {
   return /\(code 403\)|PERMISSION_DENIED/i.test(message)
 }
 
-let sharedCatalog: readonly AcpDiscoveredModel[] | undefined
-let sharedCatalogUpdatedAt = 0
-let sharedDiscoveryPromise: Promise<readonly AcpDiscoveredModel[]> | undefined
+interface SharedCatalogSlot {
+  catalog?: readonly AcpDiscoveredModel[]
+  updatedAt: number
+  discoveryPromise?: Promise<readonly AcpDiscoveredModel[]>
+}
+
+const sharedCatalogByProfile = new Map<string, SharedCatalogSlot>()
+
+function getSharedCatalogSlot(profileId: string): SharedCatalogSlot {
+  let slot = sharedCatalogByProfile.get(profileId)
+  if (!slot) {
+    slot = { updatedAt: 0 }
+    sharedCatalogByProfile.set(profileId, slot)
+  }
+  return slot
+}
 
 export function resetSharedCatalogForTests(): void {
-  sharedCatalog = undefined
-  sharedCatalogUpdatedAt = 0
-  sharedDiscoveryPromise = undefined
+  sharedCatalogByProfile.clear()
 }
 
 function isValidCatalog(raw: unknown): raw is readonly AcpDiscoveredModel[] {
@@ -442,12 +454,21 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly profileId: string
+  private readonly runner: AcpRunnerConfig
+  private readonly defaultCodeMode: boolean
+  private readonly storageKeyPrefix: string
+  private readonly preambleStorageKeyPrefix: string
+  private readonly cooldownStorageKey: string
+  private readonly modelCatalogStorageKey: string
 
   constructor(
     private readonly ctx: Plugin.Context,
     private readonly defaultCwd: string,
     onStateChanged?: (sessionID: string) => void,
     options?: {
+      readonly profileId?: string
+      readonly runner?: AcpRunnerConfig
       readonly onCatalogChanged?: () => void
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
@@ -455,15 +476,24 @@ export class SessionBridgeManager {
       readonly readPreamble?: typeof readAcpPreamble
     },
   ) {
+    this.profileId = options?.profileId || ACP_PROVIDER_ID
+    this.runner = options?.runner ?? { type: "native" }
+    this.defaultCodeMode = this.runner.type !== "wsl"
+    this.storageKeyPrefix = `${this.profileId}:session:`
+    this.preambleStorageKeyPrefix = `${this.profileId}:preamble:`
+    this.cooldownStorageKey = `${this.profileId}:cooldown`
+    this.modelCatalogStorageKey = `${this.profileId}:model-catalog:v1`
     this.onStateChanged = onStateChanged
     this.onCatalogChanged = options?.onCatalogChanged
-    this.discoverModelsFn = options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd))
+    this.discoverModelsFn =
+      options?.discoverModels ?? ((cwd) => discoverAcpModels(cwd, { runner: this.runner }))
     this.createProcFn = options?.createProc
       ? (opts) => {
           const release = opts.lockHold?.ref()
           try {
             const proc = options.createProc!({
               ...opts,
+              runner: opts.runner ?? this.runner,
               onExit: (...args) => {
                 release?.()
                 opts.onExit?.(...args)
@@ -483,10 +513,11 @@ export class SessionBridgeManager {
             throw err
           }
         }
-      : (opts) => new AcpProcess(opts)
+      : (opts) => new AcpProcess({ ...opts, runner: opts.runner ?? this.runner })
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
-    if (sharedCatalog && sharedCatalog.length > 0) {
-      this.catalog = sharedCatalog
+    const slot = getSharedCatalogSlot(this.profileId)
+    if (slot.catalog && slot.catalog.length > 0) {
+      this.catalog = slot.catalog
     }
     this.mcpRelay = new McpRelayServer({
       getTools: (sessionID) => {
@@ -514,25 +545,26 @@ export class SessionBridgeManager {
   }
 
   async loadCachedModels(): Promise<{ readonly stale: boolean; readonly changed: boolean }> {
-    if (sharedCatalog && sharedCatalog.length > 0) {
+    const slot = getSharedCatalogSlot(this.profileId)
+    if (slot.catalog && slot.catalog.length > 0) {
       const prevSig = catalogSignature(this.catalog)
-      this.catalog = sharedCatalog
+      this.catalog = slot.catalog
       return {
-        stale: Date.now() - sharedCatalogUpdatedAt > MODEL_CATALOG_TTL_MS,
-        changed: prevSig !== catalogSignature(sharedCatalog),
+        stale: Date.now() - slot.updatedAt > MODEL_CATALOG_TTL_MS,
+        changed: prevSig !== catalogSignature(slot.catalog),
       }
     }
 
     try {
       const raw = (await Effect.runPromise(
-        this.ctx.storage.get(MODEL_CATALOG_STORAGE_KEY),
+        this.ctx.storage.get(this.modelCatalogStorageKey),
       )) as { readonly updatedAt?: unknown; readonly models?: unknown } | undefined
       if (raw && typeof raw === "object" && isValidCatalog(raw.models)) {
         const normalized = normalizeCatalog(raw.models)
         const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0
         const prevSig = catalogSignature(this.catalog)
-        sharedCatalog = normalized
-        sharedCatalogUpdatedAt = updatedAt
+        slot.catalog = normalized
+        slot.updatedAt = updatedAt
         this.catalog = normalized
         return {
           stale: Date.now() - updatedAt > MODEL_CATALOG_TTL_MS,
@@ -550,7 +582,7 @@ export class SessionBridgeManager {
   ): Promise<void> {
     try {
       await Effect.runPromise(
-        this.ctx.storage.set(MODEL_CATALOG_STORAGE_KEY, {
+        this.ctx.storage.set(this.modelCatalogStorageKey, {
           version: 1,
           updatedAt,
           models: models as unknown as any,
@@ -562,34 +594,35 @@ export class SessionBridgeManager {
   async refreshModels(options?: {
     readonly force?: boolean
   }): Promise<{ readonly models: readonly AcpDiscoveredModel[]; readonly changed: boolean }> {
+    const slot = getSharedCatalogSlot(this.profileId)
     if (
       !options?.force &&
-      sharedCatalog &&
-      sharedCatalog.length > 0 &&
-      Date.now() - sharedCatalogUpdatedAt <= MODEL_CATALOG_TTL_MS
+      slot.catalog &&
+      slot.catalog.length > 0 &&
+      Date.now() - slot.updatedAt <= MODEL_CATALOG_TTL_MS
     ) {
-      const changed = catalogSignature(this.catalog) !== catalogSignature(sharedCatalog)
-      this.catalog = sharedCatalog
+      const changed = catalogSignature(this.catalog) !== catalogSignature(slot.catalog)
+      this.catalog = slot.catalog
       return { models: this.catalog, changed }
     }
 
-    if (!sharedDiscoveryPromise) {
-      sharedDiscoveryPromise = (async () => {
+    if (!slot.discoveryPromise) {
+      slot.discoveryPromise = (async () => {
         const discovered = await this.discoverModelsFn(this.defaultCwd)
         const normalized = normalizeCatalog(discovered)
         if (normalized.length > 0) {
           const updatedAt = Date.now()
-          sharedCatalog = normalized
-          sharedCatalogUpdatedAt = updatedAt
+          slot.catalog = normalized
+          slot.updatedAt = updatedAt
           await this.persistCatalog(normalized, updatedAt)
         }
         return normalized
       })().finally(() => {
-        sharedDiscoveryPromise = undefined
+        slot.discoveryPromise = undefined
       })
     }
 
-    const normalized = await sharedDiscoveryPromise
+    const normalized = await slot.discoveryPromise
     if (normalized.length === 0) {
       return { models: this.catalog, changed: false }
     }
@@ -646,9 +679,9 @@ export class SessionBridgeManager {
           }
         }
         // Legacy single-key shape (pre-bucket) migrates into the global bucket.
-        applyRecord("global", await read(COOLDOWN_STORAGE_KEY))
+        applyRecord("global", await read(this.cooldownStorageKey))
         for (const bucket of COOLDOWN_BUCKETS) {
-          applyRecord(bucket, await read(`${COOLDOWN_STORAGE_KEY}:${bucket}`))
+          applyRecord(bucket, await read(`${this.cooldownStorageKey}:${bucket}`))
         }
       })()
     }
@@ -659,7 +692,7 @@ export class SessionBridgeManager {
     try {
       Effect.runFork(
         this.ctx.storage
-          .set(`${COOLDOWN_STORAGE_KEY}:${bucket}`, { until, reason })
+          .set(`${this.cooldownStorageKey}:${bucket}`, { until, reason })
           .pipe(Effect.catch(() => Effect.void)),
       )
     } catch {}
@@ -705,7 +738,7 @@ export class SessionBridgeManager {
         sessionID,
         cwd: this.defaultCwd,
         mode: "auto",
-        codeModeEnabled: true,
+        codeModeEnabled: this.defaultCodeMode,
         lastError: null,
         startGeneration: 0,
       }
@@ -974,7 +1007,7 @@ export class SessionBridgeManager {
     const hold = new LockHold([first.fd])
     const release = hold.ref()!
     try {
-      const value = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${s.sessionID}`))
+      const value = await Effect.runPromise(this.ctx.storage.get(`${this.storageKeyPrefix}${s.sessionID}`))
       if (typeof value === "string" && value.length > 0) {
         const second = await acquireConversationLock("native", value)
         if (second.kind !== "held") throw new ConversationLockError(second.kind === "busy")
@@ -1360,7 +1393,7 @@ export class SessionBridgeManager {
 
   private async runStorageGet(sessionID: string): Promise<string | undefined> {
     try {
-      const val = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${sessionID}`))
+      const val = await Effect.runPromise(this.ctx.storage.get(`${this.storageKeyPrefix}${sessionID}`))
       return typeof val === "string" && val.length > 0 ? val : undefined
     } catch {
       return undefined
@@ -1372,7 +1405,7 @@ export class SessionBridgeManager {
     if (process.platform === "linux" && !claim) return
     try {
       await Effect.runPromise(
-        this.ctx.storage.set(`${STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
+        this.ctx.storage.set(`${this.storageKeyPrefix}${sessionID}`, acpSessionId),
       )
     } catch {} finally { claim?.() }
   }
@@ -1382,10 +1415,10 @@ export class SessionBridgeManager {
     if (process.platform === "linux" && !claim) return
     try {
       try {
-        await Effect.runPromise(this.ctx.storage.remove(`${STORAGE_KEY_PREFIX}${sessionID}`))
+        await Effect.runPromise(this.ctx.storage.remove(`${this.storageKeyPrefix}${sessionID}`))
       } catch {}
       try {
-        await Effect.runPromise(this.ctx.storage.remove(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`))
+        await Effect.runPromise(this.ctx.storage.remove(`${this.preambleStorageKeyPrefix}${sessionID}`))
       } catch {}
     } finally {
       claim?.()
@@ -1395,7 +1428,7 @@ export class SessionBridgeManager {
   private async runPreambleDeliveredGet(sessionID: string): Promise<string | undefined> {
     try {
       const val = await Effect.runPromise(
-        this.ctx.storage.get(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`),
+        this.ctx.storage.get(`${this.preambleStorageKeyPrefix}${sessionID}`),
       )
       return typeof val === "string" && val.length > 0 ? val : undefined
     } catch {
@@ -1408,7 +1441,7 @@ export class SessionBridgeManager {
     if (process.platform === "linux" && !claim) return
     try {
       await Effect.runPromise(
-        this.ctx.storage.set(`${PREAMBLE_STORAGE_KEY_PREFIX}${sessionID}`, acpSessionId),
+        this.ctx.storage.set(`${this.preambleStorageKeyPrefix}${sessionID}`, acpSessionId),
       )
     } catch {} finally {
       claim?.()
@@ -1564,7 +1597,7 @@ export class SessionBridgeManager {
       let storedId: string | undefined
       if (hold) {
         try {
-          const value = await Effect.runPromise(this.ctx.storage.get(`${STORAGE_KEY_PREFIX}${s.sessionID}`))
+          const value = await Effect.runPromise(this.ctx.storage.get(`${this.storageKeyPrefix}${s.sessionID}`))
           storedId = typeof value === "string" && value.length > 0 ? value : undefined
         } catch { throw new ConversationLockError(false) }
         throwIfStale()
@@ -1709,8 +1742,9 @@ export class SessionBridgeManager {
           if (live.length > 0 && catalogSignature(live) !== catalogSignature(this.catalog)) {
             const updatedAt = Date.now()
             this.catalog = live
-            sharedCatalog = live
-            sharedCatalogUpdatedAt = updatedAt
+            const slot = getSharedCatalogSlot(this.profileId)
+            slot.catalog = live
+            slot.updatedAt = updatedAt
             void this.persistCatalog(live, updatedAt)
             if (!this.disposed) {
               this.onCatalogChanged?.()

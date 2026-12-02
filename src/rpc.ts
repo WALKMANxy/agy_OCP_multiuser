@@ -16,10 +16,22 @@ export interface AcpSessionState {
   readonly cooldownUntil: number | null
 }
 
+export interface AcpProfileInfo {
+  readonly id: string
+  readonly name: string
+  readonly runnerType: "native" | "wsl"
+  readonly distro: string | null
+  readonly binaryPath: string | null
+  readonly source: "builtin" | "option" | "registry"
+  readonly removable: boolean
+  readonly modelCount: number
+}
+
 const sessionIdSchema = {
   type: "object",
   properties: {
     sessionID: { type: "string" },
+    profileId: { type: "string" },
   },
   required: ["sessionID"],
   additionalProperties: false,
@@ -53,6 +65,22 @@ const stateSchema = {
     "lastError",
     "cooldownUntil",
   ],
+  additionalProperties: false,
+} as const
+
+const profileInfoSchema = {
+  type: "object",
+  properties: {
+    id: { type: "string" },
+    name: { type: "string" },
+    runnerType: { type: "string", enum: ["native", "wsl"] },
+    distro: { anyOf: [{ type: "string" }, { type: "null" }] },
+    binaryPath: { anyOf: [{ type: "string" }, { type: "null" }] },
+    source: { type: "string", enum: ["builtin", "option", "registry"] },
+    removable: { type: "boolean" },
+    modelCount: { type: "number" },
+  },
+  required: ["id", "name", "runnerType", "distro", "binaryPath", "source", "removable", "modelCount"],
   additionalProperties: false,
 } as const
 
@@ -127,6 +155,7 @@ export const AcpRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
+          profileId: { type: "string" },
           mode: { type: "string", enum: ["auto", "accept-edits", "default", "plan"] },
         },
         required: ["sessionID", "mode"],
@@ -139,6 +168,7 @@ export const AcpRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
+          profileId: { type: "string" },
           codeModeEnabled: { type: "boolean" },
         },
         required: ["sessionID", "codeModeEnabled"],
@@ -155,6 +185,7 @@ export const AcpRpc = Rpc.define({
         type: "object",
         properties: {
           sessionID: { type: "string" },
+          profileId: { type: "string" },
         },
         additionalProperties: false,
       },
@@ -163,7 +194,9 @@ export const AcpRpc = Rpc.define({
     reloadModels: {
       input: {
         type: "object",
-        properties: {},
+        properties: {
+          profileId: { type: "string" },
+        },
         additionalProperties: false,
       },
       output: {
@@ -180,10 +213,94 @@ export const AcpRpc = Rpc.define({
         type: "object",
         properties: {
           force: { type: "boolean" },
+          profileId: { type: "string" },
         },
         additionalProperties: false,
       },
       output: usageSchema,
+    },
+    listProfiles: {
+      input: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          profiles: { type: "array", items: profileInfoSchema },
+          platform: { type: "string" },
+          wslSupported: { type: "boolean" },
+          wslDistros: { type: "array", items: { type: "string" } },
+        },
+        required: ["profiles", "platform", "wslSupported", "wslDistros"],
+        additionalProperties: false,
+      },
+    },
+    checkWslDistro: {
+      input: {
+        type: "object",
+        properties: {
+          distro: { type: "string" },
+          binaryPath: { type: "string" },
+        },
+        required: ["distro"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          installed: { type: "boolean" },
+          resolvedPath: { anyOf: [{ type: "string" }, { type: "null" }] },
+          error: { anyOf: [{ type: "string" }, { type: "null" }] },
+        },
+        required: ["installed", "resolvedPath", "error"],
+        additionalProperties: false,
+      },
+    },
+    addProfile: {
+      input: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          id: { type: "string" },
+          distro: { type: "string" },
+          binaryPath: { type: "string" },
+        },
+        required: ["name", "distro"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          profile: profileInfoSchema,
+          profiles: { type: "array", items: profileInfoSchema },
+          agyInstalled: { type: "boolean" },
+          agyPath: { anyOf: [{ type: "string" }, { type: "null" }] },
+          warning: { anyOf: [{ type: "string" }, { type: "null" }] },
+        },
+        required: ["profile", "profiles", "agyInstalled", "agyPath", "warning"],
+        additionalProperties: false,
+      },
+    },
+    removeProfile: {
+      input: {
+        type: "object",
+        properties: {
+          profileId: { type: "string" },
+        },
+        required: ["profileId"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: {
+          removedId: { type: "string" },
+          profiles: { type: "array", items: profileInfoSchema },
+        },
+        required: ["removedId", "profiles"],
+        additionalProperties: false,
+      },
     },
   },
   events: {},

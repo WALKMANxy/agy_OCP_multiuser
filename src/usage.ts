@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process"
 import { buildAgySpawnEnv, resolveAgyBinary } from "./acp-client.js"
+import { buildRunnerSpawnSpec, type AcpRunnerConfig } from "./profiles.js"
 import type { AcpQuotaBucket, AcpQuotaGroup, AcpUsageSummary } from "./rpc.js"
 
 const USAGE_CACHE_TTL_MS = 60_000
@@ -72,66 +73,73 @@ export function parseAgyUsageOutput(stdout: string, fetchedAt = Date.now()): Acp
 
 export type UsageRunner = (cwd: string) => Promise<{ stdout: string; stderr: string; code: number | null }>
 
-function defaultUsageRunner(cwd: string): Promise<{ stdout: string; stderr: string; code: number | null }> {
-  return new Promise((resolve, reject) => {
-    let binary: string
-    try {
-      binary = resolveAgyBinary()
-    } catch (err) {
-      reject(err)
-      return
-    }
-
-    const child = spawn(binary, ["--print", "/usage", "--output-format", "json"], {
-      cwd,
-      env: buildAgySpawnEnv(),
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    })
-
-    let stdout = ""
-    let stderr = ""
-    let settled = false
-
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
+function makeDefaultUsageRunner(runnerConfig?: AcpRunnerConfig): UsageRunner {
+  return (cwd: string): Promise<{ stdout: string; stderr: string; code: number | null }> =>
+    new Promise((resolve, reject) => {
+      let spec
       try {
-        child.kill()
-      } catch {}
-      reject(new Error(`agy /usage timed out after ${USAGE_TIMEOUT_MS / 1000}s`))
-    }, USAGE_TIMEOUT_MS)
+        spec = buildRunnerSpawnSpec(
+          runnerConfig ?? { type: "native" },
+          ["--print", "/usage", "--output-format", "json"],
+          cwd,
+          () => resolveAgyBinary(),
+        )
+      } catch (err) {
+        reject(err)
+        return
+      }
 
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdout += chunk.toString("utf8")
+      const child = spawn(spec.command, [...spec.args], {
+        cwd: spec.spawnCwd,
+        env: buildAgySpawnEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true,
+      })
+
+      let stdout = ""
+      let stderr = ""
+      let settled = false
+
+      const timer = setTimeout(() => {
+        if (settled) return
+        settled = true
+        try {
+          child.kill()
+        } catch {}
+        reject(new Error(`agy /usage timed out after ${USAGE_TIMEOUT_MS / 1000}s`))
+      }, USAGE_TIMEOUT_MS)
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8")
+      })
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8")
+      })
+      child.on("error", (err) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        reject(err)
+      })
+      child.on("close", (code) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve({ stdout, stderr, code })
+      })
     })
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderr += chunk.toString("utf8")
-    })
-    child.on("error", (err) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      reject(err)
-    })
-    child.on("close", (code) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve({ stdout, stderr, code })
-    })
-  })
 }
 
 export function createAgyUsageFetcher(options?: {
   readonly cwd?: string
   readonly ttlMs?: number
   readonly runner?: UsageRunner
+  readonly runnerConfig?: AcpRunnerConfig
   readonly now?: () => number
 }) {
   const cwd = options?.cwd ?? process.cwd()
   const ttlMs = options?.ttlMs ?? USAGE_CACHE_TTL_MS
-  const runner = options?.runner ?? defaultUsageRunner
+  const runner = options?.runner ?? makeDefaultUsageRunner(options?.runnerConfig)
   const now = options?.now ?? (() => Date.now())
 
   let cached: AcpUsageSummary | null = null

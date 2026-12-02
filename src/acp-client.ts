@@ -4,6 +4,11 @@ import os from "node:os"
 import path from "node:path"
 import { StringDecoder } from "node:string_decoder"
 import type { LockHold } from "./conversation-lock.js"
+import {
+  buildRunnerSpawnSpec,
+  windowsPathToWslPath,
+  type AcpRunnerConfig,
+} from "./profiles.js"
 
 export class AgyNotFoundError extends Error {
   constructor(binary: string) {
@@ -382,6 +387,7 @@ export interface AcpProcessOptions {
   readonly lockHold?: LockHold
   readonly cwd: string
   readonly binaryPath?: string
+  readonly runner?: AcpRunnerConfig
   readonly extraDirs?: readonly string[]
   readonly dangerouslySkipPermissions?: boolean
   readonly onUpdate?: (sessionId: string, update: AcpSessionUpdate) => void
@@ -486,25 +492,33 @@ export class AcpProcess {
   private closed = false
   private exitNotified = false
   private binary: string
+  private readonly mapPath: (p: string) => string
 
   constructor(private readonly options: AcpProcessOptions) {
-    const args = ["acp", "--stdio", "--process-per-session"]
+    const isWsl = options.runner?.type === "wsl"
+    this.mapPath = isWsl ? windowsPathToWslPath : (p) => p
+
+    const agyArgs = ["acp", "--stdio", "--process-per-session"]
     if (options.dangerouslySkipPermissions) {
-      args.push("--dangerously-skip-permissions")
+      agyArgs.push("--dangerously-skip-permissions")
     }
     for (const dir of options.extraDirs ?? []) {
-      if (dir) args.push("--add-dir", dir)
+      if (dir) agyArgs.push("--add-dir", this.mapPath(dir))
     }
 
-    const binary = options.binaryPath ?? resolveAgyBinary()
+    const runner: AcpRunnerConfig = options.binaryPath
+      ? { type: "native", binaryPath: options.binaryPath }
+      : (options.runner ?? { type: "native" })
+    const spec = buildRunnerSpawnSpec(runner, agyArgs, options.cwd, () => resolveAgyBinary())
+    const binary = spec.command
     this.binary = binary
     if (options.lockHold) {
       this.unlock = options.lockHold.ref()
       if (!this.unlock) throw new Error("conversation lock was already released")
     }
     try {
-      this.proc = spawn(binary, args, {
-        cwd: options.cwd,
+      this.proc = spawn(binary, [...spec.args], {
+        cwd: spec.spawnCwd,
         stdio: ["pipe", "pipe", "pipe", ...(options.lockHold?.fds ?? [])],
         env: buildAgySpawnEnv(),
         detached: process.platform !== "win32",
@@ -873,7 +887,7 @@ export class AcpProcess {
     readonly mcpServers?: readonly AcpMcpServerHttp[]
   }): Promise<any> {
     const payload: any = {
-      cwd: params.cwd,
+      cwd: this.mapPath(params.cwd),
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
     return this.request("session/new", payload, 30_000)
@@ -886,7 +900,7 @@ export class AcpProcess {
   }): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,
-      cwd: params.cwd,
+      cwd: this.mapPath(params.cwd),
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
     return this.request("session/resume", payload, 20_000)
@@ -1019,9 +1033,9 @@ export class AcpProcess {
 
 export async function discoverAcpModels(
   cwd: string,
-  options?: { readonly binaryPath?: string },
+  options?: { readonly binaryPath?: string; readonly runner?: AcpRunnerConfig },
 ): Promise<readonly AcpDiscoveredModel[]> {
-  const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath })
+  const proc = new AcpProcess({ cwd, binaryPath: options?.binaryPath, runner: options?.runner })
   try {
     await proc.initialize()
     const sess = await proc.newSession({ cwd, mcpServers: [] })
