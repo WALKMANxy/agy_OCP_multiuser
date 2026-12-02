@@ -801,7 +801,7 @@ export default Plugin.define({
 
     ctx.add(ComposerPill, {
       id: "controls",
-      order: -10,
+      order: 1000,
       show(input): ComposerPillView | undefined {
         const model = input.screen.composer.model()
         if (model?.providerID !== ACP_PROVIDER_ID) return undefined
@@ -822,28 +822,29 @@ export default Plugin.define({
           untrack(() => scheduleStartingPoll(sessionID, directory))
         }
 
-        let label = `ACP · ${MODE_LABELS[activeMode]}`
+        const label = MODE_LABELS[activeMode]
         let tone: ComposerPillTone | undefined
+        let status = "Standby"
         if (state?.busy) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Running`
           tone = "success"
+          status = "Running"
         } else if (state?.starting) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Starting...`
+          status = "Starting..."
         } else if (cooldownActive) {
-          label = "ACP · Cooldown"
           tone = "warning"
+          status = "Cooldown"
         } else if (state?.lastError) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Error`
           tone = "danger"
+          status = "Error"
         } else if (state?.connected) {
-          label = `ACP · ${MODE_LABELS[activeMode]} · Connected`
           tone = "success"
+          status = "Connected"
         }
 
         return {
           icon: "brain",
           label,
-          title: "Antigravity ACP",
+          title: `Antigravity ACP — ${status}`,
           tone,
         }
       },
