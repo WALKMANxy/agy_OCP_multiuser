@@ -916,6 +916,9 @@ export default Plugin.define({
     const pillUsageSignals = new Map<string, [Accessor<AcpUsageSummary | undefined>, Setter<AcpUsageSummary | undefined>]>()
     const pillUsageInFlight = new Set<string>()
     const pillUsageRequested = new Set<string>()
+    /** Bumped when a profile's pill quota is cleared (removed); older responses are dropped. */
+    const pillUsageGeneration = new Map<string, number>()
+    const pillClearedAt = new Map<string, number>()
     const getPillUsageSignal = (profileId: string) => {
       let entry = pillUsageSignals.get(profileId)
       if (!entry) {
@@ -926,6 +929,8 @@ export default Plugin.define({
     }
     const setPillUsage = (profileId: string, summary: AcpUsageSummary) => {
       if (summary.error || summary.groups.length === 0) return
+      // Never data from before the profile was removed (a recreated profile is another account).
+      if (summary.fetchedAt < (pillClearedAt.get(profileId) ?? 0)) return
       const [read, set] = getPillUsageSignal(profileId)
       if (!read() || summary.fetchedAt >= read()!.fetchedAt) set(summary)
     }
@@ -933,14 +938,18 @@ export default Plugin.define({
     const refreshPillUsage = (profileId: string, directory?: string) => {
       if (pillUsageInFlight.has(profileId) || ctx.signal.aborted) return
       pillUsageInFlight.add(profileId)
+      const generation = pillUsageGeneration.get(profileId) ?? 0
+      const current = () => (pillUsageGeneration.get(profileId) ?? 0) === generation
       queueMicrotask(() => {
         void getRpc()
           .getUsage({ force: false, profileId }, buildOpts(directory))
           .then((res: AcpUsageSummary) => {
-            if (!ctx.signal.aborted) setPillUsage(profileId, res)
+            if (!ctx.signal.aborted && current()) setPillUsage(profileId, res)
           })
           .catch(() => {})
-          .finally(() => pillUsageInFlight.delete(profileId))
+          .finally(() => {
+            if (current()) pillUsageInFlight.delete(profileId)
+          })
       })
     }
 
@@ -957,6 +966,9 @@ export default Plugin.define({
       )
     }
     const clearPillUsage = (profileId: string) => {
+      pillUsageGeneration.set(profileId, (pillUsageGeneration.get(profileId) ?? 0) + 1)
+      pillClearedAt.set(profileId, Date.now())
+      pillUsageInFlight.delete(profileId)
       pillUsageSignals.get(profileId)?.[1](undefined)
       pillUsageRequested.delete(profileId)
     }
@@ -1416,11 +1428,14 @@ export default Plugin.define({
       const profileInfo = () => profiles().find((p) => p.id === profileId())
       const state = () => getSessionSignal(stateKey(sessionID(), profileId()))[0]()
 
+      /** The profile whose usage request is in flight (one per profile; a switch starts its own). */
+      let loadingFor: string | undefined
       const loadUsage = async (force = false) => {
-        if (usageLoading()) return
-        setUsageLoading(true)
         // The profile this request is for: the composer may switch profiles before it returns.
         const requestedProfile = profileId()
+        if (usageLoading() && loadingFor === requestedProfile) return
+        loadingFor = requestedProfile
+        setUsageLoading(true)
         try {
           const res = await getRpc().getUsage(
             { force, profileId: requestedProfile },
@@ -1433,11 +1448,14 @@ export default Plugin.define({
             setNow(Date.now())
           }
         } catch (err) {
-          if (!ctx.signal.aborted) {
+          if (!ctx.signal.aborted && profileId() === requestedProfile) {
             setUsage({ fetchedAt: Date.now(), groups: [], error: fmtErr(err) })
           }
         } finally {
-          setUsageLoading(false)
+          if (loadingFor === requestedProfile) {
+            loadingFor = undefined
+            setUsageLoading(false)
+          }
         }
       }
 
