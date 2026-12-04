@@ -123,7 +123,14 @@ describe("Code Mode on WSL profiles", () => {
     const script = decodeScript(servers[0])
     const port = (bridge as any).mcpRelay.boundPort
     expect(script).toContain(`'http://127.0.0.1:${port}/mcp/ses-wsl'`)
-    expect(script).toContain((bridge as any).mcpRelay.authHeaders("ses-wsl")[0].value)
+    // The token travels in the environment (forwarded through WSLENV), never in argv.
+    const token = (bridge as any).mcpRelay.authHeaders("ses-wsl")[0].value
+    expect(script).not.toContain(token)
+    expect(servers[0].args.join(" ")).not.toContain(token)
+    expect(servers[0].env).toEqual([
+      { name: "AGY_OC_RELAY_AUTH", value: token },
+      { name: "WSLENV", value: "AGY_OC_RELAY_AUTH" },
+    ])
     expect(checks).toEqual(["Ubuntu"])
     expect(bridge.getState("ses-wsl").codeModeEnabled).toBe(true)
     await bridge.disposeAll()
@@ -188,6 +195,27 @@ describe("Code Mode on WSL profiles", () => {
     expect((await bridge.ensureWslRelayReachable()).ok).toBe(true)
     expect(count).toBe(2)
     await bridge.disposeAll()
+  })
+
+  test("a successful check superseded by a toggle still gives its session the bridge", async () => {
+    let releaseFirst!: (r: any) => void
+    let count = 0
+    const env = makeWslBridge({ ok: true }, () => {
+      count++
+      if (count === 1) return new Promise((r) => (releaseFirst = r))
+      return Promise.resolve({ path: PS_WSL_PATH })
+    })
+    const first = turn(env.bridge, "ses-a")
+    for (let i = 0; i < 40 && count === 0; i++) await new Promise((r) => setTimeout(r, 5))
+    // Another session re-enables Code Mode while A's check runs (bumps the check generation).
+    await env.bridge.setCodeMode("ses-b", false)
+    await env.bridge.setCodeMode("ses-b", true)
+    releaseFirst({ path: PS_WSL_PATH })
+    await first
+    expect(env.newSessionParams[0].mcpServers).toHaveLength(1)
+    expect(env.newSessionParams[0].mcpServers[0].command).toBe(PS_WSL_PATH)
+    expect(env.bridge.getState("ses-a").codeModeEnabled).toBe(true)
+    await env.bridge.disposeAll()
   })
 
   test("the relay never listens beyond loopback", async () => {
@@ -295,7 +323,8 @@ describe.skipIf(process.platform !== "win32")("stdio forwarder (Windows PowerShe
     })
     await relay.start()
     const server = wslRelayStdioServer("oc", "unused", relay.urlForSession("S"), relay.authHeaders("S")[0].value)
-    const child = spawn(windowsPowershellPath(), [...server.args], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] })
+    const childEnv = { ...process.env, ...Object.fromEntries(server.env.map((e) => [e.name, e.value])) }
+    const child = spawn(windowsPowershellPath(), [...server.args], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: childEnv })
     const lines: any[] = []
     let buf = ""
     let stderr = ""
@@ -331,6 +360,13 @@ describe.skipIf(process.platform !== "win32")("stdio forwarder (Windows PowerShe
     expect(lines.map((l) => l.id)).toEqual(["b"])
     expect(lines[0].result.content[0].text).toBe("echo héllo ✓")
 
+    // Long params before the id, and a nested params.id: the top-level id is used.
+    send({ params: { name: "echo", arguments: { text: "x".repeat(2000) }, id: "nested" }, jsonrpc: "2.0", method: "tools/call", id: 7 })
+    await waitFor(() => lines.some((l) => l.id === 7))
+    expect(lines.some((l) => l.id === "nested")).toBe(false)
+
+    // Cancellation matches ids exactly ("A" does not cancel "a").
+    send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "A" } })
     send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1, reason: "user" } })
     await waitFor(() => slowAborted)
     // A revoked token comes back as a JSON-RPC error for that request.
@@ -340,16 +376,24 @@ describe.skipIf(process.platform !== "win32")("stdio forwarder (Windows PowerShe
     expect(lines.find((l) => l.id === 3).error.message).toContain("HTTP 401")
     expect(lines.some((l) => l.id === 1)).toBe(false)
 
+    // Relay gone: a request gets an error reply with its id; a notification gets nothing
+    // (every line written so far parsed as JSON, or JSON.parse above would have thrown).
+    await relay.stop()
+    send({ jsonrpc: "2.0", method: "notifications/initialized" })
+    send({ jsonrpc: "2.0", id: "after-stop", method: "tools/list" })
+    await waitFor(() => lines.some((l) => l.id === "after-stop"))
+    expect(lines.find((l) => l.id === "after-stop").error.code).toBe(-32603)
+    expect(lines.every((l) => l.id !== undefined && l.id !== null)).toBe(true)
+
     child.stdin.end()
     const code = await new Promise<number | null>((r) => child.on("close", r))
     expect(code).toBe(0)
     releaseSlow?.()
-    await relay.stop()
   }, 60_000)
 
-  test("the script quotes the URL and token safely", () => {
-    const script = relayForwarderScript("http://127.0.0.1:1/mcp/it's", "Bearer a'b")
+  test("the script quotes the URL safely and carries no token", () => {
+    const script = relayForwarderScript("http://127.0.0.1:1/mcp/it's")
     expect(script).toContain("$url = 'http://127.0.0.1:1/mcp/it''s'")
-    expect(script).toContain("'Bearer a''b'")
+    expect(script).not.toContain("Bearer")
   })
 })

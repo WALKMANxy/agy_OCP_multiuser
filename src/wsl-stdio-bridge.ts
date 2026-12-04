@@ -33,39 +33,92 @@ function psSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "''")}'`
 }
 
+/** Environment variable carrying the relay's Authorization value into the bridge (never argv). */
+export const RELAY_AUTH_ENV = "AGY_OC_RELAY_AUTH"
+
 /**
  * The forwarder: reads JSON-RPC lines from stdin, POSTs each to the relay (concurrently, so
- * long tool calls don't block others), writes JSON replies as single lines. Notifications get
- * no reply; `notifications/cancelled` aborts the matching request (the relay then aborts the
- * tool). Exits when stdin closes, which drops any request still in flight.
+ * long tool calls don't block others), writes JSON replies as single lines. The top-level
+ * `id`, `method` and `params.requestId` are read with .NET's streaming JSON reader (any key
+ * order or nesting, 8 MB lines). Notifications never get a reply; `notifications/cancelled`
+ * aborts the matching request (the relay then aborts the tool). The Authorization value comes
+ * from the environment, so it is not in any process's command line. Exits when stdin closes,
+ * which drops any request still in flight.
  */
-export function relayForwarderScript(url: string, authorization: string): string {
-  return `
+export function relayForwarderScript(url: string): string {
+  return String.raw`
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Net.Http
+Add-Type -AssemblyName System.Runtime.Serialization
 $url = ${psSingleQuote(url)}
+$auth = [Environment]::GetEnvironmentVariable('${RELAY_AUTH_ENV}')
+if (-not $auth) { [Console]::Error.WriteLine('${RELAY_AUTH_ENV} is not set'); exit 2 }
+[Environment]::SetEnvironmentVariable('${RELAY_AUTH_ENV}', $null)
 $handler = New-Object System.Net.Http.HttpClientHandler
 $handler.UseProxy = $false
 $client = New-Object System.Net.Http.HttpClient($handler)
 $client.Timeout = [System.Threading.Timeout]::InfiniteTimeSpan
 $client.DefaultRequestHeaders.ExpectContinue = $false
-$client.DefaultRequestHeaders.TryAddWithoutValidation('Authorization', ${psSingleQuote(authorization)}) | Out-Null
+$client.DefaultRequestHeaders.TryAddWithoutValidation('Authorization', $auth) | Out-Null
+$auth = $null
 $utf8 = New-Object System.Text.UTF8Encoding($false)
+$quotas = [System.Xml.XmlDictionaryReaderQuotas]::Max
 $in = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), $utf8)
 $out = New-Object System.IO.StreamWriter([Console]::OpenStandardOutput(), $utf8)
 $out.AutoFlush = $true
 $out.NewLine = [string][char]10
-$idRe = [regex]'"id"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*"|-?\\d+)'
-$cancelRe = [regex]'"requestId"\\s*:\\s*("(?:[^"\\\\]|\\\\.)*"|-?\\d+)'
-function Get-Id([string]$line, $re) {
-  $m = $re.Match($line)
-  if ($m.Success) { return $m.Groups[1].Value }
+function ConvertTo-JsonText([string]$s) {
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append([char]34)
+  foreach ($ch in $s.ToCharArray()) {
+    $code = [int]$ch
+    if ($code -eq 34) { [void]$sb.Append('\"') }
+    elseif ($code -eq 92) { [void]$sb.Append('\\') }
+    elseif ($code -lt 32) { [void]$sb.Append('\u' + $code.ToString('x4')) }
+    else { [void]$sb.Append($ch) }
+  }
+  [void]$sb.Append([char]34)
+  return $sb.ToString()
+}
+function Read-Scalar($reader) {
+  $type = $reader.GetAttribute('type')
+  if ($type -eq 'string') { return (ConvertTo-JsonText $reader.ReadElementContentAsString()) }
+  if ($type -eq 'number') { return $reader.ReadElementContentAsString().Trim() }
+  $reader.Skip()
   return $null
 }
-function Write-Error-Reply([string]$id, [string]$message) {
-  if ($null -eq $id) { return }
-  $text = ($message -replace '\\\\', '\\\\' -replace '"', '\\"' -replace '[\\r\\n]+', ' ')
-  $out.WriteLine('{"jsonrpc":"2.0","id":' + $id + ',"error":{"code":-32603,"message":"OpenCode tool relay: ' + $text + '"}}')
+function Get-Envelope([string]$line) {
+  $info = @{ id = $null; method = $null; requestId = $null }
+  $reader = $null
+  try {
+    $reader = [System.Runtime.Serialization.Json.JsonReaderWriterFactory]::CreateJsonReader($utf8.GetBytes($line), $quotas)
+    [void]$reader.MoveToContent()
+    if ($reader.GetAttribute('type') -ne 'object' -or $reader.IsEmptyElement) { return $info }
+    [void]$reader.Read()
+    while ($reader.NodeType -eq [System.Xml.XmlNodeType]::Element) {
+      $name = $reader.LocalName
+      if ($name -ceq 'id') { $info.id = Read-Scalar $reader }
+      elseif ($name -ceq 'method' -and $reader.GetAttribute('type') -eq 'string') { $info.method = $reader.ReadElementContentAsString() }
+      elseif ($name -ceq 'params' -and $reader.GetAttribute('type') -eq 'object' -and -not $reader.IsEmptyElement) {
+        [void]$reader.Read()
+        while ($reader.NodeType -eq [System.Xml.XmlNodeType]::Element) {
+          if ($reader.LocalName -ceq 'requestId') { $info.requestId = Read-Scalar $reader } else { $reader.Skip() }
+        }
+        $reader.ReadEndElement()
+      }
+      else { $reader.Skip() }
+    }
+  } catch {
+  } finally {
+    if ($reader) { $reader.Close() }
+  }
+  return $info
+}
+function Write-ErrorReply($id, [string]$message) {
+  if ([string]::IsNullOrEmpty($id)) { return }
+  $text = ConvertTo-JsonText ('OpenCode tool relay: ' + $message)
+  $out.WriteLine('{"jsonrpc":"2.0","id":' + $id + ',"error":{"code":-32603,"message":' + $text + '}}')
 }
 $pending = @{}
 $read = $in.ReadLineAsync()
@@ -81,22 +134,19 @@ while ($true) {
     if ($null -eq $line) { break }
     $read = $in.ReadLineAsync()
     if ($line.Trim().Length -eq 0) { continue }
-    $head = if ($line.Length -gt 512) { $line.Substring(0, 512) } else { $line }
-    $isNotification = $head -match '"method"\\s*:\\s*"notifications/'
-    $id = if ($isNotification) { $null } else { Get-Id $head $idRe }
-    if ($head -match '"method"\\s*:\\s*"notifications/cancelled"') {
-      $target = Get-Id $line $cancelRe
-      foreach ($entry in @($pending.Values)) { if ($null -ne $target -and $entry.id -eq $target) { $entry.cts.Cancel() } }
+    $envelope = Get-Envelope $line
+    if ($envelope.method -ceq 'notifications/cancelled' -and $null -ne $envelope.requestId) {
+      foreach ($entry in @($pending.Values)) { if ($entry.id -ceq $envelope.requestId) { $entry.cts.Cancel() } }
     }
     $cts = New-Object System.Threading.CancellationTokenSource
     $content = New-Object System.Net.Http.StringContent($line, $utf8, 'application/json')
-    $pending[$client.PostAsync($url, $content, $cts.Token)] = @{ id = $id; cts = $cts; stage = 'send' }
+    $pending[$client.PostAsync($url, $content, $cts.Token)] = @{ id = $envelope.id; cts = $cts; stage = 'send' }
     continue
   }
   $info = $pending[$t]
   $pending.Remove($t)
   if ($t.IsCanceled) { continue }
-  if ($t.IsFaulted) { Write-Error-Reply $info.id ($t.Exception.GetBaseException().Message); continue }
+  if ($t.IsFaulted) { Write-ErrorReply $info.id ($t.Exception.GetBaseException().Message); continue }
   if ($info.stage -eq 'send') {
     $resp = $t.Result
     $status = [int]$resp.StatusCode
@@ -106,16 +156,20 @@ while ($true) {
   }
   $body = [string]$t.Result
   if ($info.status -eq 200 -and $body.TrimStart().StartsWith('{')) {
-    $out.WriteLine(($body -replace '[\\r\\n]+', ' '))
+    $out.WriteLine(($body -replace '[\r\n]+', ' '))
   } else {
-    Write-Error-Reply $info.id ('HTTP ' + $info.status)
+    Write-ErrorReply $info.id ('HTTP ' + $info.status)
   }
 }
 foreach ($entry in @($pending.Values)) { $entry.cts.Cancel() }
 `
 }
 
-/** The stdio MCP server agy starts inside WSL to reach the relay. */
+/**
+ * The stdio MCP server agy starts inside WSL to reach the relay. The Authorization value is
+ * passed in the environment (owner-readable only), forwarded to the Windows process through
+ * WSLENV, never on a command line.
+ */
 export function wslRelayStdioServer(
   name: string,
   wslPowershellPath: string,
@@ -125,11 +179,13 @@ export function wslRelayStdioServer(
   return {
     name,
     command: wslPowershellPath,
-    args: [...PS_FLAGS, encodePowershell(relayForwarderScript(url, authorization))],
-    env: [],
+    args: [...PS_FLAGS, encodePowershell(relayForwarderScript(url))],
+    env: [
+      { name: RELAY_AUTH_ENV, value: authorization },
+      { name: "WSLENV", value: RELAY_AUTH_ENV },
+    ],
   }
 }
-
 const PROBE_SCRIPT = "Add-Type -AssemblyName System.Net.Http; [Console]::Out.Write('ok')"
 
 /**

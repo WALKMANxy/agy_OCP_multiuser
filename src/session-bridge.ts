@@ -455,7 +455,7 @@ function acpToolsSignatureFor(s: BridgeSession, relayEndpoint = ""): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
   if (!snap) return "code:__missing__"
-  // The relay endpoint is part of the signature: if the relay moves (WSL network change),
+  // The relay endpoint is part of the signature: if the relay restarts on another port,
   // agy sessions configured with the old URL are refreshed.
   return `code:${snap.toolSignature}@${relayEndpoint}`
 }
@@ -632,6 +632,7 @@ export class SessionBridgeManager {
     }
     const ready = await this.ensureWslRelayReachable()
     if (!ready.ok) throw new Error(ready.reason ?? "OpenCode's tool relay is not reachable from WSL")
+    if (!this.wslPowershellPath) throw new Error("the WSL stdio bridge is not ready")
     return this.relayEndpoint()
   }
 
@@ -642,7 +643,7 @@ export class SessionBridgeManager {
   private relayMcpServers(sessionID: string, relayUrl: string): AcpMcpServer[] {
     const headers = this.mcpRelay.authHeaders(sessionID)
     if (this.runner.type === "wsl") {
-      if (!this.wslPowershellPath || !relayUrl) return []
+      if (!this.wslPowershellPath || !relayUrl) throw new Error("the WSL stdio bridge is not ready")
       const auth = headers.find((h) => h.name.toLowerCase() === "authorization")?.value ?? ""
       return [wslRelayStdioServer("oc", this.wslPowershellPath, relayUrl, auth)]
     }
@@ -675,8 +676,10 @@ export class SessionBridgeManager {
         const interop = await this.wslInterop.resolvePowershell(distro)
         if (this.disposed) throw new PluginDisposedError()
         if ("path" in interop) {
+          // The path belongs to the distro, not to this check: record it even if a newer
+          // check superseded this one (its caller may still start a session on this result).
+          this.wslPowershellPath = interop.path
           await this.bindRelay()
-          if (generation === this.wslRelayCheckGeneration) this.wslPowershellPath = interop.path
           result = { ok: true }
         } else {
           result = { ok: false, reason: interop.error }
@@ -1689,7 +1692,10 @@ export class SessionBridgeManager {
               // URL and recorded endpoint are taken together (no await in between).
               relayUrl = this.mcpRelay.urlForSession(s.sessionID)
               relayEndpointUsed = this.relayEndpoint()
-            } catch {}
+            } catch (err) {
+              // Never a Code Mode session without its tools: switch to Pure ACP, visibly.
+              this.applyCodeModeFallback(s, err instanceof Error ? err.message : String(err))
+            }
           }
           const mcpServers = s.codeModeEnabled ? this.relayMcpServers(s.sessionID, relayUrl) : []
           try {
