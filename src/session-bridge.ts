@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -386,13 +387,14 @@ function enrichMcpToolDescription(toolName: string, rawDescription: string): str
 function buildDescriptors(
   tools: Record<string, { readonly description: string; readonly input: any }>,
   includeNativeShadowed: boolean,
+  profileId: string = ACP_PROVIDER_ID,
 ): { mcpDescriptors: McpToolDescriptor[]; mcpSafeToOriginal: Map<string, string> } {
   const used = new Set<string>()
   const mcpSafeToOriginal = new Map<string, string>()
   const mcpDescriptors: McpToolDescriptor[] = []
 
   for (const [toolName, info] of Object.entries(tools)) {
-    if (toolName === ACP_PROVIDER_ID) continue
+    if (toolName === ACP_PROVIDER_ID || toolName === profileId) continue
     if (!includeNativeShadowed && NATIVE_SHADOWED_TOOLS.has(toolName)) continue
     const safeName = sanitizeMcpToolName(toolName, used)
     mcpSafeToOriginal.set(safeName, toolName)
@@ -459,7 +461,6 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly profileId: string
-  private ephemeralCounter = 0
   private readonly runner: AcpRunnerConfig
   private readonly defaultCodeMode: boolean
   private readonly storageKeyPrefix: string
@@ -786,7 +787,7 @@ export class SessionBridgeManager {
       return
     }
     const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
-      ? buildDescriptors(input.tools, false)
+      ? buildDescriptors(input.tools, false, this.profileId)
       : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
     s.contextSnapshot = {
       systemText: input.systemText,
@@ -992,7 +993,7 @@ export class SessionBridgeManager {
     s.codeModeEnabled = codeModeEnabled
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, false)
+        ? buildDescriptors(s.contextSnapshot.tools, false, this.profileId)
         : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
       s.contextSnapshot = {
         ...s.contextSnapshot,
@@ -2589,6 +2590,17 @@ export class SessionBridgeManager {
     })
   }
 
+  /** Directory of an OpenCode session, or the plugin's default when it can't be read. */
+  async resolveSessionDirectory(sessionID: string): Promise<string> {
+    const existing = this.sessions.get(sessionID)
+    try {
+      const info = await Effect.runPromise(this.ctx.session.get({ sessionID: sessionID as any }))
+      const dir = (info as any)?.location?.directory ?? (info as any)?.directory
+      if (typeof dir === "string" && dir.length > 0) return dir
+    } catch {}
+    return existing?.cwd ?? this.defaultCwd
+  }
+
   /** Runs `cleanup` once the wrapped stream ends, errors or is cancelled. */
   private cleanupAfterStream(
     stream: ReadableStream<LanguageModelV3StreamPart>,
@@ -2696,12 +2708,24 @@ export class SessionBridgeManager {
         if (requestKind === "generate" && !sessionID.includes(EPHEMERAL_SESSION_MARK)) {
           // One-off generation: a throwaway agy session (no OpenCode tools), deleted
           // when its stream ends.
-          const tempId = `${sessionID}${EPHEMERAL_SESSION_MARK}${++bridge.ephemeralCounter}`
-          bridge.getOrCreateSession(tempId).codeModeEnabled = false
-          const res = await this.doStream({
-            ...options,
-            headers: { ...hdrs, "x-opencode-session-id": tempId },
-          })
+          // Random suffix: a stale temp key left by an interrupted cleanup is never reused.
+          const tempId = `${sessionID}${EPHEMERAL_SESSION_MARK}${randomUUID()}`
+          const temp = bridge.getOrCreateSession(tempId)
+          temp.codeModeEnabled = false
+          // Read-only: a one-off generation must not edit files or auto-approve tools.
+          temp.mode = "plan"
+          // The temp ID has no OpenCode session record, so take the parent's directory.
+          temp.cwd = await bridge.resolveSessionDirectory(sessionID)
+          let res: Awaited<ReturnType<typeof this.doStream>>
+          try {
+            res = await this.doStream({
+              ...options,
+              headers: { ...hdrs, "x-opencode-session-id": tempId },
+            })
+          } catch (err) {
+            await bridge.deleteSession(tempId).catch(() => {})
+            throw err
+          }
           return { ...res, stream: bridge.cleanupAfterStream(res.stream, () => bridge.deleteSession(tempId)) }
         }
 

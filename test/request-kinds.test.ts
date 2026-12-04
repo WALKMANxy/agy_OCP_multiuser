@@ -48,6 +48,7 @@ const user = (t: string) => ({ role: "user", content: [{ type: "text", text: t }
 /** Prompts whose text starts with "block" stay pending until release() is called. */
 function makeBridge() {
   const prompts: { sid: string; text: string }[] = []
+  const modes: { sid: string; mode: string }[] = []
   let procs = 0
   let release: (() => void) | undefined
   let sessionSeq = 0
@@ -62,7 +63,9 @@ function makeBridge() {
         newSession: async () => ({ sessionId: `acp-${++sessionSeq}` }),
         resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
         setModel: async () => {},
-        setMode: async () => {},
+        setMode: async (sid: string, mode: string) => {
+          modes.push({ sid, mode })
+        },
         setConfigOption: async () => {},
         closeSession: async () => {},
         notifyCancel: () => {},
@@ -82,7 +85,7 @@ function makeBridge() {
       } as any
     },
   })
-  return { bridge, prompts, procCount: () => procs, release: () => release?.() }
+  return { bridge, prompts, modes, procCount: () => procs, release: () => release?.() }
 }
 
 describe("OpenCode request kinds", () => {
@@ -122,7 +125,7 @@ describe("OpenCode request kinds", () => {
   })
 
   test("generate runs in a throwaway session without interrupting the thread's active turn", async () => {
-    const { bridge, prompts, release } = makeBridge()
+    const { bridge, prompts, modes, release } = makeBridge()
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const main = await lm.doStream({
       prompt: [user("block until released")],
@@ -140,6 +143,7 @@ describe("OpenCode request kinds", () => {
     expect(prompts).toHaveLength(2)
     expect(prompts[1].sid).not.toBe(prompts[0].sid)
     expect(genText).toBe(`reply:${prompts[1].sid}`)
+    expect(modes.filter((m) => m.sid === prompts[1].sid).map((m) => m.mode)).toEqual(["plan"])
 
     // The main turn is still running and finishes normally.
     release()
@@ -151,6 +155,59 @@ describe("OpenCode request kinds", () => {
     for (let i = 0; i < 50; i++) await new Promise((r) => setTimeout(r, 5))
     const ids = [...(bridge as any).sessions.keys()]
     expect(ids).toEqual(["ses-gen"])
+    await bridge.disposeAll()
+  })
+
+  test("generate uses the parent's directory and read-only plan mode, and cleans up when setup fails", async () => {
+    const newSessionCwds: string[] = []
+    const modes: string[] = []
+    const abort = new AbortController()
+    const ctx = makeMockCtx()
+    ctx.session.get = ({ sessionID }: any) =>
+      sessionID === "ses-parent"
+        ? Effect.succeed({ location: { directory: "/projects/other" } })
+        : Effect.fail(new Error("no such session"))
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: () =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async (params: any) => {
+            newSessionCwds.push(params.cwd)
+            return { sessionId: "acp-temp" }
+          },
+          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+          setModel: async () => {
+            // Setup fails before a stream exists (abort during model selection).
+            abort.abort()
+          },
+          setMode: async (_sid: string, mode: string) => {
+            modes.push(mode)
+          },
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => {},
+          prompt: async () => ({ stopReason: "end_turn" }),
+          dispose: async () => {},
+        }) as any,
+    })
+    let failed = false
+    try {
+      const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: [user("Write a one-line summary")],
+        headers: { "x-opencode-session-id": "ses-parent", "x-opencode-request-kind": "generate" },
+        abortSignal: abort.signal,
+      } as any)
+      await readAllParts(res.stream)
+    } catch {
+      failed = true
+    }
+    expect(failed || abort.signal.aborted).toBe(true)
+    expect(newSessionCwds).toEqual(["/projects/other"])
+    expect([...(bridge as any).sessions.keys()].filter((k: string) => k.includes("~agy-generate-"))).toEqual([])
     await bridge.disposeAll()
   })
 })
