@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import http from "node:http"
 import { Effect } from "effect"
 import { MAX_RELAY_BODY_BYTES, McpRelayServer } from "../src/mcp-relay.js"
+import { spawn } from "node:child_process"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { relayForwarderScript, windowsPowershellPath, wslRelayStdioServer } from "../src/wsl-stdio-bridge.js"
 
 const WSL_ID = "antigravity-acp-antigravity-2-wsl"
 
@@ -47,48 +49,54 @@ async function readAllParts(stream: ReadableStream<any>) {
 
 const user = (t: string) => ({ role: "user", content: [{ type: "text", text: t }] })
 
-function makeWslBridge(network: { host: string | null; reachable: boolean; local?: { name: string; address: string }[] }) {
+const PS_WSL_PATH = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+
+function fakeProc(newSessionParams: any[], onUpdate: any, text = "done") {
+  return {
+    isClosed: false,
+    initialize: async () => ({}),
+    authenticate: async () => ({}),
+    newSession: async (params: any) => {
+      newSessionParams.push(params)
+      return { sessionId: `acp-${newSessionParams.length}` }
+    },
+    resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+    setModel: async () => {},
+    setMode: async () => {},
+    setConfigOption: async () => {},
+    closeSession: async () => {},
+    notifyCancel: () => {},
+    cancel: async () => {},
+    prompt: async (sid: string) => {
+      onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+      return { stopReason: "end_turn" }
+    },
+    dispose: async () => {},
+  } as any
+}
+
+function makeWslBridge(interop: { ok: boolean }, resolvePowershell?: (distro: string) => Promise<any>) {
   const newSessionParams: any[] = []
-  const probes: { host: string; port: number }[] = []
+  const checks: string[] = []
   const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
     profileId: WSL_ID,
     runner: { type: "wsl", distro: "Ubuntu" },
     discoverModels: async () => [],
-    wslNetwork: {
-      resolveHost: async () => network.host,
-      probe: async (_distro, host, port) => {
-        probes.push({ host, port })
-        return network.reachable
-      },
-      // Loopback stands in for the WSL adapter address so tests bind a real local port.
-      localAddresses: () => network.local ?? [{ name: "vEthernet (WSL)", address: "127.0.0.1" }],
+    wslInterop: {
+      resolvePowershell:
+        resolvePowershell ??
+        (async (distro) => {
+          checks.push(distro)
+          return interop.ok ? { path: PS_WSL_PATH } : { error: "Windows programs cannot be started from WSL distro \"Ubuntu\"" }
+        }),
     },
-    createProc: ({ onUpdate }: any) =>
-      ({
-        isClosed: false,
-        initialize: async () => ({}),
-        authenticate: async () => ({}),
-        newSession: async (params: any) => {
-          newSessionParams.push(params)
-          return { sessionId: `acp-${newSessionParams.length}` }
-        },
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-        setModel: async () => {},
-        setMode: async () => {},
-        setConfigOption: async () => {},
-        closeSession: async () => {},
-        notifyCancel: () => {},
-        cancel: async () => {},
-        prompt: async (sid: string) => {
-          onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } })
-          return { stopReason: "end_turn" }
-        },
-        dispose: async () => {},
-      }) as any,
+    createProc: ({ onUpdate }: any) => fakeProc(newSessionParams, onUpdate),
   })
-  return { bridge, newSessionParams, probes, network }
+  return { bridge, newSessionParams, checks, interop }
 }
 
+/** The forwarder script inside a stdio server config. */
+const decodeScript = (server: any) => Buffer.from(server.args[server.args.length - 1], "base64").toString("utf16le")
 const turn = async (bridge: SessionBridgeManager, sessionID: string, text = "one") =>
   readAllParts(
     (
@@ -100,82 +108,95 @@ const turn = async (bridge: SessionBridgeManager, sessionID: string, text = "one
   )
 
 describe("Code Mode on WSL profiles", () => {
-  test("is on by default, with the relay on the WSL gateway address and checked once", async () => {
-    const { bridge, newSessionParams, probes } = makeWslBridge({ host: "127.0.0.1", reachable: true })
+  test("is on by default: agy gets a stdio bridge to the loopback relay, checked once", async () => {
+    const { bridge, newSessionParams, checks } = makeWslBridge({ ok: true })
     expect(bridge.getState("ses-wsl").codeModeEnabled).toBe(true)
     await turn(bridge, "ses-wsl", "one")
     await turn(bridge, "ses-wsl", "two")
 
     const servers = newSessionParams[0].mcpServers
     expect(servers).toHaveLength(1)
-    const url = new URL(servers[0].url)
-    expect(probes).toEqual([{ host: url.hostname, port: Number(url.port) }])
+    expect(servers[0].type).toBeUndefined()
+    expect(servers[0].name).toBe("oc")
+    expect(servers[0].command).toBe(PS_WSL_PATH)
+    expect(servers[0].args).toContain("-EncodedCommand")
+    const script = decodeScript(servers[0])
+    const port = (bridge as any).mcpRelay.boundPort
+    expect(script).toContain(`'http://127.0.0.1:${port}/mcp/ses-wsl'`)
+    expect(script).toContain((bridge as any).mcpRelay.authHeaders("ses-wsl")[0].value)
+    expect(checks).toEqual(["Ubuntu"])
     expect(bridge.getState("ses-wsl").codeModeEnabled).toBe(true)
     await bridge.disposeAll()
   })
 
-  test("a gateway that is not a local address (mirrored networking) uses loopback", async () => {
-    const { bridge, newSessionParams } = makeWslBridge({ host: "192.168.1.1", reachable: true, local: [{ name: "vEthernet (WSL)", address: "127.0.0.1" }] })
-    await turn(bridge, "ses-mirrored")
-    expect(new URL(newSessionParams[0].mcpServers[0].url).hostname).toBe("127.0.0.1")
-    await bridge.disposeAll()
-  })
-
-  test("falls back to Pure ACP, keeping the reason visible, when the relay is unreachable", async () => {
-    const { bridge, newSessionParams } = makeWslBridge({ host: "127.0.0.1", reachable: false })
+  test("falls back to Pure ACP, keeping the reason visible, when interop is unavailable", async () => {
+    const { bridge, newSessionParams } = makeWslBridge({ ok: false })
     const parts = await turn(bridge, "ses-wsl-blocked")
     expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe("done")
     expect(newSessionParams[0].mcpServers).toEqual([])
     const state = bridge.getState("ses-wsl-blocked")
     expect(state.codeModeEnabled).toBe(false)
-    // Still visible after a successful turn.
-    expect(state.lastError).toContain("not reachable from WSL")
-    // The unreachable listener was closed.
+    expect(state.lastError).toContain("cannot be started from WSL")
     expect((bridge as any).mcpRelay.boundPort).toBe(0)
     await bridge.disposeAll()
   })
 
   test("re-enabling Code Mode runs a fresh check", async () => {
-    const env = makeWslBridge({ host: "127.0.0.1", reachable: false })
+    const env = makeWslBridge({ ok: false })
     await turn(env.bridge, "ses-retry")
     expect(env.bridge.getState("ses-retry").codeModeEnabled).toBe(false)
-    env.network.reachable = true
+    env.interop.ok = true
     await env.bridge.setCodeMode("ses-retry", true)
     await turn(env.bridge, "ses-retry", "again")
     const state = env.bridge.getState("ses-retry")
     expect(state.codeModeEnabled).toBe(true)
     expect(state.lastError).toBeNull()
-    expect(env.probes).toHaveLength(2)
+    expect(env.checks).toHaveLength(2)
     await env.bridge.disposeAll()
   })
 
-  test("a relay start finishing after disposal leaves no listener", async () => {
+  test("a check finishing after disposal leaves no listener", async () => {
     let release!: () => void
-    const gate = new Promise<void>((r) => {
-      release = r
-    })
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      profileId: WSL_ID,
-      runner: { type: "wsl", distro: "Ubuntu" },
-      discoverModels: async () => [],
-      wslNetwork: {
-        resolveHost: async () => {
-          await gate
-          return "127.0.0.1"
-        },
-        probe: async () => true,
-        localAddresses: () => [{ name: "vEthernet (WSL)", address: "127.0.0.1" }],
-      },
+    const gate = new Promise<void>((r) => (release = r))
+    const { bridge } = makeWslBridge({ ok: true }, async () => {
+      await gate
+      return { path: PS_WSL_PATH }
     })
     const check = bridge.ensureWslRelayReachable()
     await bridge.disposeAll()
     release()
-    const result = await check
-    expect(result.ok).toBe(false)
+    expect((await check).ok).toBe(false)
     expect((bridge as any).mcpRelay.boundPort).toBe(0)
   })
-})
 
+  test("a stale check from before a toggle cannot turn Code Mode back off", async () => {
+    let releaseFirst!: (r: any) => void
+    let count = 0
+    const { bridge } = makeWslBridge({ ok: true }, () => {
+      count++
+      if (count === 1) return new Promise((r) => (releaseFirst = r))
+      return Promise.resolve({ path: PS_WSL_PATH })
+    })
+    const s = (bridge as any).getOrCreateSession("ses-toggle")
+    const pending = (bridge as any).prepareCodeMode(s)
+    for (let i = 0; i < 20 && count === 0; i++) await new Promise((r) => setTimeout(r, 5))
+    await bridge.setCodeMode("ses-toggle", false)
+    await bridge.setCodeMode("ses-toggle", true)
+    releaseFirst({ error: "stale" })
+    await pending
+    expect(bridge.getState("ses-toggle").codeModeEnabled).toBe(true)
+    expect((await bridge.ensureWslRelayReachable()).ok).toBe(true)
+    expect(count).toBe(2)
+    await bridge.disposeAll()
+  })
+
+  test("the relay never listens beyond loopback", async () => {
+    const { bridge } = makeWslBridge({ ok: true })
+    await turn(bridge, "ses-loop")
+    expect((bridge as any).mcpRelay.boundHost).toBe("127.0.0.1")
+    await bridge.disposeAll()
+  })
+})
 describe("relay tokens", () => {
   test("a token works only for its own session and stops working when revoked", async () => {
     const relay = new McpRelayServer({
@@ -211,104 +232,7 @@ describe("relay tokens", () => {
     await relay.stop()
   })
 })
-describe("WSL relay review fixes", () => {
-  test("a gateway on a non-WSL interface (e.g. the host's LAN address) is never bound", async () => {
-    // The guest reports the host's LAN address as its gateway; it is local but not on the
-    // WSL adapter. (Binding it would fail here, leaving the session without Code Mode.)
-    const { bridge, newSessionParams } = makeWslBridge({
-      host: "192.168.50.10",
-      reachable: true,
-      local: [
-        { name: "Ethernet", address: "192.168.50.10" },
-        { name: "vEthernet (WSL)", address: "172.26.224.1" },
-      ],
-    })
-    await turn(bridge, "ses-lan")
-    // Falls back to loopback, the only other allowed bind (never the LAN interface).
-    expect(new URL(newSessionParams[0].mcpServers[0].url).hostname).toBe("127.0.0.1")
-    await bridge.disposeAll()
-  })
-
-  test("agy only gets the endpoint that passed the probe (startup never re-resolves)", async () => {
-    let resolves = 0
-    const probes: string[] = []
-    const newSessionParams: any[] = []
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      profileId: WSL_ID,
-      runner: { type: "wsl", distro: "Ubuntu" },
-      discoverModels: async () => [],
-      wslNetwork: {
-        resolveHost: async () => (++resolves === 1 ? "127.0.0.1" : "10.9.9.9"),
-        probe: async (_d, host, port) => {
-          probes.push(`${host}:${port}`)
-          return true
-        },
-        localAddresses: () => [
-          { name: "vEthernet (WSL)", address: "127.0.0.1" },
-          { name: "vEthernet (WSL)", address: "10.9.9.9" },
-        ],
-      },
-      createProc: ({ onUpdate }: any) =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async (params: any) => {
-            newSessionParams.push(params)
-            return { sessionId: "acp-1" }
-          },
-          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setModel: async () => {},
-          setMode: async () => {},
-          setConfigOption: async () => {},
-          closeSession: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
-          prompt: async (sid: string) => {
-            onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } })
-            return { stopReason: "end_turn" }
-          },
-          dispose: async () => {},
-        }) as any,
-    })
-    await turn(bridge, "ses-endpoint")
-    const url = new URL(newSessionParams[0].mcpServers[0].url)
-    expect(probes).toEqual([`${url.hostname}:${url.port}`])
-    expect(resolves).toBe(1)
-    await bridge.disposeAll()
-  })
-
-  test("a stale probe from before a toggle cannot turn Code Mode back off", async () => {
-    let releaseFirst!: (ok: boolean) => void
-    let probeCount = 0
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      profileId: WSL_ID,
-      runner: { type: "wsl", distro: "Ubuntu" },
-      discoverModels: async () => [],
-      wslNetwork: {
-        resolveHost: async () => "127.0.0.1",
-        probe: () => {
-          probeCount++
-          if (probeCount === 1) return new Promise<boolean>((r) => (releaseFirst = r))
-          return Promise.resolve(true)
-        },
-        localAddresses: () => [{ name: "vEthernet (WSL)", address: "127.0.0.1" }],
-      },
-    })
-    const s = (bridge as any).getOrCreateSession("ses-toggle")
-    const pending = (bridge as any).prepareCodeMode(s)
-    for (let i = 0; i < 20 && probeCount === 0; i++) await new Promise((r) => setTimeout(r, 5))
-    await bridge.setCodeMode("ses-toggle", false)
-    await bridge.setCodeMode("ses-toggle", true)
-    releaseFirst(false)
-    await pending
-    expect(bridge.getState("ses-toggle").codeModeEnabled).toBe(true)
-    // The stale failure was not cached: the next check probes again and passes.
-    expect((await bridge.ensureWslRelayReachable()).ok).toBe(true)
-    expect(probeCount).toBe(2)
-    await bridge.disposeAll()
-  })
-
+describe("relay review fixes", () => {
   test("a token revoked while the request body is arriving is rejected before dispatch", async () => {
     let dispatched = 0
     const relay = new McpRelayServer({
@@ -347,30 +271,85 @@ describe("WSL relay review fixes", () => {
     expect(dispatched).toBe(0)
     await relay.stop()
   })
-  test("a stale failing probe cannot tear down a relay a newer probe verified", async () => {
-    let releaseFirst!: (ok: boolean) => void
-    let probeCount = 0
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
-      profileId: WSL_ID,
-      runner: { type: "wsl", distro: "Ubuntu" },
-      discoverModels: async () => [],
-      wslNetwork: {
-        resolveHost: async () => "127.0.0.1",
-        probe: () => {
-          probeCount++
-          if (probeCount === 1) return new Promise<boolean>((r) => (releaseFirst = r))
-          return Promise.resolve(true)
-        },
-        localAddresses: () => [{ name: "vEthernet (WSL)", address: "127.0.0.1" }],
+})
+
+describe.skipIf(process.platform !== "win32")("stdio forwarder (Windows PowerShell, end to end)", () => {
+  test("forwards requests concurrently, skips notifications, cancels, and reports relay errors", async () => {
+    let releaseSlow!: () => void
+    let slowAborted = false
+    const relay = new McpRelayServer({
+      getTools: () => [{ name: "echo", description: "Echo", inputSchema: { type: "object" } }],
+      callTool: async (_sid, name, args: any, signal) => {
+        if (name === "slow") {
+          await new Promise<void>((resolve) => {
+            releaseSlow = resolve
+            signal.addEventListener("abort", () => {
+              slowAborted = true
+              resolve()
+            })
+          })
+          return { content: [{ type: "text", text: "slow done" }] }
+        }
+        return { content: [{ type: "text", text: `echo ${args.text} ✓` }] }
       },
     })
-    const first = bridge.ensureWslRelayReachable()
-    for (let i = 0; i < 20 && probeCount === 0; i++) await new Promise((r) => setTimeout(r, 5))
-    await bridge.setCodeMode("ses-teardown", true)
-    expect((await bridge.ensureWslRelayReachable()).ok).toBe(true)
-    releaseFirst(false)
-    await first
-    expect((bridge as any).mcpRelay.boundPort).toBeGreaterThan(0)
-    await bridge.disposeAll()
+    await relay.start()
+    const server = wslRelayStdioServer("oc", "unused", relay.urlForSession("S"), relay.authHeaders("S")[0].value)
+    const child = spawn(windowsPowershellPath(), [...server.args], { windowsHide: true, stdio: ["pipe", "pipe", "pipe"] })
+    const lines: any[] = []
+    let buf = ""
+    let stderr = ""
+    child.stderr.on("data", (d) => (stderr += d))
+    const waiters: (() => void)[] = []
+    child.stdout.setEncoding("utf8")
+    child.stdout.on("data", (d: string) => {
+      buf += d
+      let i
+      while ((i = buf.indexOf("\n")) >= 0) {
+        lines.push(JSON.parse(buf.slice(0, i)))
+        buf = buf.slice(i + 1)
+        waiters.splice(0).forEach((w) => w())
+      }
+    })
+    const waitFor = async (pred: () => boolean, ms = 20_000) => {
+      const end = Date.now() + ms
+      while (!pred()) {
+        if (Date.now() > end) throw new Error(`timeout; got ${JSON.stringify(lines)} stderr=${stderr}`)
+        await new Promise<void>((r) => {
+          waiters.push(r)
+          setTimeout(r, 200)
+        })
+      }
+    }
+    const send = (msg: unknown) => child.stdin.write(`${JSON.stringify(msg)}\n`)
+
+    send({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "slow", arguments: {} } })
+    send({ jsonrpc: "2.0", method: "notifications/initialized" })
+    send({ jsonrpc: "2.0", id: "b", method: "tools/call", params: { name: "echo", arguments: { text: "héllo" } } })
+    await waitFor(() => lines.some((l) => l.id === "b"))
+    // The fast call answered while the slow one is still running.
+    expect(lines.map((l) => l.id)).toEqual(["b"])
+    expect(lines[0].result.content[0].text).toBe("echo héllo ✓")
+
+    send({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1, reason: "user" } })
+    await waitFor(() => slowAborted)
+    // A revoked token comes back as a JSON-RPC error for that request.
+    relay.revokeSession("S")
+    send({ jsonrpc: "2.0", id: 3, method: "tools/list", params: {} })
+    await waitFor(() => lines.some((l) => l.id === 3))
+    expect(lines.find((l) => l.id === 3).error.message).toContain("HTTP 401")
+    expect(lines.some((l) => l.id === 1)).toBe(false)
+
+    child.stdin.end()
+    const code = await new Promise<number | null>((r) => child.on("close", r))
+    expect(code).toBe(0)
+    releaseSlow?.()
+    await relay.stop()
+  }, 60_000)
+
+  test("the script quotes the URL and token safely", () => {
+    const script = relayForwarderScript("http://127.0.0.1:1/mcp/it's", "Bearer a'b")
+    expect(script).toContain("$url = 'http://127.0.0.1:1/mcp/it''s'")
+    expect(script).toContain("'Bearer a''b'")
   })
 })

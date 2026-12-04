@@ -70,7 +70,7 @@ function makeBridge(profileId: string) {
   const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
     profileId,
     runner: profileId === WSL_ID ? { type: "wsl", distro: "Ubuntu" } : { type: "native" },
-    wslNetwork: { resolveHost: async () => "127.0.0.1", probe: async () => true, localAddresses: () => [{ name: "vEthernet (WSL)", address: "127.0.0.1" }] },
+    wslInterop: { resolvePowershell: async () => ({ path: "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" }) },
     discoverModels: async () => [],
     createProc: ({ onUpdate }: any) =>
       ({
@@ -251,7 +251,7 @@ describe("compaction checkpoints", () => {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       profileId: WSL_ID,
       runner: { type: "wsl", distro: "Ubuntu" },
-      wslNetwork: { resolveHost: async () => "127.0.0.1", probe: async () => true, localAddresses: () => [{ name: "vEthernet (WSL)", address: "127.0.0.1" }] },
+      wslInterop: { resolvePowershell: async () => ({ path: "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe" }) },
       discoverModels: async () => [],
       createProc: ({ onUpdate }: any) =>
         ({

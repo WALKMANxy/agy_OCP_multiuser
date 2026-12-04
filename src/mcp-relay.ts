@@ -55,8 +55,8 @@ export class McpRelayServer {
   private started = false
   private generation = 0
   private startPromise?: Promise<void>
-  /** Interface the relay listens on (loopback, or the WSL adapter's address for WSL runners). */
-  private host = "127.0.0.1"
+  /** The relay only ever listens on loopback (WSL agy reaches it through its stdio bridge). */
+  private readonly host = "127.0.0.1"
 
   constructor(private readonly handlers: McpRelayHandlers) {}
 
@@ -84,14 +84,10 @@ export class McpRelayServer {
     return this.started ? this.port : 0
   }
 
-  /**
-   * Starts the relay. `host` selects the interface (default loopback); it applies when the
-   * relay is not already running. Every request still needs the bearer token.
-   */
-  async start(host?: string): Promise<void> {
+  /** Starts the relay on loopback. Every request still needs its session's bearer token. */
+  async start(): Promise<void> {
     if (this.started && this.port > 0) return
     if (this.startPromise) return this.startPromise
-    if (host) this.host = host
 
     const gen = ++this.generation
     const server = http.createServer((req, res) => {

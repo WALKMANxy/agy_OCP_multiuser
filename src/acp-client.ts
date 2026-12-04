@@ -1,3 +1,4 @@
+import type { AcpMcpServerStdio } from "./wsl-stdio-bridge.js"
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
@@ -93,6 +94,10 @@ export interface AcpMcpServerHttp {
   readonly url: string
   readonly headers?: ReadonlyArray<{ readonly name: string; readonly value: string }>
 }
+
+/** ACP stdio MCP server (every ACP agent must support these). */
+export type { AcpMcpServerStdio }
+export type AcpMcpServer = AcpMcpServerHttp | AcpMcpServerStdio
 
 export interface AcpPermissionOption {
   readonly optionId: string
@@ -927,7 +932,7 @@ export class AcpProcess {
 
   newSession(params: {
     readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly mcpServers?: readonly AcpMcpServer[]
   }): Promise<any> {
     const payload: any = {
       cwd: this.mapPath(params.cwd),
@@ -939,7 +944,7 @@ export class AcpProcess {
   resumeSession(params: {
     readonly sessionId: string
     readonly cwd: string
-    readonly mcpServers?: readonly AcpMcpServerHttp[]
+    readonly mcpServers?: readonly AcpMcpServer[]
   }): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,

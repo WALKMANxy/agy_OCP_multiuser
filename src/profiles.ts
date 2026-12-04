@@ -363,50 +363,6 @@ export function listWslDistros(platform: NodeJS.Platform = process.platform): Pr
   })
 }
 
-/** This machine's own IPv4 addresses with their interface names (to validate the WSL relay bind address). */
-export function localIpv4Addresses(): ReadonlyArray<{ readonly name: string; readonly address: string }> {
-  const out: { name: string; address: string }[] = []
-  for (const [name, list] of Object.entries(os.networkInterfaces())) {
-    for (const addr of list ?? []) {
-      if (addr.family === "IPv4") out.push({ name, address: addr.address })
-    }
-  }
-  return out
-}
-/**
- * Windows-side address of the WSL virtual network, as seen from inside `distro` (its default
- * gateway). In NAT networking mode, WSL reaches Windows services only through this address;
- * Windows `127.0.0.1` is not reachable from inside WSL. Null when it can't be determined.
- */
-export function resolveWslHostAddress(distro: string): Promise<string | null> {
-  return new Promise((resolve) => {
-    execFile(
-      "wsl.exe",
-      ["-d", distro, "--", "ip", "-4", "route", "show", "default"],
-      { windowsHide: true, timeout: 8_000, encoding: "utf8" },
-      (err, stdout) => {
-        const match = /default via (\d{1,3}(?:\.\d{1,3}){3})/.exec(stdout ?? "")
-        resolve(!err && match ? match[1] : null)
-      },
-    )
-  })
-}
-
-/** True when a TCP connection from inside `distro` to `host:port` succeeds (bash /dev/tcp, no curl needed). */
-export function probeWslTcp(distro: string, host: string, port: number): Promise<boolean> {
-  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || !Number.isInteger(port) || port <= 0) {
-    return Promise.resolve(false)
-  }
-  return new Promise((resolve) => {
-    execFile(
-      "wsl.exe",
-      ["-d", distro, "--", "bash", "-c", `timeout 3 bash -c '</dev/tcp/${host}/${port}' && echo ok`],
-      { windowsHide: true, timeout: 10_000, encoding: "utf8" },
-      (err, stdout) => resolve(!err && (stdout ?? "").trim() === "ok"),
-    )
-  })
-}
-
 export function checkWslAgyBinary(
   distro: string,
   binaryPath?: string,

@@ -21,6 +21,7 @@ import {
   resolveAcpModelTarget,
   type AcpDiscoveredModel,
   type AcpElicitationRequestParams,
+  type AcpMcpServer,
   type AcpElicitationResponse,
   type AcpPermissionOutcome,
   type AcpPermissionRequestParams,
@@ -46,8 +47,8 @@ import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "
 import { acquireConversationLock, LockHold } from "./conversation-lock.js"
 import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
-import { localIpv4Addresses, probeWslTcp, resolveWslHostAddress, type AcpRunnerConfig } from "./profiles.js"
-import { isIPv4 } from "node:net"
+import { type AcpRunnerConfig } from "./profiles.js"
+import { resolveWslPowershell, wslRelayStdioServer } from "./wsl-stdio-bridge.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -500,11 +501,11 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly profileId: string
-  private readonly wslNetwork: {
-    readonly resolveHost: (distro: string) => Promise<string | null>
-    readonly probe: (distro: string, host: string, port: number) => Promise<boolean>
-    readonly localAddresses: () => ReadonlyArray<{ readonly name: string; readonly address: string }>
+  private readonly wslInterop: {
+    readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
   }
+  /** WSL path of Windows PowerShell, which agy starts as the stdio bridge to the relay. */
+  private wslPowershellPath?: string
   /** Cached result of the WSL relay reachability check (see ensureWslRelayReachable). */
   private wslRelayCheck?: { readonly ok: boolean; readonly reason?: string; readonly at: number; readonly endpoint: string }
   private wslRelayCheckInFlight?: Promise<{ readonly ok: boolean; readonly reason?: string }>
@@ -531,24 +532,21 @@ export class SessionBridgeManager {
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
-      /** Injectable WSL network helpers for tests; default to the real wsl.exe-based ones. */
-      readonly wslNetwork?: {
-        readonly resolveHost: (distro: string) => Promise<string | null>
-        readonly probe: (distro: string, host: string, port: number) => Promise<boolean>
-        readonly localAddresses?: () => ReadonlyArray<{ readonly name: string; readonly address: string }>
+      /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
+      readonly wslInterop?: {
+        readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
       }
     },
   ) {
-    this.wslNetwork = {
-      resolveHost: options?.wslNetwork?.resolveHost ?? resolveWslHostAddress,
-      probe: options?.wslNetwork?.probe ?? probeWslTcp,
-      localAddresses: options?.wslNetwork?.localAddresses ?? localIpv4Addresses,
+    this.wslInterop = {
+      resolvePowershell: options?.wslInterop?.resolvePowershell ?? ((distro) => resolveWslPowershell(distro)),
     }
     this.profileId = options?.profileId || ACP_PROVIDER_ID
     this.runner = options?.runner ?? { type: "native" }
     // Code Mode (OpenCode tools, including real OpenCode subagents) is on for every runner.
-    // WSL profiles reach the relay through the WSL adapter; if that fails at session start
-    // the session falls back to Pure ACP with a reason (see ensureWslRelayReachable).
+    // WSL profiles reach the loopback relay through a stdio bridge (Windows PowerShell via
+    // WSL interop); if interop is unavailable the session falls back to Pure ACP with a
+    // reason (see ensureWslRelayReachable).
     this.defaultCodeMode = true
     this.storageKeyPrefix = `${this.profileId}:session:`
     this.preambleStorageKeyPrefix = `${this.profileId}:preamble:`
@@ -612,48 +610,16 @@ export class SessionBridgeManager {
   }
 
   /**
-   * Starts the OpenCode tool relay on the interface agy can reach: loopback for native
-   * runners. For WSL runners, the Windows address of the WSL network (the distro's default
-   * gateway, NAT networking), accepted only if it is one of this machine's own IPv4
-   * addresses; otherwise (e.g. mirrored networking, where the gateway is the LAN router)
-   * loopback, which mirrored mode shares with WSL. Re-binds if the address changed.
+   * Starts the OpenCode tool relay. It always listens on loopback: WSL sessions reach it
+   * through their stdio bridge (a Windows process), never over the network.
    */
   private async bindRelay(): Promise<void> {
-    if (this.runner.type !== "wsl") {
-      await this.mcpRelay.start()
-      return
-    }
-    const host = await this.wslRelayHost()
-    if (this.disposed) throw new PluginDisposedError()
-    if (this.mcpRelay.boundPort > 0) {
-      if (this.mcpRelay.boundHost === host) return
-      // The WSL network changed (e.g. after `wsl --shutdown`): move the relay.
-      await this.mcpRelay.stop()
-      if (this.disposed) throw new PluginDisposedError()
-    }
-    await this.mcpRelay.start(host)
+    await this.mcpRelay.start()
     if (this.disposed) {
       await this.mcpRelay.stop()
       throw new PluginDisposedError()
     }
   }
-
-  private async wslRelayHost(): Promise<string> {
-    if (this.runner.type !== "wsl") return "127.0.0.1"
-    const gateway = await this.wslNetwork.resolveHost(this.runner.distro)
-    // Only an address of the host-only WSL adapter itself (e.g. "vEthernet (WSL ...)"),
-    // never a LAN or other interface address.
-    if (
-      gateway &&
-      isIPv4(gateway) &&
-      gateway !== "0.0.0.0" &&
-      this.wslNetwork.localAddresses().some((a) => a.address === gateway && /\bWSL\b/i.test(a.name))
-    ) {
-      return gateway
-    }
-    return "127.0.0.1"
-  }
-
   /**
    * Starts the relay for an agy session and returns the endpoint to configure. For WSL
    * runners only an endpoint that passed the reachability check is used (binding and moving
@@ -669,16 +635,29 @@ export class SessionBridgeManager {
     return this.relayEndpoint()
   }
 
+  /**
+   * The single `oc` MCP server for a Code Mode session: the relay URL for native agy, the
+   * stdio bridge to it for WSL agy.
+   */
+  private relayMcpServers(sessionID: string, relayUrl: string): AcpMcpServer[] {
+    const headers = this.mcpRelay.authHeaders(sessionID)
+    if (this.runner.type === "wsl") {
+      if (!this.wslPowershellPath || !relayUrl) return []
+      const auth = headers.find((h) => h.name.toLowerCase() === "authorization")?.value ?? ""
+      return [wslRelayStdioServer("oc", this.wslPowershellPath, relayUrl, auth)]
+    }
+    return [{ type: "http", name: "oc", url: relayUrl, headers }]
+  }
+
   /** Relay endpoint agy sessions were configured with ("" while stopped). */
   private relayEndpoint(): string {
     return this.mcpRelay.boundPort > 0 ? `${this.mcpRelay.boundHost}:${this.mcpRelay.boundPort}` : ""
   }
 
   /**
-   * For WSL runners: starts (or moves) the relay and checks from inside the distro that it
-   * is reachable (Windows Firewall can block it). Success is cached for 10 minutes per
-   * endpoint, failure for 1 minute; an unreachable listener is closed. Native runners
-   * always pass.
+   * For WSL runners: starts the relay and checks that the distro can start the stdio bridge
+   * (Windows PowerShell through WSL interop). Success is cached for 10 minutes per endpoint,
+   * failure for 1 minute. Native runners always pass.
    */
   async ensureWslRelayReachable(): Promise<{ readonly ok: boolean; readonly reason?: string }> {
     if (this.runner.type !== "wsl") return { ok: true }
@@ -693,20 +672,15 @@ export class SessionBridgeManager {
     const inFlight = (async () => {
       let result: { ok: boolean; reason?: string }
       try {
-        await this.bindRelay()
-        const host = this.mcpRelay.boundHost
-        const port = this.mcpRelay.boundPort
-        const reachable = await this.wslNetwork.probe(distro, host, port)
+        const interop = await this.wslInterop.resolvePowershell(distro)
         if (this.disposed) throw new PluginDisposedError()
-        result = reachable
-          ? { ok: true }
-          : {
-              ok: false,
-              reason: `OpenCode's tool relay at ${host}:${port} is not reachable from WSL (allow OpenCode in Windows Firewall for the WSL network)`,
-            }
-        // A stale check (Code Mode re-enabled meanwhile) must not tear down a relay that a
-        // newer check verified.
-        if (!reachable && generation === this.wslRelayCheckGeneration) await this.mcpRelay.stop()
+        if ("path" in interop) {
+          await this.bindRelay()
+          if (generation === this.wslRelayCheckGeneration) this.wslPowershellPath = interop.path
+          result = { ok: true }
+        } else {
+          result = { ok: false, reason: interop.error }
+        }
       } catch (err) {
         result = { ok: false, reason: err instanceof Error ? err.message : String(err) }
       }
@@ -1717,16 +1691,7 @@ export class SessionBridgeManager {
               relayEndpointUsed = this.relayEndpoint()
             } catch {}
           }
-          const mcpServers = s.codeModeEnabled
-            ? [
-                {
-                  type: "http" as const,
-                  name: "oc",
-                  url: relayUrl,
-                  headers: this.mcpRelay.authHeaders(s.sessionID),
-                },
-              ]
-            : []
+          const mcpServers = s.codeModeEnabled ? this.relayMcpServers(s.sessionID, relayUrl) : []
           try {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
@@ -1891,16 +1856,7 @@ export class SessionBridgeManager {
         throwIfStale()
         // Code Mode by default: attaches only the single 'oc' Code Mode MCP server.
         // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
-        const mcpServers = codeModeEnabled
-          ? [
-              {
-                type: "http" as const,
-                name: "oc",
-                url: relayUrl,
-                headers: this.mcpRelay.authHeaders(s.sessionID),
-              },
-            ]
-          : []
+        const mcpServers = codeModeEnabled ? this.relayMcpServers(s.sessionID, relayUrl) : []
 
         if (!hold) storedId = s.acpSessionId ?? (await this.runStorageGet(s.sessionID))
         if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
