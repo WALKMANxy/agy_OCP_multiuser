@@ -1,43 +1,38 @@
-# Handoff — `opencode-antigravity-acp` Fork (`dev` branch)
+# Handoff — `agy_OCP_multiuser` (`dev` branch)
 
-## 1. Current Work Completed
+## 1. Current State
 
-This repository is a personal fork of **[system1970/opencode-antigravity-acp](https://github.com/system1970/opencode-antigravity-acp)** (upstream README preserved in [`original_readme.md`](./original_readme.md)) with Windows fixes, upstream PRs #6/#7/#8 integrated, a simplified composer pill, and a live **Quota & Resets** card.
+Fork of **[system1970/opencode-antigravity-acp](https://github.com/system1970/opencode-antigravity-acp)** (upstream README preserved in [`original_readme.md`](./original_readme.md)) that runs Google Antigravity (`agy acp`) natively inside OpenCode 2, with concurrent profiles (native Windows plus WSL2), Windows fixes, live Quota & Resets, and parity with the Claude multiuser plugin for sessions, compaction, tools and subagents.
 
-### Summary of Changes (on top of upstream `v0.2.2`)
-- **Windows Console Popup Fix (`36c2a2f`):** Added `windowsHide: true` to `AcpProcess`'s `spawn()` call in `src/acp-client.ts` + unit test in `test/plugin.test.ts` so `agy.exe` no longer opens a visible console window on Windows 11.
-- **Compact ACP Composer Pill (`72f8e9c`):** Simplified `src/gui.tsx` (rebuilt `dist/gui-experimental.cjs`) to display only the status-colored icon and title-case mode (`Auto`, `Accept edits`, `Ask`, `Plan`) with `order: 1000` and live connection status in the hover/accessible title (`Antigravity ACP — Connected`, `Running`, `Cooldown`, `Error`, `Starting...`, `Standby`).
-- **Integrated Upstream PRs:**
-  - **[PR #6](https://github.com/system1970/opencode-antigravity-acp/pull/6) (`5ddea8b`):** Reject late and queued MCP relay calls after a prompt settles.
-  - **[PR #7](https://github.com/system1970/opencode-antigravity-acp/pull/7) (`4379a51`):** Native Antigravity tool cards (`src/native-tool-map.ts`), optional first-prompt preamble (`src/preamble.ts`), and redacted opt-in tool diagnostics log (`src/debug-tools-log.ts`).
-  - **[PR #8](https://github.com/system1970/opencode-antigravity-acp/pull/8) (`0e81d64`):** Linux `flock` conversation lock (`src/conversation-lock.ts`) and startup hold fix (verified no-op on Windows), preserving `windowsHide: true` and PR #7 preamble storage lock guards.
-- **Windows Debug Log Fix (`7ba1fa5`):** Updated `src/debug-tools-log.ts` and `test/debug-tools-log.test.ts` so opt-in tool diagnostics (`ANTIGRAVITY_ACP_DEBUG_TOOLS=1`) work on `win32` without failing POSIX `process.getuid()` / `0o077` mode checks.
-- **Live Quota & Resets Card + `/agy-usage` (`5ac2e86`):**
-  - Added `src/usage.ts` (`agy --print /usage --output-format json`, `windowsHide: true`, 60s TTL cache + in-flight dedup + `force` refresh) and `getUsage` RPC in `src/rpc.ts` / `src/index.ts`.
-  - Rendered color-coded 5-hour and weekly progress bars with exact local reset times + relative countdowns inside `AcpControlsPopover` (`src/gui.tsx`), plus a manual **Refresh** button and `/agy-usage` slash command.
-  - Added unit tests in `test/usage.test.ts` and rebuilt `dist/gui-experimental.cjs`.
+### Earlier fork work (on top of upstream `v0.2.2`)
+- Windows: `windowsHide: true` for every spawn; `%LOCALAPPDATA%\agy\bin\agy.exe` fallback in `resolveAgyBinary`; opt-in tool diagnostics (`ANTIGRAVITY_ACP_DEBUG_TOOLS=1`) working on `win32`.
+- Upstream PRs #6 (late/queued relay calls rejected after a prompt settles), #7 (native tool cards, preamble, redacted tool log), #8 (Linux `flock` conversation lock).
+- Compact composer pill, live **Quota & resets** card and `/agy-usage`.
+- Multi-profile support via WSL2 (`/agy-add-profile`, `/agy-profiles`), profiles in `~/.config/opencode/antigravity-acp-profiles.json`.
 
-### Automated Verification Status (Windows 11)
-- `npm run typecheck` (`tsc --noEmit`): **0 errors**
-- `npm run build` (`vite build`): **Passed** (`dist/gui-experimental.cjs` 25.71 kB)
-- `bun test` (Bun v1.4.4): **135 pass, 9 skip (Linux/POSIX-only), 0 fail** (620 assertions across 6 test files: `debug-tools-log`, `native-tool-map`, `native-tool-map.fixtures`, `plugin`, `preamble`, `usage`)
+### Parity work (Dec 2026, see `PARITY_PLAN.md`)
+- **Per-profile turn markers.** Each profile marks its turns under its own provider ID (OpenCode stores provider metadata only under the turn's provider ID). WSL turns used to be stored without a marker and forced a fresh agy session on every turn; now the live agy session is resumed. Switching between Antigravity profiles in one thread is a proper handoff.
+- **OpenCode request kinds.** Compaction is answered in the `compaction` hook with a summary in OpenCode's required section template (no model call; agy keeps the full context in its own session). A checkpoint is marked as the profile's own only when agy had seen everything compacted; a foreign or unanswered checkpoint forces one text handoff, decided per request (annotation carried in the request's own prompt), retried until a real turn succeeds, with the checkpoint pinned in the handoff text. Titles are answered locally; `generate` runs in a throwaway read-only session (parent directory, `plan` mode, no storage) deleted afterwards.
+- **Tool parts for other models.** agy's own tool cards use an `agy_` ID prefix so they can be recognised and flattened to text when another provider continues the thread (OpenCode strips provider metadata on a provider switch).
+- **Code Mode on WSL by default.** WSL (NAT networking) cannot reach Windows loopback, so for WSL profiles the relay listens only on the WSL adapter's address (loopback otherwise, e.g. mirrored networking). Per-session revocable tokens (constant-time compare, re-checked before dispatch), dispatch only for advertised tools while in Code Mode, Host check, 8 MB body cap, timeouts. Reachability is probed from inside the distro; on failure the session falls back to Pure ACP and the reason stays visible. Requires a Windows Firewall rule (see section 2).
+- **Usage and compaction.** Each turn reports agy's real context size (`usage_update`), not the sum of every model call in the turn. agy compacts its own conversation at 500k tokens (`AGY_CLI_AUTO_COMPACT_OVERRIDE`, per-profile `autoCompactWindow`, forwarded into WSL through `WSLENV`; a value set by the user wins).
+- **Attachments.** agy advertises `embeddedContext`: text-like files up to 1 MB are embedded as ACP resources; PDFs and other files are saved under `<temp>/agy-acp-attachments/<session>/` and passed by path (`/mnt/...` for WSL). Models declare `pdf` input so OpenCode passes PDFs through.
+- **agy's own subagents.** `invoke_subagent` shows as an `agy_subagent` card plus progress lines (`▸ Subagent … started`, `[role] tool: …`, `✓ … completed`); tool calls inside a subagent (IDs `<conversation>:call_…`) become progress lines instead of top-level cards.
+
+### Verification (Windows 11, OpenCode 2.4.4, agy 1.5.24)
+- `npx tsc --noEmit`: 0 errors. `bun test`: **187 pass, 9 skip (POSIX-only), 0 fail** across 13 files.
+- Live on the WSL profile: one agy session reused across turns and across a `/compact` (conversation count unchanged); compaction accepted without a model call; Code Mode relay reachable and `mcp_oc_subagent` creating a real OpenCode `explore` child session; `AGY_CLI_AUTO_COMPACT_OVERRIDE=500000` in every agy process inside WSL; embedded text file and PDF-by-path both read by agy; `agy_subagent` card and progress lines stored.
+- Each step was reviewed adversarially (several rounds) before merging.
 
 ---
 
-## 2. Needed Manual & Integration Testing
+## 2. Notes and Known Limitations
 
-### A. Windows 11 Live Desktop Checks
-- [ ] Confirm **zero `agy.exe` console window popups** across cold starts, session switches, model refreshes, and `/agy-usage` calls.
-- [ ] Verify the **Quota & resets** card inside the `Auto` popover renders **Gemini Models** and **Claude and GPT models** (5-hour + weekly bars, local reset times, countdowns) and that **Refresh** updates cleanly.
-- [ ] Test `/agy-usage` slash command and verify toast output matches live `agy --print /usage --output-format json`.
-- [ ] Test PR #7 **native tool cards** (`read`, `edit`, `bash`, `grep`, `glob`) during a real `agy` coding turn and confirm clean rendering in OpenCode Desktop.
-- [ ] Test PR #6 **late/queued relay rejection** by interrupting/canceling a turn mid-tool-call and verifying the session stays responsive on the next turn.
-- [ ] Set OpenCode Desktop **Settings → Background activity alignment → Right** to verify right-edge placement of the compact `Auto` pill.
-
-### B. Linux / macOS & Future Work
-- [ ] **Linux:** Run `bun test` on Linux so the 9 skipped tests (7 `flock` conversation-lock tests from PR #8 + 2 POSIX symlink/mode tests from PR #7) execute and pass.
-- [ ] **Remote / Android (Phase 2):** Verify `opencode service` + Tailscale Serve exposes both `antigravity-acp` and `claude-multiuser` cleanly to OpenCode Mobile.
-- [ ] **Future `agy1` multi-account support:** Evaluate `aisw` profile switching or isolated `USERPROFILE` / `HOME` per spawned `agy acp` process.
+- **Windows Firewall for Code Mode on WSL:** an inbound allow rule for `opencode-cli.exe`, limited to the WSL adapter (`vEthernet (WSL …)`) and `172.16.0.0/12`, is required. The rule names the versioned CLI path (`…\ai.opencode.desktop\cli\<version>\opencode-cli.exe`), so update it after an OpenCode update that changes the path; until then WSL sessions fall back to Pure ACP with the reason shown.
+- OpenCode does not give subagent sessions the `subagent` tool, so only top-level Antigravity sessions can start OpenCode subagents.
+- Switching models within one profile is still treated as a handoff (OpenCode strips provider metadata when the model ID changes).
+- agy's research subagents run sandboxed and may not reach `/mnt/...` paths; agy's sandbox can also make the first shell call fail and retry (two cards for one command).
+- Pre-existing, unchanged: the Linux conversation lock is not scoped per profile; an RPC call with a removed profile's ID falls back to the native profile.
 
 ---
 
@@ -45,14 +40,14 @@ This repository is a personal fork of **[system1970/opencode-antigravity-acp](ht
 
 ### Prerequisites
 - **OpenCode 2** (v2.4+)
-- **Antigravity CLI** (`agy`) installed and authenticated (`agy auth login`)
+- **Antigravity CLI** (`agy`) installed and authenticated (`agy auth login`); for WSL profiles also inside the distro (`agy acp --login`)
 - **Node.js 20+** (for building) and **Bun** (for running `bun test`)
 
 ### Install Locally in OpenCode 2
 1. Clone the fork and switch to `dev`:
    ```bash
-   git clone -b dev https://github.com/WALKMANxy/opencode-antigravity-acp_471.git
-   cd opencode-antigravity-acp_471
+   git clone -b dev https://github.com/WALKMANxy/agy_OCP_multiuser.git
+   cd agy_OCP_multiuser
    npm install
    npm run build
    ```
@@ -61,11 +56,11 @@ This repository is a personal fork of **[system1970/opencode-antigravity-acp](ht
    {
      "$schema": "https://opencode.ai/config.json",
      "plugins": [
-       "file:///d:/coding/opencode_setup"
+       "file:///path/to/agy_OCP_multiuser"
      ]
    }
    ```
-   *(Replace path with your checkout location; on macOS/Linux use `"file:///path/to/opencode-antigravity-acp_471"`.)*
+   *(On Windows use a forward-slash file URL such as `"file:///C:/path/to/agy_OCP_multiuser"`.)*
 3. Restart the OpenCode service and reopen OpenCode Desktop:
    ```powershell
    # Windows (bundled OpenCode Desktop CLI)
@@ -76,11 +71,13 @@ This repository is a personal fork of **[system1970/opencode-antigravity-acp](ht
    # macOS / Linux
    opencode service restart
    ```
-4. Select **Antigravity (ACP) → Gemini 4 Neon → Medium** in OpenCode Desktop and click the `Auto` pill to inspect approval mode, ACP mode, and live **Quota & resets**.
+4. Select an Antigravity model in OpenCode Desktop and click the `Auto` pill to inspect approval mode, Code Mode, and live **Quota & resets**.
+
+OpenCode loads a `file://` plugin live: editing or rebuilding the checkout reloads it and ends running Antigravity turns, so develop in a separate worktree.
 
 ### Development Commands
 ```bash
 npm run typecheck   # tsc --noEmit
 npm run build       # rebuilds dist/gui-experimental.cjs
-bun test            # runs all 6 test suites (135 pass on Windows, 144 on Linux)
+bun test            # 13 test files (187 pass on Windows; POSIX-only tests skip)
 ```
