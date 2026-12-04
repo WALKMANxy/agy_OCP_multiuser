@@ -755,6 +755,13 @@ interface AcpRpcClient {
     input: { readonly profileId: string },
     options?: RpcCallOptions,
   ): Promise<RemoveProfileOutput>
+  readonly events?: {
+    on(
+      name: "usageChanged",
+      handler: (event: { readonly data: { readonly profileId: string; readonly usage: AcpUsageSummary } }) => void | Promise<void>,
+      options?: { readonly signal?: AbortSignal },
+    ): () => void
+  }
 }
 
 export default Plugin.define({
@@ -908,7 +915,6 @@ export default Plugin.define({
     const pillUsageSignals = new Map<string, [Accessor<AcpUsageSummary | undefined>, Setter<AcpUsageSummary | undefined>]>()
     const pillUsageInFlight = new Set<string>()
     const pillUsageRequested = new Set<string>()
-    const pillLastBusy = new Map<string, boolean>()
     const getPillUsageSignal = (profileId: string) => {
       let entry = pillUsageSignals.get(profileId)
       if (!entry) {
@@ -935,6 +941,23 @@ export default Plugin.define({
           .catch(() => {})
           .finally(() => pillUsageInFlight.delete(profileId))
       })
+    }
+
+    // The server pushes fresh quota after each finished turn.
+    const rpcEvents = getRpc().events
+    if (rpcEvents?.on) {
+      rpcEvents.on(
+        "usageChanged",
+        (evt) => {
+          const data = evt?.data
+          if (data?.profileId && data.usage) setPillUsage(data.profileId, data.usage)
+        },
+        { signal: ctx.signal },
+      )
+    }
+    const clearPillUsage = (profileId: string) => {
+      pillUsageSignals.get(profileId)?.[1](undefined)
+      pillUsageRequested.delete(profileId)
     }
 
     const scheduleInitialFetch = (sessionID: string, profileId: string, directory?: string) => {
@@ -1283,6 +1306,7 @@ export default Plugin.define({
               buildOpts(target?.directory),
             )
             setProfiles(res.profiles)
+            clearPillUsage(profile.id)
             ctx.toast.show({
               title: `Removed ${profile.name}`,
               variant: "success",
@@ -1394,14 +1418,17 @@ export default Plugin.define({
       const loadUsage = async (force = false) => {
         if (usageLoading()) return
         setUsageLoading(true)
+        // The profile this request is for: the composer may switch profiles before it returns.
+        const requestedProfile = profileId()
         try {
           const res = await getRpc().getUsage(
-            { force, profileId: profileId() },
+            { force, profileId: requestedProfile },
             buildOpts(directory()),
           )
           if (!ctx.signal.aborted) {
+            setPillUsage(requestedProfile, res)
+            if (profileId() !== requestedProfile) return
             setUsage(res)
-            setPillUsage(profileId(), res)
             setNow(Date.now())
           }
         } catch (err) {
@@ -1831,11 +1858,8 @@ export default Plugin.define({
           profiles().find((p) => p.id === profileId)?.name ?? "Antigravity ACP"
         const baseTitle = `${profileName} — ${status}`
 
-        // Quota: load once, then again after each finished turn (cached 60s server-side).
-        const busy = Boolean(state?.busy)
-        const wasBusy = pillLastBusy.get(key)
-        pillLastBusy.set(key, busy)
-        if (!pillUsageRequested.has(profileId) || (wasBusy && !busy)) {
+        // Quota: load once here; the server pushes fresh numbers after each finished turn.
+        if (!pillUsageRequested.has(profileId)) {
           pillUsageRequested.add(profileId)
           untrack(() => refreshPillUsage(profileId, directory))
         }

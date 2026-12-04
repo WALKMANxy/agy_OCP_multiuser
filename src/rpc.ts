@@ -303,5 +303,18 @@ export const AcpRpc = Rpc.define({
       },
     },
   },
-  events: {},
+  events: {
+    /** Fresh quota after a finished turn (agy /usage through the 60s cache); drives the pill's circle. */
+    usageChanged: {
+      schema: {
+        type: "object",
+        properties: {
+          profileId: { type: "string" },
+          usage: usageSchema,
+        },
+        required: ["profileId", "usage"],
+        additionalProperties: false,
+      } as const,
+    },
+  },
 })

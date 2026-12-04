@@ -20,7 +20,7 @@ import {
   resolveEffectiveProfiles,
   type AcpProfileConfig,
 } from "./profiles.js"
-import { AcpRpc, type AcpProfileInfo } from "./rpc.js"
+import { AcpRpc, type AcpProfileInfo, type AcpUsageSummary } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 import { createAgyUsageFetcher } from "./usage.js"
 
@@ -117,8 +117,29 @@ export default Plugin.define({
       const runtimes = new Map<string, ProfileRuntime>()
       const managedProviderIds = new Set<string>()
 
+      /** Set once the RPC is registered; used to push fresh quota to the GUI. */
+      let emitUsageChanged: ((profileId: string, usage: AcpUsageSummary) => void) | undefined
+
       const createProfileRuntime = (profile: AcpProfileConfig): ProfileRuntime => {
-        const bridge = new SessionBridgeManager(ctx, ctx.location.directory, undefined, {
+        // After each finished turn (busy -> idle), refresh quota through the 60s cache and push
+        // it to the GUI, so the pill's circle follows usage without polling.
+        const lastBusy = new Map<string, boolean>()
+        const onStateChanged = (sessionID: string) => {
+          let busy = false
+          try {
+            busy = Boolean(bridge.getState(sessionID).busy)
+          } catch {}
+          const wasBusy = lastBusy.get(sessionID)
+          if (busy) lastBusy.set(sessionID, true)
+          else lastBusy.delete(sessionID)
+          if (!wasBusy || busy) return
+          void getUsage(false)
+            .then((usage) => {
+              if (!usage.error) emitUsageChanged?.(profile.id, usage)
+            })
+            .catch(() => {})
+        }
+        const bridge = new SessionBridgeManager(ctx, ctx.location.directory, onStateChanged, {
           profileId: profile.id,
           runner: profile.runner,
           onCatalogChanged: () => {
@@ -306,7 +327,7 @@ export default Plugin.define({
         }),
       )
 
-      yield* ctx.rpc.register(AcpRpc, {
+      const rpcReg = yield* ctx.rpc.register(AcpRpc, {
         getState: (input) => {
           const { sessionID, profileId } = input as { sessionID: string; profileId?: string }
           return Effect.sync(() => resolveRuntime(profileId).bridge.getState(sessionID))
@@ -433,6 +454,9 @@ export default Plugin.define({
           }).pipe(Effect.orDie)
         },
       })
+      emitUsageChanged = (profileId, usage) => {
+        Effect.runFork(rpcReg.events.emit("usageChanged", { profileId, usage } as any).pipe(Effect.catch(() => Effect.void)))
+      }
 
       for (const rt of staleRuntimes) {
         yield* Effect.forkScoped(
