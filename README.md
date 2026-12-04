@@ -28,7 +28,8 @@ Currently supported on Windows with WSL2 only.
 - `/agy-add-profile [name]` opens the Add Antigravity Profile (WSL2) modal from any session.
 - `/agy-profiles` (or Manage in the ACP popover) lists all profiles with their runner badge (`Native` or `WSL2 · <distro>`), model count, and Use / Remove actions.
 - Profiles are stored in `~/.config/opencode/antigravity-acp-profiles.json` (respecting `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`).
-- WSL2 profiles default to Pure ACP and automatically translate Windows workspace paths (`D:\path`) to WSL paths (`/mnt/d/path`).
+- WSL2 profiles automatically translate Windows workspace paths (`D:\path`) to WSL paths (`/mnt/d/path`).
+- WSL2 profiles use Code Mode by default, like the native profile: OpenCode's tools (including `subagent` for real OpenCode subagents on any model, and `execute`) reach agy through the tool relay. With WSL's default NAT networking, Windows loopback is not reachable from WSL, so the relay listens on the Windows address of the WSL network (the distro's default gateway) and every request needs the relay's random bearer token. The plugin checks reachability from inside the distro when a session starts; if Windows Firewall blocks it, that session falls back to Pure ACP and the reason is shown (allow OpenCode in Windows Firewall for the WSL network to fix it).
 
 <details>
 <summary>Optional static profile configuration in opencode.jsonc</summary>

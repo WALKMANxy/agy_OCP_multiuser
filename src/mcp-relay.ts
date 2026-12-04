@@ -45,14 +45,26 @@ export class McpRelayServer {
   private started = false
   private generation = 0
   private startPromise?: Promise<void>
+  /** Interface the relay listens on (loopback, or the WSL adapter's address for WSL runners). */
+  private host = "127.0.0.1"
 
   constructor(private readonly handlers: McpRelayHandlers) {
     this.token = crypto.randomBytes(24).toString("hex")
   }
 
-  async start(): Promise<void> {
+  /** Bound port while started, else 0. */
+  get boundPort(): number {
+    return this.started ? this.port : 0
+  }
+
+  /**
+   * Starts the relay. `host` selects the interface (default loopback); it applies when the
+   * relay is not already running. Every request still needs the bearer token.
+   */
+  async start(host?: string): Promise<void> {
     if (this.started && this.port > 0) return
     if (this.startPromise) return this.startPromise
+    if (host) this.host = host
 
     const gen = ++this.generation
     const server = http.createServer((req, res) => {
@@ -92,7 +104,7 @@ export class McpRelayServer {
       }
       server.once("error", onError)
       server.once("close", onClose)
-      server.listen(0, "127.0.0.1", () => {
+      server.listen(0, this.host, () => {
         if (settled) return
         settled = true
         cleanup()
@@ -135,7 +147,7 @@ export class McpRelayServer {
     if (!this.started || !this.port) {
       throw new Error("McpRelayServer has not started")
     }
-    return `http://127.0.0.1:${this.port}/mcp/${encodeURIComponent(sessionID)}`
+    return `http://${this.host}:${this.port}/mcp/${encodeURIComponent(sessionID)}`
   }
 
   authHeaders(): ReadonlyArray<{ readonly name: string; readonly value: string }> {

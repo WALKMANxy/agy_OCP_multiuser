@@ -70,6 +70,7 @@ function makeBridge(profileId: string) {
   const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
     profileId,
     runner: profileId === WSL_ID ? { type: "wsl", distro: "Ubuntu" } : { type: "native" },
+    wslNetwork: { resolveHost: async () => "127.0.0.1", probe: async () => true },
     discoverModels: async () => [],
     createProc: ({ onUpdate }: any) =>
       ({
@@ -250,6 +251,7 @@ describe("compaction checkpoints", () => {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       profileId: WSL_ID,
       runner: { type: "wsl", distro: "Ubuntu" },
+      wslNetwork: { resolveHost: async () => "127.0.0.1", probe: async () => true },
       discoverModels: async () => [],
       createProc: ({ onUpdate }: any) =>
         ({

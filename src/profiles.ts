@@ -351,6 +351,40 @@ export function listWslDistros(platform: NodeJS.Platform = process.platform): Pr
   })
 }
 
+/**
+ * Windows-side address of the WSL virtual network, as seen from inside `distro` (its default
+ * gateway). In NAT networking mode, WSL reaches Windows services only through this address;
+ * Windows `127.0.0.1` is not reachable from inside WSL. Null when it can't be determined.
+ */
+export function resolveWslHostAddress(distro: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      "wsl.exe",
+      ["-d", distro, "--", "ip", "-4", "route", "show", "default"],
+      { windowsHide: true, timeout: 8_000, encoding: "utf8" },
+      (err, stdout) => {
+        const match = /default via (\d{1,3}(?:\.\d{1,3}){3})/.exec(stdout ?? "")
+        resolve(!err && match ? match[1] : null)
+      },
+    )
+  })
+}
+
+/** True when a TCP connection from inside `distro` to `host:port` succeeds (bash /dev/tcp, no curl needed). */
+export function probeWslTcp(distro: string, host: string, port: number): Promise<boolean> {
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || !Number.isInteger(port) || port <= 0) {
+    return Promise.resolve(false)
+  }
+  return new Promise((resolve) => {
+    execFile(
+      "wsl.exe",
+      ["-d", distro, "--", "bash", "-c", `timeout 3 bash -c '</dev/tcp/${host}/${port}' && echo ok`],
+      { windowsHide: true, timeout: 10_000, encoding: "utf8" },
+      (err, stdout) => resolve(!err && (stdout ?? "").trim() === "ok"),
+    )
+  })
+}
+
 export function checkWslAgyBinary(
   distro: string,
   binaryPath?: string,

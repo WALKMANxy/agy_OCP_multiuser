@@ -41,7 +41,7 @@ import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "
 import { acquireConversationLock, LockHold } from "./conversation-lock.js"
 import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
-import type { AcpRunnerConfig } from "./profiles.js"
+import { probeWslTcp, resolveWslHostAddress, type AcpRunnerConfig } from "./profiles.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -469,6 +469,13 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly profileId: string
+  private readonly wslNetwork: {
+    readonly resolveHost: (distro: string) => Promise<string | null>
+    readonly probe: (distro: string, host: string, port: number) => Promise<boolean>
+  }
+  /** Cached result of the WSL relay reachability check (see ensureWslRelayReachable). */
+  private wslRelayCheck?: { readonly ok: boolean; readonly reason?: string; readonly at: number; readonly port: number }
+  private wslRelayCheckInFlight?: Promise<{ readonly ok: boolean; readonly reason?: string }>
   /** Foreign compaction checkpoints already handed off successfully, per OpenCode session. */
   private readonly handledCheckpoints = new Map<string, Set<string>>()
   private readonly runner: AcpRunnerConfig
@@ -490,11 +497,20 @@ export class SessionBridgeManager {
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
+      /** Injectable WSL network helpers for tests; default to the real wsl.exe-based ones. */
+      readonly wslNetwork?: {
+        readonly resolveHost: (distro: string) => Promise<string | null>
+        readonly probe: (distro: string, host: string, port: number) => Promise<boolean>
+      }
     },
   ) {
+    this.wslNetwork = options?.wslNetwork ?? { resolveHost: resolveWslHostAddress, probe: probeWslTcp }
     this.profileId = options?.profileId || ACP_PROVIDER_ID
     this.runner = options?.runner ?? { type: "native" }
-    this.defaultCodeMode = this.runner.type !== "wsl"
+    // Code Mode (OpenCode tools, including real OpenCode subagents) is on for every runner.
+    // WSL profiles reach the relay through the WSL adapter; if that fails at session start
+    // the session falls back to Pure ACP with a reason (see ensureWslRelayReachable).
+    this.defaultCodeMode = true
     this.storageKeyPrefix = `${this.profileId}:session:`
     this.preambleStorageKeyPrefix = `${this.profileId}:preamble:`
     this.cooldownStorageKey = `${this.profileId}:cooldown`
@@ -546,14 +562,71 @@ export class SessionBridgeManager {
   }
 
   async start(): Promise<void> {
-    // Lazy: only start the loopback relay when at least one session has
+    // Lazy: only start the relay when at least one session has
     // Code Mode enabled. Pure ACP opt-out sessions never need it.
     for (const s of this.sessions.values()) {
       if (s.codeModeEnabled) {
-        await this.mcpRelay.start()
+        await this.startRelay()
         return
       }
     }
+  }
+
+  /**
+   * Starts the OpenCode tool relay on the interface agy can reach: loopback for native
+   * runners; for WSL runners (NAT networking) the Windows-side address of the WSL network,
+   * because Windows loopback is not reachable from inside WSL.
+   */
+  private async startRelay(): Promise<void> {
+    if (this.runner.type !== "wsl") {
+      await this.mcpRelay.start()
+      return
+    }
+    if (this.mcpRelay.boundPort > 0) return
+    const host = await this.wslNetwork.resolveHost(this.runner.distro)
+    if (!host) throw new Error(`could not determine the Windows address of WSL distro "${this.runner.distro}"`)
+    await this.mcpRelay.start(host)
+  }
+
+  /**
+   * For WSL runners: starts the relay and checks from inside the distro that it is
+   * reachable (Windows Firewall can block it). Success is cached for 10 minutes per relay
+   * port, failure for 1 minute. Native runners always pass.
+   */
+  async ensureWslRelayReachable(): Promise<{ readonly ok: boolean; readonly reason?: string }> {
+    if (this.runner.type !== "wsl") return { ok: true }
+    const distro = this.runner.distro
+    const cached = this.wslRelayCheck
+    const now = Date.now()
+    if (
+      cached &&
+      cached.port === this.mcpRelay.boundPort &&
+      now - cached.at < (cached.ok ? 10 * 60_000 : 60_000)
+    ) {
+      return cached
+    }
+    if (this.wslRelayCheckInFlight) return this.wslRelayCheckInFlight
+    this.wslRelayCheckInFlight = (async () => {
+      let result: { ok: boolean; reason?: string }
+      try {
+        await this.startRelay()
+        const url = new URL(this.mcpRelay.urlForSession("probe"))
+        const reachable = await this.wslNetwork.probe(distro, url.hostname, Number(url.port))
+        result = reachable
+          ? { ok: true }
+          : {
+              ok: false,
+              reason: `OpenCode's tool relay at ${url.hostname}:${url.port} is not reachable from WSL (allow OpenCode in Windows Firewall for the WSL network)`,
+            }
+      } catch (err) {
+        result = { ok: false, reason: err instanceof Error ? err.message : String(err) }
+      }
+      this.wslRelayCheck = { ...result, at: Date.now(), port: this.mcpRelay.boundPort }
+      return result
+    })().finally(() => {
+      this.wslRelayCheckInFlight = undefined
+    })
+    return this.wslRelayCheckInFlight
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
@@ -1509,7 +1582,7 @@ export class SessionBridgeManager {
           const staleId = s.acpSessionId
           try {
             if (s.codeModeEnabled) {
-              await this.mcpRelay.start()
+              await this.startRelay()
             }
           } catch {}
           let relayUrl = ""
@@ -1597,7 +1670,7 @@ export class SessionBridgeManager {
       const codeModeEnabled = s.codeModeEnabled
       let relayUrl = ""
       if (codeModeEnabled) {
-        await this.mcpRelay.start()
+        await this.startRelay()
         if (this.disposed) throw new PluginDisposedError()
         relayUrl = this.mcpRelay.urlForSession(s.sessionID)
       }
@@ -2955,6 +3028,16 @@ export class SessionBridgeManager {
         }
         let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
         try {
+          if (s.codeModeEnabled && !s.activeTurn) {
+            const relay = await bridge.ensureWslRelayReachable()
+            if (!relay.ok) {
+              // Fall back to Pure ACP for this session instead of failing the turn.
+              s.codeModeEnabled = false
+              s.lastError = `Code Mode is off for this session: ${relay.reason}.`
+              console.warn(`[${bridge.profileId}:${sessionID}] ${s.lastError}`)
+              bridge.notifyChanged(sessionID)
+            }
+          }
           if (needsHandoff) await bridge.softResetForHandoff(sessionID)
           ensured = await bridge.ensureAcpSession(s)
         } catch (err) {
