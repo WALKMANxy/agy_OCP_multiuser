@@ -33,7 +33,7 @@ import {
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
-  buildCompactionDigestText,
+  buildCompactionSummary,
   deriveTitleFromPrompt,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
@@ -49,6 +49,12 @@ import {
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
+/**
+ * Prefix for agy's own (provider-executed) tool cards. OpenCode strips provider metadata when
+ * another provider continues the thread, so other models recognise these parts by ID.
+ */
+export const NATIVE_TOOL_ID_PREFIX = "agy_"
+const nativeToolPartId = (callId: string) => `${NATIVE_TOOL_ID_PREFIX}${callId}`
 /** Marks throwaway sessions created for OpenCode `generate` requests. */
 const EPHEMERAL_SESSION_MARK = "~agy-generate-"
 
@@ -461,6 +467,10 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly profileId: string
+  /** Sessions whose next turn must start a fresh agy session with a text handoff. */
+  private readonly forcedHandoffs = new Set<string>()
+  /** Foreign compaction checkpoints already handled, per OpenCode session. */
+  private readonly handledCheckpoints = new Map<string, Set<string>>()
   private readonly runner: AcpRunnerConfig
   private readonly defaultCodeMode: boolean
   private readonly storageKeyPrefix: string
@@ -2420,23 +2430,23 @@ export class SessionBridgeManager {
         ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
         this.emitPart(turn, {
           type: "tool-input-start",
-          id: callId,
+          id: nativeToolPartId(callId),
           toolName: displayName,
           providerExecuted: true,
           providerMetadata: { [this.profileId]: { acp: true } },
         })
         this.emitPart(turn, {
           type: "tool-input-delta",
-          id: callId,
+          id: nativeToolPartId(callId),
           delta: jsonInput,
         })
         this.emitPart(turn, {
           type: "tool-input-end",
-          id: callId,
+          id: nativeToolPartId(callId),
         })
         this.emitPart(turn, {
           type: "tool-call",
-          toolCallId: callId,
+          toolCallId: nativeToolPartId(callId),
           toolName: displayName,
           input: jsonInput,
           providerExecuted: true,
@@ -2450,7 +2460,7 @@ export class SessionBridgeManager {
         const resultPayload = extractToolContentText(update)
         this.emitPart(turn, {
           type: "tool-result",
-          toolCallId: callId,
+          toolCallId: nativeToolPartId(callId),
           toolName: displayName,
           result: (resultPayload ?? { status }) as any,
           isError,
@@ -2473,7 +2483,7 @@ export class SessionBridgeManager {
     turn.relayedUpdateIds.add(toolCallId)
     this.emitPart(turn, {
       type: "tool-result",
-      toolCallId,
+      toolCallId: nativeToolPartId(toolCallId),
       toolName,
       result: { status: "asked", message: "Asked the user with OpenCode's question tool." },
       isError: false,
@@ -2485,7 +2495,7 @@ export class SessionBridgeManager {
     for (const [toolCallId, toolName] of turn.activeNativeTools) {
       this.emitPart(turn, {
         type: "tool-result",
-        toolCallId,
+        toolCallId: nativeToolPartId(toolCallId),
         toolName,
         result: {
           status: "unknown",
@@ -2590,6 +2600,22 @@ export class SessionBridgeManager {
     })
   }
 
+  /**
+   * Called from the context hook when the latest compaction checkpoint was produced by
+   * another model or profile and this profile has not answered since: that checkpoint
+   * hides turns the live agy session never saw, so the next turn hands off once.
+   */
+  noteForeignCheckpoint(sessionID: string, checkpointId: string): void {
+    let seen = this.handledCheckpoints.get(sessionID)
+    if (!seen) {
+      seen = new Set()
+      this.handledCheckpoints.set(sessionID, seen)
+    }
+    if (seen.has(checkpointId)) return
+    seen.add(checkpointId)
+    this.forcedHandoffs.add(sessionID)
+  }
+
   /** Directory of an OpenCode session, or the plugin's default when it can't be read. */
   async resolveSessionDirectory(sessionID: string): Promise<string> {
     const existing = this.sessions.get(sessionID)
@@ -2692,11 +2718,13 @@ export class SessionBridgeManager {
         // OpenCode's own housekeeping requests never run inside (or interrupt) the
         // thread's agy session.
         if (requestKind === "compaction") {
+          // Normally answered by the `compaction` hook in index.ts; this is the fallback.
           // agy keeps the full context in its own session; a model call here would
-          // only re-read it. Answer with a digest other models can use after a handoff.
+          // only re-read it. Answer with a template-shaped digest (OpenCode validates
+          // the section headings) that other models can use after a handoff.
           return {
             stream: bridge.createImmediateTextStream(
-              buildCompactionDigestText(options.prompt),
+              buildCompactionSummary(options.prompt as any[], { dropLastUser: true }),
               "compaction_local",
               "digest",
             ),
@@ -2905,7 +2933,8 @@ export class SessionBridgeManager {
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
-        const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId)
+        const forcedHandoff = bridge.forcedHandoffs.delete(sessionID)
+        const needsHandoff = forcedHandoff || hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId)
         const lockFailure = (err: ConversationLockError) => {
           const text = err.busy ? BUSY_TEXT : LOCK_UNAVAILABLE_TEXT
           s.lastError = text

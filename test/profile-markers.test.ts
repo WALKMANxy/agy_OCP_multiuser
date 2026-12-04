@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import {
   ACP_PROVIDER_ID,
+  AGY_COMPACTION_METADATA_KEY,
+  buildCompactionSummary,
+  findUnansweredForeignCheckpoint,
   hasUnseenNonAcpAssistantHistory,
   isLocalStatusMessage,
   sanitizeForAcpModel,
@@ -180,14 +183,83 @@ describe("history sanitizers with several profiles", () => {
     }
   })
 
-  test("a converted compaction part is marked as the profile's own and never forces a handoff", () => {
+  test("a converted compaction part becomes plain text (the AI SDK route cannot replay it)", () => {
     const messages: any[] = [
       { role: "assistant", content: [{ type: "compaction", provider: "x", text: "summary" }] },
       user("next"),
     ]
-    expect(hasUnseenNonAcpAssistantHistory(messages as any, WSL_ID)).toBe(true)
-    sanitizeForAcpModel(messages, WSL_ID)
-    expect(messages[0].content[0].text).toContain("summary")
-    expect(hasUnseenNonAcpAssistantHistory(messages as any, WSL_ID)).toBe(false)
+    sanitizeForAcpModel(messages)
+    expect(messages[0].content).toEqual([{ type: "text", text: "[Prior conversation summary]\nsummary" }])
+  })
+
+  test("hosted agy tool parts are recognised by ID after a provider switch strips their metadata", () => {
+    const stripped = (id: string, name: string) => ({
+      role: "assistant",
+      content: [
+        { type: "tool-call", id, name, input: { filePath: "a" }, providerExecuted: true },
+        { type: "tool-result", id, name, result: { type: "text", value: "body" }, providerExecuted: true },
+      ],
+    })
+    const messages: any[] = [
+      stripped("agy_call-1", "read"),
+      stripped("call_4759007275802964675", "edit"),
+      // OpenAI-style hosted call: not Antigravity's, left alone.
+      stripped("ws_abc123", "web_search"),
+    ]
+    sanitizeForNonAcpModel(messages, new Set([ACP_PROVIDER_ID, WSL_ID]))
+    expect(messages[0].content.every((p: any) => p.type === "text")).toBe(true)
+    expect(messages[1].content.every((p: any) => p.type === "text")).toBe(true)
+    expect(messages[2].content.map((p: any) => p.type)).toEqual(["tool-call", "tool-result"])
+  })
+})
+
+describe("compaction checkpoints", () => {
+  const checkpoint = (id: string, profileId?: string) => ({
+    id,
+    role: "user",
+    content: [{ type: "text", text: "<conversation-checkpoint>\nsummary\n</conversation-checkpoint>" }],
+    ...(profileId ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId } } } : {}),
+  })
+  const ownReply = (id: string) => ({
+    role: "assistant",
+    content: [{ type: "text", text: "ok", providerMetadata: { [id]: { acp: true } } }],
+  })
+
+  test("a checkpoint made by another model or profile, not yet answered, is reported", () => {
+    expect(findUnansweredForeignCheckpoint([checkpoint("cp1"), user("next")], WSL_ID)).toBe("cp1")
+    expect(findUnansweredForeignCheckpoint([checkpoint("cp1", ACP_PROVIDER_ID), user("next")], WSL_ID)).toBe("cp1")
+  })
+
+  test("this profile's own checkpoint, or one it already answered after, is not", () => {
+    expect(findUnansweredForeignCheckpoint([checkpoint("cp1", WSL_ID), user("next")], WSL_ID)).toBeUndefined()
+    expect(
+      findUnansweredForeignCheckpoint([checkpoint("cp1"), user("a"), ownReply(WSL_ID), user("b")], WSL_ID),
+    ).toBeUndefined()
+    expect(findUnansweredForeignCheckpoint([user("a"), ownReply(WSL_ID), user("b")], WSL_ID)).toBeUndefined()
+  })
+
+  test("a foreign checkpoint forces exactly one handoff", async () => {
+    const { bridge, newSessionCount } = makeBridge(WSL_ID)
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": "ses-wsl-checkpoint" }
+    await readAllParts((await lm.doStream({ prompt: [user("one")], headers } as any)).stream)
+    const before = newSessionCount()
+    bridge.noteForeignCheckpoint("ses-wsl-checkpoint", "cp1")
+    await readAllParts((await lm.doStream({ prompt: [user("one"), markedReply(WSL_ID, "x"), user("two")], headers } as any)).stream)
+    expect(newSessionCount()).toBe(before + 1)
+    // The same checkpoint again is ignored.
+    bridge.noteForeignCheckpoint("ses-wsl-checkpoint", "cp1")
+    await readAllParts((await lm.doStream({ prompt: [user("one"), markedReply(WSL_ID, "x"), user("three")], headers } as any)).stream)
+    expect(newSessionCount()).toBe(before + 1)
+    await bridge.disposeAll()
+  })
+
+  test("the compaction summary follows OpenCode's section template", () => {
+    const summary = buildCompactionSummary([user("Fix the parser"), ownReply(WSL_ID), user("Now add tests")])
+    for (const heading of ["## Objective", "## Requirements", "## Decisions", "## Work State", "### Completed", "### Active", "### Blocked", "## Next Move", "## Relevant Files", "## Important Context"]) {
+      expect(summary).toContain(heading)
+    }
+    expect(summary).toContain("- Fix the parser")
+    expect(summary).toContain("[User]: Now add tests")
   })
 })

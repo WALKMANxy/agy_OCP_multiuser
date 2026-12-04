@@ -3,6 +3,9 @@ import { Effect, Stream } from "effect"
 import type { AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
+  AGY_COMPACTION_METADATA_KEY,
+  buildCompactionSummary,
+  findUnansweredForeignCheckpoint,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -233,7 +236,9 @@ export default Plugin.define({
         Effect.sync(() => {
           const rt = runtimes.get(input.model.providerID)
           if (rt) {
-            sanitizeForAcpModel(input.messages as any[], input.model.providerID)
+            const foreignCheckpoint = findUnansweredForeignCheckpoint(input.messages as any[], input.model.providerID)
+            if (foreignCheckpoint) rt.bridge.noteForeignCheckpoint(input.sessionID, foreignCheckpoint)
+            sanitizeForAcpModel(input.messages as any[])
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -246,6 +251,20 @@ export default Plugin.define({
             }
           } else {
             sanitizeForNonAcpModel(input.messages as any[], new Set(runtimes.keys()))
+          }
+        }),
+      )
+
+      // agy keeps the full context in its own session and compacts it itself, so answer
+      // OpenCode's compaction locally: a template-shaped digest (kept for other models)
+      // without a model call. The metadata marks the checkpoint as this profile's own.
+      yield* ctx.session.hook("compaction", (input) =>
+        Effect.sync(() => {
+          if (!runtimes.has(input.model.providerID)) return
+          if (input.result) return
+          input.result = {
+            summary: buildCompactionSummary(input.messages as any[]),
+            metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: input.model.providerID } },
           }
         }),
       )

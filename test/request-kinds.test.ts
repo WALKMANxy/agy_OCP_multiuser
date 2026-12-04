@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { COMPACTION_DIGEST_HEADER, deriveTitleFromPrompt } from "../src/history-sanitizer.js"
+import { COMPACTION_NOTE, deriveTitleFromPrompt } from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 let previousPreamble: string | undefined
@@ -102,9 +102,10 @@ describe("OpenCode request kinds", () => {
     const parts = await readAllParts(res.stream)
     expect(prompts).toHaveLength(0)
     const body = text(parts)
-    expect(body.startsWith(COMPACTION_DIGEST_HEADER)).toBe(true)
-    expect(body).toContain("[Historical user]: Fix the parser")
-    expect(body).toContain("[Historical assistant]: Fixed it.")
+    expect(body.startsWith("## Objective\n- Fix the parser")).toBe(true)
+    expect(body).toContain(COMPACTION_NOTE)
+    expect(body).toContain("[User]: Fix the parser")
+    expect(body).toContain("[Assistant]: Fixed it.")
     expect(body).not.toContain("Summarize the conversation")
     expect(parts.find((p) => p.type === "text-start").providerMetadata).toEqual({
       "antigravity-acp": { acp: true, compactionDigest: true },

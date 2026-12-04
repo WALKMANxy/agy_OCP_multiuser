@@ -520,8 +520,8 @@ describe("SessionBridgeManager native ACP tool results", () => {
 
     const calls = parts.filter((p) => p.type === "tool-call")
     expect(calls.map((p) => [p.toolCallId, p.toolName, JSON.parse(p.input), p.providerExecuted])).toEqual([
-      ["read", "read", { filePath: "/repo/a" }, true],
-      ["run", "bash", { description: "Print directory", command: "pwd" }, true],
+      ["agy_read", "read", { filePath: "/repo/a" }, true],
+      ["agy_run", "bash", { description: "Print directory", command: "pwd" }, true],
     ])
     expect(calls.every((p) => p.providerMetadata?.["antigravity-acp"]?.acp === true)).toBe(true)
     expect(parts.filter((p) => p.type === "tool-input-start").every(
@@ -529,8 +529,8 @@ describe("SessionBridgeManager native ACP tool results", () => {
     )).toBe(true)
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.toolName, p.result, p.isError])).toEqual([
-      ["read", "read", "file text", false],
-      ["run", "bash", "command failed", true],
+      ["agy_read", "read", "file text", false],
+      ["agy_run", "bash", "command failed", true],
     ])
   })
 
@@ -614,7 +614,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
-      toolCallId: "run",
+      toolCallId: "agy_run",
       toolName: "bash",
       result: { status: "unknown" },
       isError: true,
@@ -630,7 +630,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
-      toolCallId: "read",
+      toolCallId: "agy_read",
       toolName: "read",
       result: "file text",
       isError: false,
@@ -707,7 +707,7 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     expect(mcpResult.isError).toBe(true)
     expect(midTurnParts.some((p) => p.type === "error")).toBe(false)
     expect(midTurnParts.find((p) => p.type === "tool-result")).toMatchObject({
-      toolCallId: "native-1",
+      toolCallId: "agy_native-1",
       toolName: "bash",
       result: { status: "unknown" },
       isError: true,
@@ -3288,7 +3288,7 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const first = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
 
     // agy's own open ask_question call is closed so the question can be dispatched.
-    expect(first.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "ask", isError: false })
+    expect(first.find((p) => p.type === "tool-result")).toMatchObject({ toolCallId: "agy_ask", isError: false })
     const call = first.find((p) => p.type === "tool-call" && p.toolName === "question")
     expect(JSON.parse(call.input).questions).toHaveLength(3)
     expect(first.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "tool-calls" } })
@@ -3337,8 +3337,8 @@ describe("Antigravity questions via OpenCode's question tool", () => {
     const parts = await readAllParts((await lm.doStream({ prompt: [user], headers } as any)).stream)
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results.map((p) => [p.toolCallId, p.isError])).toEqual([
-      ["ask", false],
-      ["run", false],
+      ["agy_ask", false],
+      ["agy_run", false],
     ])
     expect(results[1].result).toBe("done")
     // The question is dispatched only after the other tool finished.

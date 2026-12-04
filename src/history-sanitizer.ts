@@ -58,6 +58,17 @@ function summarizeToolResultValue(result: any): string {
 }
 
 /**
+ * True for the ID of an agy-hosted tool card. OpenCode drops provider metadata when another
+ * provider continues the thread, so the ID is the reliable signal: new cards carry the
+ * `agy_` prefix; older ones keep agy's raw `call_<digits>` form (OpenAI's own call IDs are
+ * alphanumeric, not long digit runs).
+ */
+function isAgyNativeToolId(id: unknown): boolean {
+  if (typeof id !== "string") return false
+  return id.startsWith("agy_") || /^call_\d{15,}$/.test(id)
+}
+
+/**
  * Rewrites Antigravity providerExecuted (hosted) tool calls/results into plain text blocks
  * when a non-Antigravity model runs next, preventing Anthropic/OpenAI protocol serializers
  * from rejecting unfamiliar server-executed tool names.
@@ -105,7 +116,7 @@ export function sanitizeForNonAcpModel(
         const isAcpHosted =
           (part.type === "tool-call" || part.type === "tool-result") &&
           part.providerExecuted === true &&
-          (isAcpMarked(part) || toolName.startsWith("acp_"))
+          (isAcpMarked(part) || toolName.startsWith("acp_") || isAgyNativeToolId(part.id ?? part.toolCallId))
 
         if (isAcpHosted) {
           changed = true
@@ -147,7 +158,7 @@ export function sanitizeForNonAcpModel(
  * Rewrites native compaction parts, effort parts, and provider media refs before
  * OpenCode's AI SDK adapter serializes history into LanguageModelV3Prompt.
  */
-export function sanitizeForAcpModel(messages: any[], providerId: string = ACP_PROVIDER_ID): void {
+export function sanitizeForAcpModel(messages: any[]): void {
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
     if (!msg || !Array.isArray(msg.content)) continue
@@ -166,9 +177,6 @@ export function sanitizeForAcpModel(messages: any[], providerId: string = ACP_PR
           text: part.text
             ? `[Prior conversation summary]\n${String(part.text)}`
             : "[Prior conversation checkpoint]",
-          // A compaction is not another model's reply: mark it as this profile's own so
-          // it never forces a handoff (which would drop the live agy session).
-          providerOptions: { [providerId]: { acp: true, compactionDigest: true } },
         })
         continue
       }
@@ -600,40 +608,120 @@ export function hasUnseenNonAcpAssistantHistory(
   return false
 }
 
-export const COMPACTION_DIGEST_HEADER =
-  "Antigravity keeps this conversation's full context in its own agy session, so no model call was made for this compaction. Plain-text digest of recent turns, for other models:"
+/** Metadata key on a compaction checkpoint produced by this plugin (see index.ts compaction hook). */
+export const AGY_COMPACTION_METADATA_KEY = "antigravityAcpCompaction"
+
+export const COMPACTION_NOTE =
+  "Antigravity (agy) keeps this conversation's full context in its own session, so no model call was made for this compaction. The sections below are a plain-text digest of the conversation for other models."
+
+const CHECKPOINT_PREFIX = "<conversation-checkpoint>"
 
 /**
- * Local answer to an OpenCode compaction request: a plain-text digest of the most recent
- * turns (newest kept first within `maxChars`). The last user message is OpenCode's
- * compaction instruction, not conversation, and is left out.
+ * OpenCode replays a compaction checkpoint as a user message starting with
+ * `<conversation-checkpoint>`, carrying the stored message metadata. Returns the ID of the
+ * latest checkpoint when another model or profile produced it and this profile has not
+ * answered since (no assistant turn marked with `providerId` after it), else undefined.
  */
-export function buildCompactionDigestText(prompt: LanguageModelV3Prompt, maxChars = 16_000): string {
-  const nonSystem = prompt.filter((m) => m.role !== "system")
-  let lastUserIdx = nonSystem.length - 1
-  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") lastUserIdx--
-  const history = lastUserIdx >= 0 ? nonSystem.slice(0, lastUserIdx) : nonSystem
-  const lines: string[] = []
-  for (const msg of history) {
-    if (msg.role !== "user" && msg.role !== "assistant") continue
-    if (isLocalStatusMessage(msg as any)) continue
-    const text = extractHistoryText(msg)
-    if (!text) continue
-    lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
+export function findUnansweredForeignCheckpoint(messages: readonly any[], providerId: string): string | undefined {
+  let idx = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg?.role === "user" && plainMessageText(msg).startsWith(CHECKPOINT_PREFIX)) {
+      idx = i
+      break
+    }
   }
+  if (idx < 0) return undefined
+  const checkpoint = messages[idx]
+  if (checkpoint?.metadata?.[AGY_COMPACTION_METADATA_KEY]?.profileId === providerId) return undefined
+  for (let i = idx + 1; i < messages.length; i++) {
+    if (hasAcpMarker(messages[i], providerId)) return undefined
+  }
+  return String(checkpoint?.id ?? `checkpoint-${plainMessageText(checkpoint).length}`)
+}
+
+/** Plain text of a message in either OpenCode's or the AI SDK's shape (text parts only). */
+function plainMessageText(msg: any): string {
+  if (typeof msg?.content === "string") return msg.content.trim()
+  if (!Array.isArray(msg?.content)) return ""
+  return msg.content
+    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim())
+    .map((p: any) => p.text.trim())
+    .join("\n")
+    .trim()
+}
+
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/\s+/g, " ").trim()
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+/**
+ * Compaction summary built locally, in the section template OpenCode requires
+ * (`## Objective`, `## Requirements`, ...). The last user message is OpenCode's
+ * compaction instruction when called from doStream; pass `dropLastUser` then.
+ */
+export function buildCompactionSummary(
+  messages: readonly any[],
+  options?: { readonly maxChars?: number; readonly dropLastUser?: boolean },
+): string {
+  const maxChars = options?.maxChars ?? 12_000
+  const nonSystem = messages.filter((m) => m?.role === "user" || m?.role === "assistant")
+  let history = nonSystem
+  if (options?.dropLastUser) {
+    let lastUserIdx = nonSystem.length - 1
+    while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") lastUserIdx--
+    if (lastUserIdx >= 0) history = nonSystem.slice(0, lastUserIdx)
+  }
+  const turns = history
+    .filter((m) => !isLocalStatusMessage(m as any))
+    .map((m) => ({ role: m.role as string, text: plainMessageText(m) }))
+    .filter((t) => t.text)
+  const users = turns.filter((t) => t.role === "user")
+  const objective = users[0] ? oneLine(users[0].text, 300) : "(none)"
+  const latest = users.length > 0 ? oneLine(users[users.length - 1].text, 300) : "(none)"
+
+  const lines = turns.map((t) => `${t.role === "user" ? "[User]" : "[Assistant]"}: ${t.text}`)
   const kept: string[] = []
   let total = 0
   for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]
+    const line = lines[i].length > maxChars ? `${lines[i].slice(0, maxChars)}${HANDOFF_TRUNCATION_MARKER}` : lines[i]
     if (kept.length > 0 && total + line.length + 2 > maxChars) break
-    kept.unshift(line.length > maxChars ? `${line.slice(0, maxChars)}${HANDOFF_TRUNCATION_MARKER}` : line)
+    kept.unshift(line)
     total += line.length + 2
   }
-  return kept.length > 0
-    ? `${COMPACTION_DIGEST_HEADER}\n\n${kept.join("\n\n")}`
-    : COMPACTION_DIGEST_HEADER.replace(/ Plain-text digest.*$/, "")
-}
 
+  return [
+    "## Objective",
+    `- ${objective}`,
+    "",
+    "## Requirements",
+    "- (see Important Context)",
+    "",
+    "## Decisions",
+    "- (see Important Context)",
+    "",
+    "## Work State",
+    "### Completed",
+    "- (see Important Context)",
+    "",
+    "### Active",
+    `- ${latest}`,
+    "",
+    "### Blocked",
+    "- (none)",
+    "",
+    "## Next Move",
+    "1. Continue from the latest user request.",
+    "",
+    "## Relevant Files",
+    "- (none)",
+    "",
+    "## Important Context",
+    `- ${COMPACTION_NOTE}`,
+    ...(kept.length > 0 ? ["", ...kept] : []),
+  ].join("\n")
+}
 /** Title for a title request answered locally: the first user message, shortened. */
 export function deriveTitleFromPrompt(prompt: LanguageModelV3Prompt): string {
   for (const msg of prompt) {
