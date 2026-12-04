@@ -48,7 +48,9 @@ function buildModelEntries(
     settings: { antigravityBridgeGeneration: bridgeGeneration },
     capabilities: {
       tools: true,
-      input: ["text", "image"],
+      // "pdf": OpenCode only passes PDF attachments to models that declare it; the bridge
+      // saves them where agy can open them (see attachmentBlocks).
+      input: ["text", "image", "pdf"],
       output: ["text"],
     },
     variants: m.variants.map((v) => ({ id: v.id })),
