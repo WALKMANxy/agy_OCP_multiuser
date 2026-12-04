@@ -967,7 +967,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     )
     expect(thinPlainStringFile).toHaveLength(2)
     expect((thinPlainStringFile[1] as any).type).toBe("text")
-    expect((thinPlainStringFile[1] as any).text).toContain("[Attached file: shot.png (image/png)]")
+    expect((thinPlainStringFile[1] as any).text).toContain("[Attached file: shot.png (image/png)")
   })
 
   test("hasNonAcpAssistantHistory locks threads with foreign model turns", () => {

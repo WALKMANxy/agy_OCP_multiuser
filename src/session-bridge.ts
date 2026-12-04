@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto"
+import { existsSync, mkdirSync, writeFileSync } from "node:fs"
+import { tmpdir } from "node:os"
+import { basename, join } from "node:path"
 import { randomUUID } from "node:crypto"
 import type {
   LanguageModelV3,
@@ -36,6 +40,7 @@ import {
   buildCompactionSummary,
   deriveTitleFromPrompt,
   findForeignCheckpointAnnotation,
+  type AttachmentOptions,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { acquireConversationLock, LockHold } from "./conversation-lock.js"
@@ -2823,6 +2828,25 @@ export class SessionBridgeManager {
     return id !== undefined && !this.handledCheckpoints.get(sessionID)?.has(id) ? id : undefined
   }
 
+  /**
+   * How attachments reach agy: embedded text resources when agy supports them, otherwise
+   * files saved under the temp folder (content-addressed) and referenced by agy's path.
+   */
+  attachmentOptions(sessionID: string, proc: AcpProcess): AttachmentOptions {
+    const dir = join(tmpdir(), "agy-acp-attachments", sessionID.replace(/[^\w.-]+/g, "_"))
+    return {
+      embeddedContext: proc.promptCapabilities?.embeddedContext === true,
+      save: (bytes, _mediaType, filename) => {
+        const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 12)
+        const safeName = (filename ? basename(filename) : "attachment").replace(/[^\w.-]+/g, "_").slice(-80) || "attachment"
+        const filePath = join(dir, `${hash}-${safeName}`)
+        mkdirSync(dir, { recursive: true })
+        if (!existsSync(filePath)) writeFileSync(filePath, bytes)
+        return proc.toAgyPath(filePath)
+      },
+    }
+  }
+
   /** Directory of an OpenCode session, or the plugin's default when it can't be read. */
   async resolveSessionDirectory(sessionID: string): Promise<string> {
     const existing = this.sessions.get(sessionID)
@@ -3246,10 +3270,11 @@ export class SessionBridgeManager {
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
         options.abortSignal?.throwIfAborted()
+        const attachments = bridge.attachmentOptions(sessionID, ensured.proc)
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 })
-            : buildThinAcpPromptBlocks(options.prompt)
+            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 }, attachments)
+            : buildThinAcpPromptBlocks(options.prompt, attachments)
 
         const turn: ActiveTurn = {
           bufferedParts: [],

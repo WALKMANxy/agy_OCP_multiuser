@@ -319,6 +319,60 @@ function formatMessageForCatchUp(msg: LanguageModelV3Prompt[number]): string {
   return `[${msg.role.toUpperCase()}]: ${chunks.join("\n")}`
 }
 
+/** How the latest user message's attachments are passed to agy. */
+export interface AttachmentOptions {
+  /** agy advertised `promptCapabilities.embeddedContext` (embedded `resource` blocks). */
+  readonly embeddedContext?: boolean
+  /** Saves bytes where agy can read them and returns that path (as agy sees it), or null. */
+  readonly save?: (bytes: Uint8Array, mediaType: string, filename?: string) => string | null
+}
+
+/** Largest text file sent inline as an embedded resource; bigger ones go by path. */
+export const MAX_EMBEDDED_TEXT_BYTES = 1024 * 1024
+
+const TEXT_LIKE_MEDIA = /^(text\/|application\/(json|xml|yaml|x-yaml|toml|javascript|typescript|x-sh|sql|csv|x-ndjson)\b|image\/svg\+xml)/i
+
+/**
+ * ACP blocks for one attached file: images inline; text-like files as an embedded
+ * `resource` when agy supports it (and the text is small); anything else saved to disk and
+ * referenced by path, so agy can open it with its own tools.
+ */
+function attachmentBlocks(
+  part: { readonly data: Uint8Array | string | URL; readonly mediaType: string; readonly filename?: string },
+  attachments?: AttachmentOptions,
+): AcpContentBlock[] {
+  const name = part.filename ?? "file"
+  const b64 = fileDataToBase64(part.data)
+  if (part.mediaType.startsWith("image/") && !/svg/i.test(part.mediaType) && b64) {
+    return [{ type: "image", data: b64, mimeType: part.mediaType }]
+  }
+  const bytes = b64 ? new Uint8Array(Buffer.from(b64, "base64")) : undefined
+  if (bytes && attachments?.embeddedContext && TEXT_LIKE_MEDIA.test(part.mediaType) && bytes.byteLength <= MAX_EMBEDDED_TEXT_BYTES) {
+    return [
+      {
+        type: "resource",
+        resource: {
+          uri: `file:///attachments/${encodeURIComponent(name)}`,
+          mimeType: part.mediaType,
+          text: Buffer.from(bytes).toString("utf8"),
+        },
+      },
+    ]
+  }
+  if (bytes && attachments?.save) {
+    let saved: string | null = null
+    try {
+      saved = attachments.save(bytes, part.mediaType, part.filename)
+    } catch {
+      saved = null
+    }
+    if (saved) {
+      return [{ type: "text", text: `[Attached file: ${name} (${part.mediaType}) saved at ${saved}. Open it from there.]` }]
+    }
+  }
+  return [{ type: "text", text: `[Attached file: ${name} (${part.mediaType}); its content could not be passed to Antigravity]` }]
+}
+
 function fileDataToBase64(data: Uint8Array | string | URL): string | undefined {
   if (data instanceof Uint8Array) {
     return Buffer.from(data).toString("base64")
@@ -410,6 +464,7 @@ function isInlineBase64(data: string): boolean {
 export function buildAcpPromptBlocks(
   prompt: LanguageModelV3Prompt,
   options?: { readonly forceFullHistory?: boolean },
+  attachments?: AttachmentOptions,
 ): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
@@ -458,15 +513,7 @@ export function buildAcpPromptBlocks(
           blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
+        blocks.push(...attachmentBlocks(part as any, attachments))
       }
     }
   }
@@ -484,7 +531,7 @@ export function buildAcpPromptBlocks(
  * OpenCode tool/skill serialization. Antigravity owns its own session history
  * via `session/new` / `session/resume` — never replay non-ACP turns.
  */
-export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpContentBlock[] {
+export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt, attachments?: AttachmentOptions): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
@@ -503,15 +550,7 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
           blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
+        blocks.push(...attachmentBlocks(part as any, attachments))
       }
     }
   }
@@ -847,6 +886,7 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
   options?: { readonly maxChars?: number },
+  attachments?: AttachmentOptions,
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
   const nonSystem = prompt.filter((m) => m.role !== "system")
@@ -926,15 +966,7 @@ export function buildTextOnlyHandoffPromptBlocks(
           blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {
-        const b64 = fileDataToBase64(part.data)
-        if (part.mediaType.startsWith("image/") && b64) {
-          blocks.push({ type: "image", data: b64, mimeType: part.mediaType })
-        } else {
-          blocks.push({
-            type: "text",
-            text: `[Attached file: ${part.filename ?? "file"} (${part.mediaType})]`,
-          })
-        }
+        blocks.push(...attachmentBlocks(part as any, attachments))
       }
     }
   }

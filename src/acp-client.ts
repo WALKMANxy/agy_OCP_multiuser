@@ -134,6 +134,10 @@ export type AcpPermissionOutcome =
 export type AcpContentBlock =
   | { readonly type: "text"; readonly text: string }
   | { readonly type: "image"; readonly data: string; readonly mimeType: string }
+  | {
+      readonly type: "resource"
+      readonly resource: { readonly uri: string; readonly mimeType?: string; readonly text: string }
+    }
 
 export interface AcpSessionUpdate {
   readonly sessionUpdate: string
@@ -896,8 +900,16 @@ export class AcpProcess {
     this.write({ jsonrpc: "2.0", method, params })
   }
 
-  initialize(): Promise<any> {
-    return this.request(
+  /** Prompt content agy accepts, from its `initialize` response. */
+  promptCapabilities?: { readonly image?: boolean; readonly audio?: boolean; readonly embeddedContext?: boolean }
+
+  /** A Windows path as agy sees it (translated to /mnt/... for WSL runners). */
+  toAgyPath(windowsPath: string): string {
+    return this.mapPath(windowsPath)
+  }
+
+  async initialize(): Promise<any> {
+    const result = await this.request(
       "initialize",
       {
         protocolVersion: 1,
@@ -908,6 +920,9 @@ export class AcpProcess {
       },
       15_000,
     )
+    const caps = (result as any)?.agentCapabilities?.promptCapabilities
+    if (caps && typeof caps === "object") this.promptCapabilities = caps
+    return result
   }
 
   newSession(params: {
