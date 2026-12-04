@@ -151,9 +151,10 @@ function quotaGroupForModel(groups: readonly AcpQuotaGroup[], modelID: string | 
   return groups.find((g) => pool.test(g.name)) ?? groups.find((g) => pool.test(g.description))
 }
 
-function quotaBarTone(fraction: number): "ok" | "warn" | "low" {
-  if (fraction <= 0.15) return "low"
-  if (fraction <= 0.4) return "warn"
+/** Bar color by percent used, like the pill's circle: yellow from 75%, red from 90%. */
+function usedBarTone(usedPercent: number): "ok" | "warn" | "low" {
+  if (usedPercent >= 90) return "low"
+  if (usedPercent >= 75) return "warn"
   return "ok"
 }
 
@@ -162,9 +163,9 @@ function fmtUsageToastBody(summary: AcpUsageSummary, nowMs: number): string {
   return summary.groups
     .map((g) => {
       const parts = g.buckets.map((b: AcpQuotaBucket) => {
-        const pct = Math.round(b.remainingFraction * 100)
+        const pct = bucketUsedPercent(b)
         const reset = fmtResetLabel(b.resetTime, nowMs)
-        return `${fmtBucketWindow(b.window, b.name)} ${pct}%${reset ? ` (${reset})` : ""}`
+        return `${fmtBucketWindow(b.window, b.name)} ${pct}% used${reset ? ` (${reset})` : ""}`
       })
       return `${g.name}: ${parts.join(" · ")}`
     })
@@ -1746,15 +1747,16 @@ export default Plugin.define({
                           </span>
                           <For each={group.buckets}>
                             {(bucket) => {
-                              const pct = Math.round(bucket.remainingFraction * 100)
-                              const tone = quotaBarTone(bucket.remainingFraction)
+                              // Usage, like the pill's circle: the bar fills as the limit is used.
+                              const pct = bucketUsedPercent(bucket)
+                              const tone = usedBarTone(pct)
                               const resetText = () => fmtResetLabel(bucket.resetTime, now())
                               return (
                                 <div class="agy-usage-bucket" title={bucket.description}>
                                   <div class="agy-usage-row">
                                     <span class="agy-usage-label">
                                       {fmtBucketWindow(bucket.window, bucket.name)}
-                                      <span class="agy-usage-pct">{`${pct}%`}</span>
+                                      <span class="agy-usage-pct">{`${pct}% used`}</span>
                                     </span>
                                     <span class="agy-usage-reset">{resetText()}</span>
                                   </div>
