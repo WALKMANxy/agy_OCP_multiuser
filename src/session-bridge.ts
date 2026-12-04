@@ -1701,6 +1701,11 @@ export class SessionBridgeManager {
               }
             }
           }
+          // Superseded while the relay check ran (another start installed a session, or Code
+          // Mode was toggled): leave the newer state alone and re-evaluate.
+          const superseded = () =>
+            s.proc !== proc || s.acpSessionId !== staleId || (s.codeModeGeneration ?? 0) !== codeModeGeneration
+          if (superseded()) continue
           try {
             // Throws when Code Mode is on without a ready bridge (a stale failure above): the
             // full start path below then runs its own check.
@@ -1710,6 +1715,10 @@ export class SessionBridgeManager {
             }
             const res = await proc.newSession({ cwd: s.cwd, mcpServers })
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
+            if (superseded()) {
+              await proc.closeSession(String(res.sessionId)).catch(() => {})
+              continue
+            }
             s.acpSessionId = String(res.sessionId)
             s.pendingPreambleSessionId = s.acpSessionId
             s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
@@ -1727,6 +1736,7 @@ export class SessionBridgeManager {
             this.notifyChanged(s.sessionID)
             return { proc, acpSessionId: s.acpSessionId, freshSession: true }
           } catch {
+            if (superseded()) continue
             // Refresh failed: drop the stale id so the full start path below
             // spawns cleanly instead of reusing a broken session.
             s.acpSessionId = undefined
