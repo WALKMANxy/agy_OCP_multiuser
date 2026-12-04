@@ -391,6 +391,56 @@ describe.skipIf(process.platform !== "win32")("stdio forwarder (Windows PowerShe
     releaseSlow?.()
   }, 60_000)
 
+  test("escaped member names and canonically equal ids are told apart exactly", async () => {
+    const aborted: string[] = []
+    const relay = new McpRelayServer({
+      getTools: () => [],
+      callTool: async (_sid, _name, args: any, signal) => {
+        await new Promise<void>((resolve) => {
+          signal.addEventListener("abort", () => {
+            aborted.push(args.tag)
+            resolve()
+          })
+          setTimeout(resolve, 15_000)
+        })
+        return { content: [{ type: "text", text: "done" }] }
+      },
+    })
+    await relay.start()
+    const server = wslRelayStdioServer("oc", "unused", relay.urlForSession("S"), relay.authHeaders("S")[0].value)
+    const env = { ...process.env, ...Object.fromEntries(server.env.map((e) => [e.name, e.value])) }
+    const child = spawn(windowsPowershellPath(), [...server.args], { windowsHide: true, env })
+    const lines: any[] = []
+    let buf = ""
+    child.stdout.setEncoding("utf8")
+    child.stdout.on("data", (d: string) => {
+      buf += d
+      let i
+      while ((i = buf.indexOf("\n")) >= 0) {
+        lines.push(JSON.parse(buf.slice(0, i)))
+        buf = buf.slice(i + 1)
+      }
+    })
+    const until = async (pred: () => boolean) => {
+      for (let i = 0; i < 100 && !pred(); i++) await new Promise((r) => setTimeout(r, 100))
+      expect(pred()).toBe(true)
+    }
+    // An escaped "id" key is still the request id.
+    child.stdin.write('{"jsonrpc":"2.0","\\u0069d":7,"method":"ping"}\n')
+    await until(() => lines.some((l) => l.id === 7))
+
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: "\u00e9", method: "tools/call", params: { name: "w", arguments: { tag: "composed" } } })}\n`)
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: "e\u0301", method: "tools/call", params: { name: "w", arguments: { tag: "decomposed" } } })}\n`)
+    await new Promise((r) => setTimeout(r, 500))
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: "\u00e9" } })}\n`)
+    await until(() => aborted.includes("composed"))
+    await new Promise((r) => setTimeout(r, 500))
+    expect(aborted).toEqual(["composed"])
+    child.stdin.end()
+    await new Promise((r) => child.on("close", r))
+    await relay.stop()
+  }, 60_000)
+
   test("the script quotes the URL safely and carries no token", () => {
     const script = relayForwarderScript("http://127.0.0.1:1/mcp/it's")
     expect(script).toContain("$url = 'http://127.0.0.1:1/mcp/it''s'")

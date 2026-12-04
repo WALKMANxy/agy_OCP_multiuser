@@ -1686,6 +1686,7 @@ export class SessionBridgeManager {
           const staleId = s.acpSessionId
           let relayUrl = ""
           let relayEndpointUsed = ""
+          const codeModeGeneration = s.codeModeGeneration ?? 0
           if (s.codeModeEnabled) {
             try {
               await this.startRelayForSession()
@@ -1693,12 +1694,17 @@ export class SessionBridgeManager {
               relayUrl = this.mcpRelay.urlForSession(s.sessionID)
               relayEndpointUsed = this.relayEndpoint()
             } catch (err) {
-              // Never a Code Mode session without its tools: switch to Pure ACP, visibly.
-              this.applyCodeModeFallback(s, err instanceof Error ? err.message : String(err))
+              // Never a Code Mode session without its tools: switch to Pure ACP, visibly. A
+              // toggle made meanwhile wins over this (stale) failure.
+              if ((s.codeModeGeneration ?? 0) === codeModeGeneration && s.codeModeEnabled) {
+                this.applyCodeModeFallback(s, err instanceof Error ? err.message : String(err))
+              }
             }
           }
-          const mcpServers = s.codeModeEnabled ? this.relayMcpServers(s.sessionID, relayUrl) : []
           try {
+            // Throws when Code Mode is on without a ready bridge (a stale failure above): the
+            // full start path below then runs its own check.
+            const mcpServers = s.codeModeEnabled ? this.relayMcpServers(s.sessionID, relayUrl) : []
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }

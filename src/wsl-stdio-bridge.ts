@@ -81,6 +81,18 @@ function ConvertTo-JsonText([string]$s) {
   [void]$sb.Append([char]34)
   return $sb.ToString()
 }
+function Get-Key($reader) {
+  # Member names that are not valid XML names (escaped or special characters) are mapped to
+  # <item item="name">; the decoded name is in that attribute.
+  if ($reader.LocalName -ceq 'item') {
+    $mapped = $reader.GetAttribute('item')
+    if ($null -ne $mapped) { return $mapped }
+  }
+  return $reader.LocalName
+}
+function Test-SameId($a, $b) {
+  return ($null -ne $a) -and ($null -ne $b) -and [string]::Equals([string]$a, [string]$b, [System.StringComparison]::Ordinal)
+}
 function Read-Scalar($reader) {
   $type = $reader.GetAttribute('type')
   if ($type -eq 'string') { return (ConvertTo-JsonText $reader.ReadElementContentAsString()) }
@@ -97,13 +109,13 @@ function Get-Envelope([string]$line) {
     if ($reader.GetAttribute('type') -ne 'object' -or $reader.IsEmptyElement) { return $info }
     [void]$reader.Read()
     while ($reader.NodeType -eq [System.Xml.XmlNodeType]::Element) {
-      $name = $reader.LocalName
-      if ($name -ceq 'id') { $info.id = Read-Scalar $reader }
-      elseif ($name -ceq 'method' -and $reader.GetAttribute('type') -eq 'string') { $info.method = $reader.ReadElementContentAsString() }
-      elseif ($name -ceq 'params' -and $reader.GetAttribute('type') -eq 'object' -and -not $reader.IsEmptyElement) {
+      $name = Get-Key $reader
+      if (Test-SameId $name 'id') { $info.id = Read-Scalar $reader }
+      elseif ((Test-SameId $name 'method') -and $reader.GetAttribute('type') -eq 'string') { $info.method = $reader.ReadElementContentAsString() }
+      elseif ((Test-SameId $name 'params') -and $reader.GetAttribute('type') -eq 'object' -and -not $reader.IsEmptyElement) {
         [void]$reader.Read()
         while ($reader.NodeType -eq [System.Xml.XmlNodeType]::Element) {
-          if ($reader.LocalName -ceq 'requestId') { $info.requestId = Read-Scalar $reader } else { $reader.Skip() }
+          if (Test-SameId (Get-Key $reader) 'requestId') { $info.requestId = Read-Scalar $reader } else { $reader.Skip() }
         }
         $reader.ReadEndElement()
       }
@@ -135,8 +147,8 @@ while ($true) {
     $read = $in.ReadLineAsync()
     if ($line.Trim().Length -eq 0) { continue }
     $envelope = Get-Envelope $line
-    if ($envelope.method -ceq 'notifications/cancelled' -and $null -ne $envelope.requestId) {
-      foreach ($entry in @($pending.Values)) { if ($entry.id -ceq $envelope.requestId) { $entry.cts.Cancel() } }
+    if ((Test-SameId $envelope.method 'notifications/cancelled') -and $null -ne $envelope.requestId) {
+      foreach ($entry in @($pending.Values)) { if (Test-SameId $entry.id $envelope.requestId) { $entry.cts.Cancel() } }
     }
     $cts = New-Object System.Threading.CancellationTokenSource
     $content = New-Object System.Net.Http.StringContent($line, $utf8, 'application/json')
