@@ -217,7 +217,7 @@ describe("compaction checkpoints", () => {
   const checkpoint = (id: string, profileId?: string) => ({
     id,
     role: "user",
-    content: [{ type: "text", text: "<conversation-checkpoint>\nsummary\n</conversation-checkpoint>" }],
+    content: [{ type: "text", text: "<conversation-checkpoint>\nThe following is a summary.\n\n<summary>\nsummary\n</summary>\n</conversation-checkpoint>" }],
     ...(profileId ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId } } } : {}),
   })
   const ownReply = (id: string) => ({
@@ -238,22 +238,78 @@ describe("compaction checkpoints", () => {
     expect(findUnansweredForeignCheckpoint([user("a"), ownReply(WSL_ID), user("b")], WSL_ID)).toBeUndefined()
   })
 
-  test("a foreign checkpoint forces exactly one handoff", async () => {
-    const { bridge, newSessionCount } = makeBridge(WSL_ID)
+  test("a foreign checkpoint forces one handoff, recorded only after its prompt succeeded", async () => {
+    let failNextPrompt = true
+    let newSessions = 0
+    const prompts: string[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      profileId: WSL_ID,
+      runner: { type: "wsl", distro: "Ubuntu" },
+      discoverModels: async () => [],
+      createProc: ({ onUpdate }: any) =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async () => ({ sessionId: `acp-${++newSessions}` }),
+          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+          setModel: async () => {},
+          setMode: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => {},
+          prompt: async (sid: string, blocks: any[]) => {
+            prompts.push(blocks.map((b: any) => b.text ?? "").join("\n"))
+            if (failNextPrompt && prompts.length === 2) throw new Error("transient")
+            onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } })
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const headers = { "x-opencode-session-id": "ses-wsl-checkpoint" }
-    await readAllParts((await lm.doStream({ prompt: [user("one")], headers } as any)).stream)
-    const before = newSessionCount()
-    bridge.noteForeignCheckpoint("ses-wsl-checkpoint", "cp1")
-    await readAllParts((await lm.doStream({ prompt: [user("one"), markedReply(WSL_ID, "x"), user("two")], headers } as any)).stream)
-    expect(newSessionCount()).toBe(before + 1)
-    // The same checkpoint again is ignored.
-    bridge.noteForeignCheckpoint("ses-wsl-checkpoint", "cp1")
-    await readAllParts((await lm.doStream({ prompt: [user("one"), markedReply(WSL_ID, "x"), user("three")], headers } as any)).stream)
-    expect(newSessionCount()).toBe(before + 1)
+    const run = async (prompt: any[]) => {
+      try {
+        await readAllParts((await lm.doStream({ prompt, headers } as any)).stream)
+      } catch {}
+    }
+    await run([user("one")])
+    const before = newSessions
+
+    // The context hook reports a foreign checkpoint; the handoff turn's prompt fails.
+    bridge.setPendingCheckpointHandoff("ses-wsl-checkpoint", "cp1")
+    await run([user("one"), markedReply(WSL_ID, "x"), user("two")])
+    expect(newSessions).toBe(before + 1)
+    expect(bridge.hasPendingCheckpointHandoff("ses-wsl-checkpoint")).toBe(true)
+
+    // Retried on the next request (the hook reports it again), and succeeds this time.
+    failNextPrompt = false
+    bridge.setPendingCheckpointHandoff("ses-wsl-checkpoint", "cp1")
+    await run([user("one"), markedReply(WSL_ID, "x"), user("three")])
+    expect(newSessions).toBe(before + 2)
+    expect(bridge.hasPendingCheckpointHandoff("ses-wsl-checkpoint")).toBe(false)
+
+    // Handled checkpoints are ignored afterwards, and a request without one clears any flag.
+    bridge.setPendingCheckpointHandoff("ses-wsl-checkpoint", "cp1")
+    expect(bridge.hasPendingCheckpointHandoff("ses-wsl-checkpoint")).toBe(false)
+    bridge.setPendingCheckpointHandoff("ses-wsl-checkpoint", "cp2")
+    bridge.setPendingCheckpointHandoff("ses-wsl-checkpoint", undefined)
+    await run([user("one"), markedReply(WSL_ID, "x"), user("four")])
+    expect(newSessions).toBe(before + 2)
     await bridge.disposeAll()
   })
 
+  test("local status replies don't answer a checkpoint, and pasted tag text isn't one", () => {
+    const local = {
+      role: "assistant",
+      content: [{ type: "text", text: "cooldown", providerMetadata: { [WSL_ID]: { localStatus: true } } }],
+    }
+    expect(findUnansweredForeignCheckpoint([checkpoint("cp1"), user("a"), local, user("b")], WSL_ID)).toBe("cp1")
+    const pasted = { id: "u1", role: "user", content: [{ type: "text", text: "<conversation-checkpoint> is a tag I saw" }] }
+    expect(findUnansweredForeignCheckpoint([pasted, user("b")], WSL_ID)).toBeUndefined()
+  })
   test("the compaction summary follows OpenCode's section template", () => {
     const summary = buildCompactionSummary([user("Fix the parser"), ownReply(WSL_ID), user("Now add tests")])
     for (const heading of ["## Objective", "## Requirements", "## Decisions", "## Work State", "### Completed", "### Active", "### Blocked", "## Next Move", "## Relevant Files", "## Important Context"]) {

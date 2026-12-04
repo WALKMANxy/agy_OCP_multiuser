@@ -615,6 +615,14 @@ export const COMPACTION_NOTE =
   "Antigravity (agy) keeps this conversation's full context in its own session, so no model call was made for this compaction. The sections below are a plain-text digest of the conversation for other models."
 
 const CHECKPOINT_PREFIX = "<conversation-checkpoint>"
+const CHECKPOINT_SUFFIX = "</conversation-checkpoint>"
+
+/** OpenCode's replayed checkpoint wrapper, not just user text that mentions the tag. */
+function isCheckpointMessage(msg: any): boolean {
+  if (msg?.role !== "user") return false
+  const text = plainMessageText(msg)
+  return text.startsWith(CHECKPOINT_PREFIX) && text.endsWith(CHECKPOINT_SUFFIX) && text.includes("<summary>")
+}
 
 /**
  * OpenCode replays a compaction checkpoint as a user message starting with
@@ -626,7 +634,7 @@ export function findUnansweredForeignCheckpoint(messages: readonly any[], provid
   let idx = -1
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
-    if (msg?.role === "user" && plainMessageText(msg).startsWith(CHECKPOINT_PREFIX)) {
+    if (isCheckpointMessage(msg)) {
       idx = i
       break
     }
@@ -635,6 +643,8 @@ export function findUnansweredForeignCheckpoint(messages: readonly any[], provid
   const checkpoint = messages[idx]
   if (checkpoint?.metadata?.[AGY_COMPACTION_METADATA_KEY]?.profileId === providerId) return undefined
   for (let i = idx + 1; i < messages.length; i++) {
+    // A local status reply (cooldown, missing CLI) is not an answer from agy.
+    if (isLocalStatusMessage(messages[i])) continue
     if (hasAcpMarker(messages[i], providerId)) return undefined
   }
   return String(checkpoint?.id ?? `checkpoint-${plainMessageText(checkpoint).length}`)

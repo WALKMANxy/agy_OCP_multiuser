@@ -57,6 +57,7 @@ export const NATIVE_TOOL_ID_PREFIX = "agy_"
 const nativeToolPartId = (callId: string) => `${NATIVE_TOOL_ID_PREFIX}${callId}`
 /** Marks throwaway sessions created for OpenCode `generate` requests. */
 const EPHEMERAL_SESSION_MARK = "~agy-generate-"
+const isEphemeralSession = (sessionID: string) => sessionID.includes(EPHEMERAL_SESSION_MARK)
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -467,9 +468,12 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly profileId: string
-  /** Sessions whose next turn must start a fresh agy session with a text handoff. */
-  private readonly forcedHandoffs = new Set<string>()
-  /** Foreign compaction checkpoints already handled, per OpenCode session. */
+  /**
+   * Foreign compaction checkpoint the current request must hand off for, per OpenCode
+   * session. Set (or cleared) by the context hook on every request.
+   */
+  private readonly pendingCheckpoints = new Map<string, string>()
+  /** Foreign compaction checkpoints already handed off successfully, per OpenCode session. */
   private readonly handledCheckpoints = new Map<string, Set<string>>()
   private readonly runner: AcpRunnerConfig
   private readonly defaultCodeMode: boolean
@@ -1115,6 +1119,8 @@ export class SessionBridgeManager {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
+    this.pendingCheckpoints.delete(sessionID)
+    this.handledCheckpoints.delete(sessionID)
     await this.resetSession(sessionID)
     const s = this.sessions.get(sessionID)
     if (s && !s.activeTurn && !s.startLock) {
@@ -1408,6 +1414,7 @@ export class SessionBridgeManager {
   }
 
   private async runStorageGet(sessionID: string): Promise<string | undefined> {
+    if (isEphemeralSession(sessionID)) return undefined
     try {
       const val = await Effect.runPromise(this.ctx.storage.get(`${this.storageKeyPrefix}${sessionID}`))
       return typeof val === "string" && val.length > 0 ? val : undefined
@@ -1417,6 +1424,7 @@ export class SessionBridgeManager {
   }
 
   private async runStorageSet(sessionID: string, acpSessionId: string): Promise<void> {
+    if (isEphemeralSession(sessionID)) return
     const claim = this.sessions.get(sessionID)?.hold?.ref()
     if (process.platform === "linux" && !claim) return
     try {
@@ -1453,6 +1461,8 @@ export class SessionBridgeManager {
   }
 
   private async runPreambleDeliveredSet(sessionID: string, acpSessionId: string): Promise<void> {
+    // A late write here must never recreate a key for a throwaway session after cleanup.
+    if (isEphemeralSession(sessionID)) return
     const claim = this.sessions.get(sessionID)?.hold?.ref()
     if (process.platform === "linux" && !claim) return
     try {
@@ -1534,7 +1544,10 @@ export class SessionBridgeManager {
             s.lastModeApplied = undefined
             s.lastError = null
             if (s.mode !== "default") {
-              await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
+              await proc.setMode(s.acpSessionId, s.mode).catch((err) => {
+          // A one-off generate session must be read-only; never run it in another mode.
+          if (isEphemeralSession(s.sessionID)) throw err
+        })
               s.lastModeApplied = s.mode
             }
             await this.runStorageSet(s.sessionID, s.acpSessionId)
@@ -1769,7 +1782,10 @@ export class SessionBridgeManager {
         }
 
         if (s.mode !== "default") {
-          await proc.setMode(s.acpSessionId, s.mode).catch(() => {})
+          await proc.setMode(s.acpSessionId, s.mode).catch((err) => {
+          // A one-off generate session must be read-only; never run it in another mode.
+          if (isEphemeralSession(s.sessionID)) throw err
+        })
           s.lastModeApplied = s.mode
         }
         if (this.disposed) throw new PluginDisposedError()
@@ -2605,15 +2621,28 @@ export class SessionBridgeManager {
    * another model or profile and this profile has not answered since: that checkpoint
    * hides turns the live agy session never saw, so the next turn hands off once.
    */
-  noteForeignCheckpoint(sessionID: string, checkpointId: string): void {
+  setPendingCheckpointHandoff(sessionID: string, checkpointId: string | undefined): void {
+    if (!checkpointId || this.handledCheckpoints.get(sessionID)?.has(checkpointId)) {
+      this.pendingCheckpoints.delete(sessionID)
+      return
+    }
+    this.pendingCheckpoints.set(sessionID, checkpointId)
+  }
+
+  /** True while a foreign checkpoint is waiting for its handoff (see the compaction hook). */
+  hasPendingCheckpointHandoff(sessionID: string): boolean {
+    return this.pendingCheckpoints.has(sessionID)
+  }
+
+  /** Recorded only once the handoff turn's prompt succeeded, so a failed handoff retries. */
+  private markCheckpointHandled(sessionID: string, checkpointId: string): void {
     let seen = this.handledCheckpoints.get(sessionID)
     if (!seen) {
       seen = new Set()
       this.handledCheckpoints.set(sessionID, seen)
     }
-    if (seen.has(checkpointId)) return
     seen.add(checkpointId)
-    this.forcedHandoffs.add(sessionID)
+    if (this.pendingCheckpoints.get(sessionID) === checkpointId) this.pendingCheckpoints.delete(sessionID)
   }
 
   /** Directory of an OpenCode session, or the plugin's default when it can't be read. */
@@ -2933,8 +2962,9 @@ export class SessionBridgeManager {
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
-        const forcedHandoff = bridge.forcedHandoffs.delete(sessionID)
-        const needsHandoff = forcedHandoff || hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId)
+        const handoffCheckpoint = bridge.pendingCheckpoints.get(sessionID)
+        const needsHandoff =
+          handoffCheckpoint !== undefined || hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId)
         const lockFailure = (err: ConversationLockError) => {
           const text = err.busy ? BUSY_TEXT : LOCK_UNAVAILABLE_TEXT
           s.lastError = text
@@ -3082,6 +3112,7 @@ export class SessionBridgeManager {
               if (turn.abortedOnApiError || bridge.disposed) return
               turn.promptSettled = true
               turn.promptResult = res
+              if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(sessionID, handoffCheckpoint)
               s.lastError = null
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)

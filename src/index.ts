@@ -6,6 +6,7 @@ import {
   AGY_COMPACTION_METADATA_KEY,
   buildCompactionSummary,
   findUnansweredForeignCheckpoint,
+  hasUnseenNonAcpAssistantHistory,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -236,8 +237,11 @@ export default Plugin.define({
         Effect.sync(() => {
           const rt = runtimes.get(input.model.providerID)
           if (rt) {
-            const foreignCheckpoint = findUnansweredForeignCheckpoint(input.messages as any[], input.model.providerID)
-            if (foreignCheckpoint) rt.bridge.noteForeignCheckpoint(input.sessionID, foreignCheckpoint)
+            // Decided afresh on every request, so a stale decision never outlives it.
+            rt.bridge.setPendingCheckpointHandoff(
+              input.sessionID,
+              findUnansweredForeignCheckpoint(input.messages as any[], input.model.providerID),
+            )
             sanitizeForAcpModel(input.messages as any[])
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
@@ -260,11 +264,21 @@ export default Plugin.define({
       // without a model call. The metadata marks the checkpoint as this profile's own.
       yield* ctx.session.hook("compaction", (input) =>
         Effect.sync(() => {
-          if (!runtimes.has(input.model.providerID)) return
+          const rt = runtimes.get(input.model.providerID)
+          if (!rt) return
           if (input.result) return
+          const providerId = input.model.providerID
+          const messages = input.messages as any[]
+          // "Own" only when the live agy session has already seen everything being
+          // compacted. Otherwise the checkpoint would hide turns it never saw, so leave it
+          // unmarked: the next turn then treats it as foreign and hands off.
+          const seenByAgy =
+            !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
+            !findUnansweredForeignCheckpoint(messages, providerId) &&
+            !rt.bridge.hasPendingCheckpointHandoff(input.sessionID)
           input.result = {
-            summary: buildCompactionSummary(input.messages as any[]),
-            metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: input.model.providerID } },
+            summary: buildCompactionSummary(messages),
+            ...(seenByAgy ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId } } } : {}),
           }
         }),
       )

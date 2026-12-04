@@ -159,6 +159,56 @@ describe("OpenCode request kinds", () => {
     await bridge.disposeAll()
   })
 
+  test("generate never runs when plan mode can't be set, and never writes storage", async () => {
+    const prompts: string[] = []
+    const writes: string[] = []
+    const ctx = makeMockCtx()
+    const originalSet = ctx.storage.set
+    ctx.storage.set = (k: string, v: unknown) => {
+      writes.push(k)
+      return originalSet(k, v)
+    }
+    const makeProc = (rejectMode: boolean) =>
+      ({
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-temp" }),
+        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+        setModel: async () => {},
+        setMode: async () => {
+          if (rejectMode) throw new Error("mode not supported")
+        },
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => {},
+        prompt: async () => {
+          prompts.push("sent")
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {},
+      }) as any
+    for (const rejectMode of [true, false]) {
+      const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+        discoverModels: async () => [],
+        createProc: () => makeProc(rejectMode),
+      })
+      try {
+        const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+          prompt: [user("Write a one-line summary")],
+          headers: { "x-opencode-session-id": "ses-plan", "x-opencode-request-kind": "generate" },
+        } as any)
+        await readAllParts(res.stream)
+      } catch {}
+      for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 5))
+      await bridge.disposeAll()
+    }
+    // Rejected plan mode: nothing sent. Accepted: one prompt.
+    expect(prompts).toEqual(["sent"])
+    expect(writes.filter((k) => k.includes("~agy-generate-"))).toEqual([])
+  })
+
   test("generate uses the parent's directory and read-only plan mode, and cleans up when setup fails", async () => {
     const newSessionCwds: string[] = []
     const modes: string[] = []
