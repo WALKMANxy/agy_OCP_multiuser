@@ -454,7 +454,7 @@ export function buildAcpPromptBlocks(
   if (currentUserMsg && currentUserMsg.role === "user") {
     for (const part of currentUserMsg.content) {
       if (part.type === "text") {
-        if (part.text.length > 0) {
+        if (stripCheckpointAnnotations(part.text).length > 0) {
           blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {
@@ -499,7 +499,7 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
   if (currentUserMsg && currentUserMsg.role === "user") {
     for (const part of currentUserMsg.content) {
       if (part.type === "text") {
-        if (part.text.length > 0) {
+        if (stripCheckpointAnnotations(part.text).length > 0) {
           blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {
@@ -621,7 +621,7 @@ const CHECKPOINT_PREAMBLE = "The following is a summary and serialized record of
 
 /** OpenCode's replayed checkpoint wrapper, not just user text that mentions the tag. */
 function isCheckpointText(text: string): boolean {
-  const body = stripCheckpointAnnotations(text).trim()
+  const body = text.trim()
   return (
     body.startsWith(CHECKPOINT_PREFIX) &&
     body.endsWith(CHECKPOINT_SUFFIX) &&
@@ -635,11 +635,18 @@ function isCheckpointMessage(msg: any): boolean {
   return msg?.role === "user" && isCheckpointText(plainMessageText(msg))
 }
 
-const ANNOTATION_RE = /\n?<!-- agy-foreign-checkpoint:([^\s>]+) -->/g
+/** The annotation is always its own text part with exactly this shape (see annotateForeignCheckpoint). */
+const ANNOTATION_PART_RE = /^\n<!-- agy-foreign-checkpoint:([A-Za-z0-9_-]+) -->$/
 
-/** Removes the plugin's own checkpoint annotations before text reaches agy. */
+/** True for the separate text part the context hook appended; user text never matches as a whole part. */
+function annotationId(part: any): string | undefined {
+  if (part?.type !== "text" || typeof part.text !== "string") return undefined
+  return ANNOTATION_PART_RE.exec(part.text)?.[1]
+}
+
+/** Drops the plugin's annotation part (a whole part, never text inside other parts). */
 export function stripCheckpointAnnotations(text: string): string {
-  return text.replace(ANNOTATION_RE, "")
+  return ANNOTATION_PART_RE.test(text) ? "" : text
 }
 
 /**
@@ -655,7 +662,9 @@ export function annotateForeignCheckpoint(messages: any[], providerId: string): 
     const msg = messages[i]
     if (!isCheckpointMessage(msg)) continue
     const content = Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.content ?? "") }]
-    messages[i] = { ...msg, content: [...content, { type: "text", text: `\n<!-- agy-foreign-checkpoint:${id} -->` }] }
+    const safeId = id.replace(/[^A-Za-z0-9_-]/g, "_")
+    messages[i] = { ...msg, content: [...content, { type: "text", text: `\n<!-- agy-foreign-checkpoint:${safeId} -->` }] }
+    return safeId
     break
   }
   return id
@@ -680,10 +689,10 @@ export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): 
   for (let i = prompt.length - 1; i >= 0; i--) {
     const msg = prompt[i] as any
     if (msg.role !== "user") continue
-    const text = plainMessageText(msg)
-    if (!isCheckpointText(text)) continue
-    const match = /<!-- agy-foreign-checkpoint:([^\s>]+) -->/.exec(text)
-    return match ? match[1] : undefined
+    if (!isCheckpointText(plainMessageText(msg))) continue
+    // Only the last part, and only as a whole part: quoted text inside the summary never counts.
+    const parts = Array.isArray(msg.content) ? msg.content : []
+    return annotationId(parts[parts.length - 1])
   }
   return undefined
 }
@@ -719,7 +728,7 @@ function plainMessageText(msg: any): string {
   if (typeof msg?.content === "string") return msg.content.trim()
   if (!Array.isArray(msg?.content)) return ""
   return msg.content
-    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim())
+    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim() && annotationId(p) === undefined)
     .map((p: any) => p.text.trim())
     .join("\n")
     .trim()
@@ -875,11 +884,14 @@ export function buildTextOnlyHandoffPromptBlocks(
   // separators and trailing newline are already counted by the +2 per line
   // below), so the entire historical block (excluding the latest user prompt)
   // never exceeds maxChars. The truncation marker length is reserved too.
-  // A pinned checkpoint takes up to 60% of the budget and is never dropped.
+  // A pinned checkpoint is never dropped. It is kept whole when everything fits; when it
+  // must share the budget with recent turns it gets at least 60% of it (more if the
+  // recent turns need less).
   const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
   let budget = Math.max(0, maxChars - framingOverhead)
   if (pinned !== undefined) {
-    const cap = Math.floor(budget * 0.6)
+    const othersTotal = lines.reduce((sum, l) => sum + l.length + 2, 0)
+    const cap = Math.max(Math.floor(budget * 0.6), budget - othersTotal)
     if (pinned.length + 2 > cap) {
       pinned = `${pinned.slice(0, Math.max(0, cap - HANDOFF_TRUNCATION_MARKER.length - 2))}${HANDOFF_TRUNCATION_MARKER}`
     }
@@ -910,7 +922,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (currentUserMsg && currentUserMsg.role === "user") {
     for (const part of currentUserMsg.content) {
       if (part.type === "text") {
-        if (part.text.length > 0) {
+        if (stripCheckpointAnnotations(part.text).length > 0) {
           blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {

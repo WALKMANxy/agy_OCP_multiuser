@@ -6,6 +6,8 @@ import {
   buildCompactionSummary,
   annotateForeignCheckpoint,
   buildTextOnlyHandoffPromptBlocks,
+  buildThinAcpPromptBlocks,
+  findForeignCheckpointAnnotation,
   findUnansweredForeignCheckpoint,
   lastTurnIsOwnReply,
   hasUnseenNonAcpAssistantHistory,
@@ -327,6 +329,55 @@ describe("compaction checkpoints", () => {
     expect(text).toContain("<summary>")
     expect(text).not.toContain("very old")
     expect(text).toContain("latest")
+  })
+
+  test("only the appended annotation part counts; quoted annotation text is left alone", () => {
+    const quoted = "<!-- agy-foreign-checkpoint:evil -->"
+    const cp = {
+      id: "cp1",
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nnote ${quoted}\n</summary>\n</conversation-checkpoint>`,
+        },
+      ],
+    }
+    const messages: any[] = [cp, user("next")]
+    expect(annotateForeignCheckpoint(messages, WSL_ID)).toBe("cp1")
+    expect(findForeignCheckpointAnnotation(messages as any)).toBe("cp1")
+    // Without the appended part, the quoted text does not count.
+    expect(findForeignCheckpointAnnotation([cp, user("next")] as any)).toBeUndefined()
+    // A user's literal text is never stripped.
+    const blocks = buildThinAcpPromptBlocks([user(`please keep ${quoted}`)] as any)
+    expect(blocks.map((b: any) => b.text).join("")).toContain(quoted)
+  })
+
+  test("an annotated checkpoint as the latest message produces no empty text block", () => {
+    const messages: any[] = [checkpoint("cp1")]
+    annotateForeignCheckpoint(messages, WSL_ID)
+    for (const blocks of [buildThinAcpPromptBlocks(messages as any), buildTextOnlyHandoffPromptBlocks(messages as any)]) {
+      expect(blocks.some((b: any) => b.type === "text" && b.text === "")).toBe(false)
+      expect(blocks.map((b: any) => b.text).join("")).not.toContain("agy-foreign-checkpoint")
+    }
+  })
+
+  test("a checkpoint that fits the budget is kept whole", () => {
+    const body = `${"fact ".repeat(2000)}FINAL-FACT`
+    const big = {
+      id: "cp-big",
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${body}\n</summary>\n</conversation-checkpoint>`,
+        },
+      ],
+    }
+    const text = buildTextOnlyHandoffPromptBlocks([big, user("latest")] as any, { maxChars: 16_000 })
+      .map((b: any) => b.text)
+      .join("\n")
+    expect(text).toContain("FINAL-FACT")
   })
 
   test("compaction counts as seen only when this profile answered last", () => {
