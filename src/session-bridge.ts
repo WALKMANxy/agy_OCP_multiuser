@@ -35,6 +35,7 @@ import {
   isSyntheticRestartAfterError,
   buildCompactionSummary,
   deriveTitleFromPrompt,
+  findForeignCheckpointAnnotation,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { acquireConversationLock, LockHold } from "./conversation-lock.js"
@@ -468,11 +469,6 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly profileId: string
-  /**
-   * Foreign compaction checkpoint the current request must hand off for, per OpenCode
-   * session. Set (or cleared) by the context hook on every request.
-   */
-  private readonly pendingCheckpoints = new Map<string, string>()
   /** Foreign compaction checkpoints already handed off successfully, per OpenCode session. */
   private readonly handledCheckpoints = new Map<string, Set<string>>()
   private readonly runner: AcpRunnerConfig
@@ -1119,7 +1115,6 @@ export class SessionBridgeManager {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
-    this.pendingCheckpoints.delete(sessionID)
     this.handledCheckpoints.delete(sessionID)
     await this.resetSession(sessionID)
     const s = this.sessions.get(sessionID)
@@ -2616,24 +2611,6 @@ export class SessionBridgeManager {
     })
   }
 
-  /**
-   * Called from the context hook when the latest compaction checkpoint was produced by
-   * another model or profile and this profile has not answered since: that checkpoint
-   * hides turns the live agy session never saw, so the next turn hands off once.
-   */
-  setPendingCheckpointHandoff(sessionID: string, checkpointId: string | undefined): void {
-    if (!checkpointId || this.handledCheckpoints.get(sessionID)?.has(checkpointId)) {
-      this.pendingCheckpoints.delete(sessionID)
-      return
-    }
-    this.pendingCheckpoints.set(sessionID, checkpointId)
-  }
-
-  /** True while a foreign checkpoint is waiting for its handoff (see the compaction hook). */
-  hasPendingCheckpointHandoff(sessionID: string): boolean {
-    return this.pendingCheckpoints.has(sessionID)
-  }
-
   /** Recorded only once the handoff turn's prompt succeeded, so a failed handoff retries. */
   private markCheckpointHandled(sessionID: string, checkpointId: string): void {
     let seen = this.handledCheckpoints.get(sessionID)
@@ -2642,7 +2619,12 @@ export class SessionBridgeManager {
       this.handledCheckpoints.set(sessionID, seen)
     }
     seen.add(checkpointId)
-    if (this.pendingCheckpoints.get(sessionID) === checkpointId) this.pendingCheckpoints.delete(sessionID)
+  }
+
+  /** The foreign checkpoint this request must hand off for (annotated by its context hook). */
+  private checkpointNeedingHandoff(sessionID: string, prompt: LanguageModelV3CallOptions["prompt"]): string | undefined {
+    const id = findForeignCheckpointAnnotation(prompt)
+    return id !== undefined && !this.handledCheckpoints.get(sessionID)?.has(id) ? id : undefined
   }
 
   /** Directory of an OpenCode session, or the plugin's default when it can't be read. */
@@ -2962,7 +2944,7 @@ export class SessionBridgeManager {
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
-        const handoffCheckpoint = bridge.pendingCheckpoints.get(sessionID)
+        const handoffCheckpoint = bridge.checkpointNeedingHandoff(sessionID, options.prompt)
         const needsHandoff =
           handoffCheckpoint !== undefined || hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId)
         const lockFailure = (err: ConversationLockError) => {
@@ -3112,7 +3094,10 @@ export class SessionBridgeManager {
               if (turn.abortedOnApiError || bridge.disposed) return
               turn.promptSettled = true
               turn.promptResult = res
-              if (handoffCheckpoint !== undefined) bridge.markCheckpointHandled(sessionID, handoffCheckpoint)
+              // Only a turn that really ran counts (a cancelled one retries the handoff).
+              if (handoffCheckpoint !== undefined && (res as any)?.stopReason !== "cancelled") {
+                bridge.markCheckpointHandled(sessionID, handoffCheckpoint)
+              }
               s.lastError = null
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)

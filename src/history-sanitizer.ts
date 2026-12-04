@@ -455,7 +455,7 @@ export function buildAcpPromptBlocks(
     for (const part of currentUserMsg.content) {
       if (part.type === "text") {
         if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
+          blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {
         const b64 = fileDataToBase64(part.data)
@@ -500,7 +500,7 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
     for (const part of currentUserMsg.content) {
       if (part.type === "text") {
         if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
+          blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {
         const b64 = fileDataToBase64(part.data)
@@ -617,11 +617,75 @@ export const COMPACTION_NOTE =
 const CHECKPOINT_PREFIX = "<conversation-checkpoint>"
 const CHECKPOINT_SUFFIX = "</conversation-checkpoint>"
 
+const CHECKPOINT_PREAMBLE = "The following is a summary and serialized record of earlier conversation."
+
 /** OpenCode's replayed checkpoint wrapper, not just user text that mentions the tag. */
+function isCheckpointText(text: string): boolean {
+  const body = stripCheckpointAnnotations(text).trim()
+  return (
+    body.startsWith(CHECKPOINT_PREFIX) &&
+    body.endsWith(CHECKPOINT_SUFFIX) &&
+    body.includes(CHECKPOINT_PREAMBLE) &&
+    body.includes("<summary>") &&
+    body.includes("</summary>")
+  )
+}
+
 function isCheckpointMessage(msg: any): boolean {
-  if (msg?.role !== "user") return false
-  const text = plainMessageText(msg)
-  return text.startsWith(CHECKPOINT_PREFIX) && text.endsWith(CHECKPOINT_SUFFIX) && text.includes("<summary>")
+  return msg?.role === "user" && isCheckpointText(plainMessageText(msg))
+}
+
+const ANNOTATION_RE = /\n?<!-- agy-foreign-checkpoint:([^\s>]+) -->/g
+
+/** Removes the plugin's own checkpoint annotations before text reaches agy. */
+export function stripCheckpointAnnotations(text: string): string {
+  return text.replace(ANNOTATION_RE, "")
+}
+
+/**
+ * Context hook: when the latest checkpoint was made by another model or profile and this
+ * profile has not answered since, append an annotation to that checkpoint message. It
+ * travels with this request's prompt into doStream, which hands off for it (the decision
+ * is per request, never shared across requests). Returns the annotated checkpoint's ID.
+ */
+export function annotateForeignCheckpoint(messages: any[], providerId: string): string | undefined {
+  const id = findUnansweredForeignCheckpoint(messages, providerId)
+  if (!id) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!isCheckpointMessage(msg)) continue
+    const content = Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.content ?? "") }]
+    messages[i] = { ...msg, content: [...content, { type: "text", text: `\n<!-- agy-foreign-checkpoint:${id} -->` }] }
+    break
+  }
+  return id
+}
+
+/**
+ * True when the most recent conversation message (ignoring local status replies) is an
+ * answer from this profile, i.e. no user turn is waiting that agy has not received yet.
+ */
+export function lastTurnIsOwnReply(messages: readonly any[], providerId: string): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg?.role !== "user" && msg?.role !== "assistant") continue
+    if (isLocalStatusMessage(msg)) continue
+    return msg.role === "assistant" && hasAcpMarker(msg, providerId)
+  }
+  return false
+}
+
+/** doStream: the foreign checkpoint annotated by this request's context hook, if any. */
+export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): string | undefined {
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i] as any
+    if (msg.role !== "user") continue
+    const text = plainMessageText(msg)
+    if (!isCheckpointText(text)) continue
+    const match = /<!-- agy-foreign-checkpoint:([^\s>]+) -->/.exec(text)
+    return match ? match[1] : undefined
+  }
+  return undefined
 }
 
 /**
@@ -753,8 +817,9 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
   for (const part of msg.content) {
     if (!part || typeof part !== "object") continue
-    if (part.type === "text" && typeof (part as any).text === "string" && (part as any).text.trim()) {
-      chunks.push((part as any).text.trim())
+    if (part.type === "text" && typeof (part as any).text === "string") {
+      const text = stripCheckpointAnnotations((part as any).text).trim()
+      if (text) chunks.push(text)
     }
     // Deliberately dropped: file, image, tool-call, tool-result, reasoning,
     // and any other non-text parts (no tool/reasoning replay, no attachments).
@@ -787,6 +852,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
 
   const lines: string[] = []
+  let pinned: string | undefined
   for (const msg of priorMsgs) {
     if (msg.role !== "user" && msg.role !== "assistant") continue
     // Local plugin status/cooldown notices are harness output, not conversation
@@ -794,7 +860,14 @@ export function buildTextOnlyHandoffPromptBlocks(
     if (isLocalStatusMessage(msg as any)) continue
     const text = extractHistoryText(msg)
     if (!text) continue
-    lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
+    const line = msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`
+    if (msg.role === "user" && isCheckpointText(text)) {
+      // The latest compaction checkpoint stands for everything before it: always keep it.
+      pinned = line
+      lines.length = 0
+      continue
+    }
+    lines.push(line)
   }
 
   // Newest-first budget: drop oldest lines first so the most recent context survives.
@@ -802,8 +875,16 @@ export function buildTextOnlyHandoffPromptBlocks(
   // separators and trailing newline are already counted by the +2 per line
   // below), so the entire historical block (excluding the latest user prompt)
   // never exceeds maxChars. The truncation marker length is reserved too.
+  // A pinned checkpoint takes up to 60% of the budget and is never dropped.
   const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
-  const budget = Math.max(0, maxChars - framingOverhead)
+  let budget = Math.max(0, maxChars - framingOverhead)
+  if (pinned !== undefined) {
+    const cap = Math.floor(budget * 0.6)
+    if (pinned.length + 2 > cap) {
+      pinned = `${pinned.slice(0, Math.max(0, cap - HANDOFF_TRUNCATION_MARKER.length - 2))}${HANDOFF_TRUNCATION_MARKER}`
+    }
+    budget = Math.max(0, budget - pinned.length - 2)
+  }
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
   while (lines.length > 1 && total > budget) {
     const dropped = lines.shift()!
@@ -817,6 +898,7 @@ export function buildTextOnlyHandoffPromptBlocks(
     }
   }
 
+  if (pinned !== undefined) lines.unshift(pinned)
   const blocks: AcpContentBlock[] = []
   if (lines.length > 0) {
     blocks.push({
@@ -829,7 +911,7 @@ export function buildTextOnlyHandoffPromptBlocks(
     for (const part of currentUserMsg.content) {
       if (part.type === "text") {
         if (part.text.length > 0) {
-          blocks.push({ type: "text", text: part.text })
+          blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
         }
       } else if (part.type === "file") {
         const b64 = fileDataToBase64(part.data)

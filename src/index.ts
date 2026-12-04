@@ -5,8 +5,10 @@ import {
   ACP_PROVIDER_ID,
   AGY_COMPACTION_METADATA_KEY,
   buildCompactionSummary,
+  annotateForeignCheckpoint,
   findUnansweredForeignCheckpoint,
   hasUnseenNonAcpAssistantHistory,
+  lastTurnIsOwnReply,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "./history-sanitizer.js"
@@ -237,12 +239,10 @@ export default Plugin.define({
         Effect.sync(() => {
           const rt = runtimes.get(input.model.providerID)
           if (rt) {
-            // Decided afresh on every request, so a stale decision never outlives it.
-            rt.bridge.setPendingCheckpointHandoff(
-              input.sessionID,
-              findUnansweredForeignCheckpoint(input.messages as any[], input.model.providerID),
-            )
             sanitizeForAcpModel(input.messages as any[])
+            // Marks an unanswered foreign checkpoint inside this request's own prompt, so
+            // doStream decides the handoff for exactly this request.
+            annotateForeignCheckpoint(input.messages as any[], input.model.providerID)
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -275,7 +275,7 @@ export default Plugin.define({
           const seenByAgy =
             !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
             !findUnansweredForeignCheckpoint(messages, providerId) &&
-            !rt.bridge.hasPendingCheckpointHandoff(input.sessionID)
+            lastTurnIsOwnReply(messages, providerId)
           input.result = {
             summary: buildCompactionSummary(messages),
             ...(seenByAgy ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId } } } : {}),
