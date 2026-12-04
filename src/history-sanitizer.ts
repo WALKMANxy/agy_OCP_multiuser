@@ -4,7 +4,17 @@ import type {
 } from "@ai-sdk/provider"
 import type { AcpContentBlock } from "./acp-client.js"
 
+/** Provider ID of the built-in (native) Antigravity profile. */
 export const ACP_PROVIDER_ID = "antigravity-acp"
+
+/**
+ * True when provider metadata/options carry this profile's marker. OpenCode stores a
+ * part's provider metadata under the turn's provider ID only, so each profile must
+ * mark (and recognise) its turns under its own ID.
+ */
+function hasProviderKey(holder: any, providerId: string): boolean {
+  return !!holder && typeof holder === "object" && providerId in holder
+}
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
@@ -52,7 +62,16 @@ function summarizeToolResultValue(result: any): string {
  * when a non-Antigravity model runs next, preventing Anthropic/OpenAI protocol serializers
  * from rejecting unfamiliar server-executed tool names.
  */
-export function sanitizeForNonAcpModel(messages: any[]): void {
+export function sanitizeForNonAcpModel(
+  messages: any[],
+  acpProviderIds: ReadonlySet<string> = new Set([ACP_PROVIDER_ID]),
+): void {
+  const isAcpMarked = (part: any): boolean => {
+    for (const id of acpProviderIds) {
+      if (part.providerMetadata?.[id] || part.providerOptions?.[id]?.acp === true) return true
+    }
+    return false
+  }
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
     if (!msg || !Array.isArray(msg.content)) continue
@@ -86,9 +105,7 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
         const isAcpHosted =
           (part.type === "tool-call" || part.type === "tool-result") &&
           part.providerExecuted === true &&
-          (Boolean(part.providerMetadata?.[ACP_PROVIDER_ID]) ||
-            part.providerOptions?.[ACP_PROVIDER_ID]?.acp === true ||
-            toolName.startsWith("acp_"))
+          (isAcpMarked(part) || toolName.startsWith("acp_"))
 
         if (isAcpHosted) {
           changed = true
@@ -130,7 +147,7 @@ export function sanitizeForNonAcpModel(messages: any[]): void {
  * Rewrites native compaction parts, effort parts, and provider media refs before
  * OpenCode's AI SDK adapter serializes history into LanguageModelV3Prompt.
  */
-export function sanitizeForAcpModel(messages: any[]): void {
+export function sanitizeForAcpModel(messages: any[], providerId: string = ACP_PROVIDER_ID): void {
   for (let i = 0; i < messages.length; i++) {
     const msg = messages[i]
     if (!msg || !Array.isArray(msg.content)) continue
@@ -149,6 +166,9 @@ export function sanitizeForAcpModel(messages: any[]): void {
           text: part.text
             ? `[Prior conversation summary]\n${String(part.text)}`
             : "[Prior conversation checkpoint]",
+          // A compaction is not another model's reply: mark it as this profile's own so
+          // it never forces a handoff (which would drop the live agy session).
+          providerOptions: { [providerId]: { acp: true, compactionDigest: true } },
         })
         continue
       }
@@ -185,7 +205,9 @@ function mergeAdjacentTextParts(parts: any[]): any[] {
       part?.type === "text" &&
       prev?.type === "text" &&
       !part.providerMetadata &&
-      !prev.providerMetadata
+      !prev.providerMetadata &&
+      !part.providerOptions &&
+      !prev.providerOptions
     ) {
       out[out.length - 1] = {
         ...prev,
@@ -255,18 +277,16 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   }
 }
 
-function hasAcpMarker(msg: LanguageModelV3Prompt[number]): boolean {
+function hasAcpMarker(msg: LanguageModelV3Prompt[number], providerId: string = ACP_PROVIDER_ID): boolean {
   if (msg.role !== "assistant") return false
-  const msgOpts = (msg as any).providerOptions
-  if (msgOpts && ACP_PROVIDER_ID in msgOpts) return true
-  const msgMeta = (msg as any).providerMetadata
-  if (msgMeta && ACP_PROVIDER_ID in msgMeta) return true
+  if (hasProviderKey((msg as any).providerOptions, providerId)) return true
+  if (hasProviderKey((msg as any).providerMetadata, providerId)) return true
   return (msg.content as any[]).some((part) => {
     if (!part || typeof part !== "object") return false
-    const partOpts = (part as any).providerOptions
-    if (partOpts && ACP_PROVIDER_ID in partOpts) return true
-    const partMeta = (part as any).providerMetadata
-    return !!(partMeta && ACP_PROVIDER_ID in partMeta)
+    return (
+      hasProviderKey((part as any).providerOptions, providerId) ||
+      hasProviderKey((part as any).providerMetadata, providerId)
+    )
   })
 }
 
@@ -499,11 +519,14 @@ export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt): AcpCont
  * already contains non-ACP assistant turns must not be replayed into `agy acp`
  * — the user should start a fresh session or run `/agy-reset`.
  */
-export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
+export function hasNonAcpAssistantHistory(
+  prompt: LanguageModelV3Prompt,
+  providerId: string = ACP_PROVIDER_ID,
+): boolean {
   for (const msg of prompt) {
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
     if (msg.content.length === 0) continue
-    if (!hasAcpMarker(msg)) return true
+    if (!hasAcpMarker(msg, providerId)) return true
   }
   return false
 }
@@ -511,14 +534,24 @@ export function hasNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolea
 /**
  * Local plugin status/cooldown replies (circuit-open, restart-skip, missing
  * CLI) are emitted by `createImmediateTextStream` with a
- * `{ [ACP_PROVIDER_ID]: { localStatus: true } }` marker. They are neither ACP
+ * `{ [profileId]: { localStatus: true } }` marker. They are neither ACP
  * turns nor foreign model turns and must be skipped when scanning history.
+ * Any provider key counts (every Antigravity profile, and other plugins using the
+ * same convention): a local status reply is never conversation.
  */
 export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolean {
+  const isLocalMeta = (meta: unknown): boolean =>
+    !!meta && typeof meta === "object" && (meta as any).localStatus === true
   const check = (holder: any): boolean => {
     if (!holder || typeof holder !== "object") return false
-    const meta = holder.providerMetadata?.[ACP_PROVIDER_ID] ?? holder.providerOptions?.[ACP_PROVIDER_ID]
-    return !!meta && typeof meta === "object" && (meta as any).localStatus === true
+    for (const key of ["providerMetadata", "providerOptions"]) {
+      const byProvider = holder[key]
+      if (!byProvider || typeof byProvider !== "object") continue
+      for (const meta of Object.values(byProvider)) {
+        if (isLocalMeta(meta)) return true
+      }
+    }
+    return false
   }
   if (check(msg)) return true
   if (check((msg as any).providerOptions)) return true
@@ -542,14 +575,17 @@ export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolea
  * Local plugin status replies (`localStatus: true`) are skipped entirely:
  * they are neither a completed ACP handoff checkpoint nor a foreign model turn.
  */
-export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): boolean {
+export function hasUnseenNonAcpAssistantHistory(
+  prompt: LanguageModelV3Prompt,
+  providerId: string = ACP_PROVIDER_ID,
+): boolean {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) return false
   let lastAcpIdx = -1
   for (let i = nonSystem.length - 1; i >= 0; i--) {
     const msg = nonSystem[i] as any
     if (isLocalStatusMessage(msg)) continue
-    if (hasAcpMarker(nonSystem[i])) {
+    if (hasAcpMarker(nonSystem[i], providerId)) {
       lastAcpIdx = i
       break
     }
@@ -559,7 +595,7 @@ export function hasUnseenNonAcpAssistantHistory(prompt: LanguageModelV3Prompt): 
     if (isLocalStatusMessage(msg as any)) continue
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
     if (msg.content.length === 0) continue
-    if (!hasAcpMarker(msg)) return true
+    if (!hasAcpMarker(msg, providerId)) return true
   }
   return false
 }

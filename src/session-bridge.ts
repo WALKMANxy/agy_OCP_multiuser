@@ -1282,8 +1282,8 @@ export class SessionBridgeManager {
     this.finishUnconfirmedNativeTools(turn)
     const textId = `t_${++turn.partSeq}`
     const meta = local
-      ? { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } }
-      : { providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } } }
+      ? { providerMetadata: { [this.profileId]: { localStatus: true } } }
+      : { providerMetadata: { [this.profileId]: { acp: true } } }
     this.emitPart(turn, {
       type: "text-start",
       id: textId,
@@ -2143,7 +2143,7 @@ export class SessionBridgeManager {
         toolName: call.openCodeToolName,
         input: jsonInput,
         providerExecuted: false,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        providerMetadata: { [this.profileId]: { acp: true } },
       })
     }
 
@@ -2155,7 +2155,7 @@ export class SessionBridgeManager {
       type: "finish",
       finishReason,
       usage: buildUsage(),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      providerMetadata: { [this.profileId]: { acp: true } },
     })
     const ctrl = this.detachController(turn)
     try {
@@ -2224,7 +2224,7 @@ export class SessionBridgeManager {
       this.emitPart(turn, {
         type: "reasoning-end",
         id,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        providerMetadata: { [this.profileId]: { acp: true } },
       })
     }
     if (turn.openTextId) {
@@ -2233,7 +2233,7 @@ export class SessionBridgeManager {
       this.emitPart(turn, {
         type: "text-end",
         id,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        providerMetadata: { [this.profileId]: { acp: true } },
       })
     }
   }
@@ -2284,7 +2284,7 @@ export class SessionBridgeManager {
         this.emitPart(turn, {
           type: "text-end",
           id: tid,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [this.profileId]: { acp: true } },
         })
       }
       if (!turn.openReasoningId) {
@@ -2292,7 +2292,7 @@ export class SessionBridgeManager {
         this.emitPart(turn, {
           type: "reasoning-start",
           id: turn.openReasoningId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [this.profileId]: { acp: true } },
         })
       }
       this.emitPart(turn, {
@@ -2365,7 +2365,7 @@ export class SessionBridgeManager {
         this.emitPart(turn, {
           type: "reasoning-end",
           id: rid,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [this.profileId]: { acp: true } },
         })
       }
       if (!turn.openTextId) {
@@ -2373,7 +2373,7 @@ export class SessionBridgeManager {
         this.emitPart(turn, {
           type: "text-start",
           id: turn.openTextId,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [this.profileId]: { acp: true } },
         })
       }
       this.emitPart(turn, {
@@ -2417,7 +2417,7 @@ export class SessionBridgeManager {
           id: callId,
           toolName: displayName,
           providerExecuted: true,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [this.profileId]: { acp: true } },
         })
         this.emitPart(turn, {
           type: "tool-input-delta",
@@ -2434,7 +2434,7 @@ export class SessionBridgeManager {
           toolName: displayName,
           input: jsonInput,
           providerExecuted: true,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [this.profileId]: { acp: true } },
         })
       }
 
@@ -2448,7 +2448,7 @@ export class SessionBridgeManager {
           toolName: displayName,
           result: (resultPayload ?? { status }) as any,
           isError,
-          providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+          providerMetadata: { [this.profileId]: { acp: true } },
         })
 
         // If any relayed OpenCode tool calls were waiting for this native tool to settle, flush them now!
@@ -2471,7 +2471,7 @@ export class SessionBridgeManager {
       toolName,
       result: { status: "asked", message: "Asked the user with OpenCode's question tool." },
       isError: false,
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      providerMetadata: { [this.profileId]: { acp: true } },
     })
   }
 
@@ -2486,7 +2486,7 @@ export class SessionBridgeManager {
           message: "ACP did not report a final status for this tool call.",
         },
         isError: true,
-        providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+        providerMetadata: { [this.profileId]: { acp: true } },
       })
     }
     turn.activeNativeTools.clear()
@@ -2529,7 +2529,7 @@ export class SessionBridgeManager {
       type: "finish",
       finishReason: { unified, raw: stopReason ?? "end_turn" },
       usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
-      providerMetadata: { [ACP_PROVIDER_ID]: { acp: true } },
+      providerMetadata: { [this.profileId]: { acp: true } },
     })
 
     const ctrl = this.detachController(turn)
@@ -2551,7 +2551,7 @@ export class SessionBridgeManager {
     // hasUnseenNonAcpAssistantHistory skips them: they are neither a completed
     // ACP handoff checkpoint nor a foreign model turn.
     const id = "t_1"
-    const localMeta = { providerMetadata: { [ACP_PROVIDER_ID]: { localStatus: true } } } as const
+    const localMeta = { providerMetadata: { [this.profileId]: { localStatus: true } } } as const
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] })
@@ -2581,7 +2581,7 @@ export class SessionBridgeManager {
     const bridge = this
     return {
       specificationVersion: "v3",
-      provider: ACP_PROVIDER_ID,
+      provider: bridge.profileId,
       modelId: modelID,
       supportedUrls: {},
       async doGenerate(options: LanguageModelV3CallOptions) {
@@ -2803,7 +2803,7 @@ export class SessionBridgeManager {
         // prompt; switching back after normal-model turns starts a fresh agy
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
-        const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt)
+        const needsHandoff = hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId)
         const lockFailure = (err: ConversationLockError) => {
           const text = err.busy ? BUSY_TEXT : LOCK_UNAVAILABLE_TEXT
           s.lastError = text

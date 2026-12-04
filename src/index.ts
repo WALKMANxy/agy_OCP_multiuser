@@ -233,7 +233,7 @@ export default Plugin.define({
         Effect.sync(() => {
           const rt = runtimes.get(input.model.providerID)
           if (rt) {
-            sanitizeForAcpModel(input.messages as any[])
+            sanitizeForAcpModel(input.messages as any[], input.model.providerID)
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -245,7 +245,7 @@ export default Plugin.define({
               input.tools = question ? { question } : {}
             }
           } else {
-            sanitizeForNonAcpModel(input.messages as any[])
+            sanitizeForNonAcpModel(input.messages as any[], new Set(runtimes.keys()))
           }
         }),
       )
