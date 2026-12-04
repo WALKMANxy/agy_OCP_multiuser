@@ -278,6 +278,13 @@ export class McpRelayServer {
         }
         chunks.push(buf)
       }
+      // The token may have been revoked while the body was arriving: check again.
+      const stillValid = this.tokens.get(sessionID)
+      if (!stillValid || !tokensMatch(auth, `Bearer ${stillValid}`)) {
+        res.writeHead(401, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Unauthorized" }))
+        return
+      }
       const rawBody = Buffer.concat(chunks).toString("utf8")
       let msg: any
       try {

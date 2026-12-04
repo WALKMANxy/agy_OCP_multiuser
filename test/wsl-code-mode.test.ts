@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import http from "node:http"
 import { Effect } from "effect"
 import { MAX_RELAY_BODY_BYTES, McpRelayServer } from "../src/mcp-relay.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
@@ -46,7 +47,7 @@ async function readAllParts(stream: ReadableStream<any>) {
 
 const user = (t: string) => ({ role: "user", content: [{ type: "text", text: t }] })
 
-function makeWslBridge(network: { host: string | null; reachable: boolean; local?: string[] }) {
+function makeWslBridge(network: { host: string | null; reachable: boolean; local?: { name: string; address: string }[] }) {
   const newSessionParams: any[] = []
   const probes: { host: string; port: number }[] = []
   const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
@@ -60,7 +61,7 @@ function makeWslBridge(network: { host: string | null; reachable: boolean; local
         return network.reachable
       },
       // Loopback stands in for the WSL adapter address so tests bind a real local port.
-      localAddresses: () => network.local ?? ["127.0.0.1"],
+      localAddresses: () => network.local ?? [{ name: "vEthernet (WSL)", address: "127.0.0.1" }],
     },
     createProc: ({ onUpdate }: any) =>
       ({
@@ -114,7 +115,7 @@ describe("Code Mode on WSL profiles", () => {
   })
 
   test("a gateway that is not a local address (mirrored networking) uses loopback", async () => {
-    const { bridge, newSessionParams } = makeWslBridge({ host: "192.168.1.1", reachable: true, local: ["127.0.0.1"] })
+    const { bridge, newSessionParams } = makeWslBridge({ host: "192.168.1.1", reachable: true, local: [{ name: "vEthernet (WSL)", address: "127.0.0.1" }] })
     await turn(bridge, "ses-mirrored")
     expect(new URL(newSessionParams[0].mcpServers[0].url).hostname).toBe("127.0.0.1")
     await bridge.disposeAll()
@@ -163,7 +164,7 @@ describe("Code Mode on WSL profiles", () => {
           return "127.0.0.1"
         },
         probe: async () => true,
-        localAddresses: () => ["127.0.0.1"],
+        localAddresses: () => [{ name: "vEthernet (WSL)", address: "127.0.0.1" }],
       },
     })
     const check = bridge.ensureWslRelayReachable()
@@ -207,6 +208,138 @@ describe("relay tokens", () => {
       body: "x".repeat(MAX_RELAY_BODY_BYTES + 10),
     })
     expect(res.status).toBe(413)
+    await relay.stop()
+  })
+})
+describe("WSL relay review fixes", () => {
+  test("a gateway on a non-WSL interface (e.g. the host's LAN address) is never bound", async () => {
+    const { bridge, newSessionParams } = makeWslBridge({
+      host: "127.0.0.1",
+      reachable: true,
+      local: [{ name: "Ethernet", address: "127.0.0.1" }],
+    })
+    await turn(bridge, "ses-lan")
+    // Falls back to loopback, the only other allowed bind (never the LAN interface).
+    expect(new URL(newSessionParams[0].mcpServers[0].url).hostname).toBe("127.0.0.1")
+    await bridge.disposeAll()
+  })
+
+  test("agy only gets the endpoint that passed the probe (startup never re-resolves)", async () => {
+    let resolves = 0
+    const probes: string[] = []
+    const newSessionParams: any[] = []
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      profileId: WSL_ID,
+      runner: { type: "wsl", distro: "Ubuntu" },
+      discoverModels: async () => [],
+      wslNetwork: {
+        resolveHost: async () => (++resolves === 1 ? "127.0.0.1" : "10.9.9.9"),
+        probe: async (_d, host, port) => {
+          probes.push(`${host}:${port}`)
+          return true
+        },
+        localAddresses: () => [
+          { name: "vEthernet (WSL)", address: "127.0.0.1" },
+          { name: "vEthernet (WSL)", address: "10.9.9.9" },
+        ],
+      },
+      createProc: ({ onUpdate }: any) =>
+        ({
+          isClosed: false,
+          initialize: async () => ({}),
+          authenticate: async () => ({}),
+          newSession: async (params: any) => {
+            newSessionParams.push(params)
+            return { sessionId: "acp-1" }
+          },
+          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+          setModel: async () => {},
+          setMode: async () => {},
+          setConfigOption: async () => {},
+          closeSession: async () => {},
+          notifyCancel: () => {},
+          cancel: async () => {},
+          prompt: async (sid: string) => {
+            onUpdate?.(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } })
+            return { stopReason: "end_turn" }
+          },
+          dispose: async () => {},
+        }) as any,
+    })
+    await turn(bridge, "ses-endpoint")
+    const url = new URL(newSessionParams[0].mcpServers[0].url)
+    expect(probes).toEqual([`${url.hostname}:${url.port}`])
+    expect(resolves).toBe(1)
+    await bridge.disposeAll()
+  })
+
+  test("a stale probe from before a toggle cannot turn Code Mode back off", async () => {
+    let releaseFirst!: (ok: boolean) => void
+    let probeCount = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      profileId: WSL_ID,
+      runner: { type: "wsl", distro: "Ubuntu" },
+      discoverModels: async () => [],
+      wslNetwork: {
+        resolveHost: async () => "127.0.0.1",
+        probe: () => {
+          probeCount++
+          if (probeCount === 1) return new Promise<boolean>((r) => (releaseFirst = r))
+          return Promise.resolve(true)
+        },
+        localAddresses: () => [{ name: "vEthernet (WSL)", address: "127.0.0.1" }],
+      },
+    })
+    const s = (bridge as any).getOrCreateSession("ses-toggle")
+    const pending = (bridge as any).prepareCodeMode(s)
+    for (let i = 0; i < 20 && probeCount === 0; i++) await new Promise((r) => setTimeout(r, 5))
+    await bridge.setCodeMode("ses-toggle", false)
+    await bridge.setCodeMode("ses-toggle", true)
+    releaseFirst(false)
+    await pending
+    expect(bridge.getState("ses-toggle").codeModeEnabled).toBe(true)
+    // The stale failure was not cached: the next check probes again and passes.
+    expect((await bridge.ensureWslRelayReachable()).ok).toBe(true)
+    expect(probeCount).toBe(2)
+    await bridge.disposeAll()
+  })
+
+  test("a token revoked while the request body is arriving is rejected before dispatch", async () => {
+    let dispatched = 0
+    const relay = new McpRelayServer({
+      getTools: () => [],
+      callTool: async () => {
+        dispatched++
+        return { content: [{ type: "text", text: "ok" }] }
+      },
+    })
+    await relay.start()
+    const url = new URL(relay.urlForSession("A"))
+    const auth = relay.authHeaders("A")[0].value
+    const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "x", arguments: {} } })
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: url.hostname,
+          port: Number(url.port),
+          path: url.pathname,
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: auth, "Content-Length": Buffer.byteLength(body) },
+        },
+        (res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+        },
+      )
+      req.on("error", reject)
+      req.write(body.slice(0, 10))
+      setTimeout(() => {
+        relay.revokeSession("A")
+        req.end(body.slice(10))
+      }, 50)
+    })
+    expect(status).toBe(401)
+    expect(dispatched).toBe(0)
     await relay.stop()
   })
 })

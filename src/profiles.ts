@@ -351,12 +351,12 @@ export function listWslDistros(platform: NodeJS.Platform = process.platform): Pr
   })
 }
 
-/** This machine's own IPv4 addresses (used to validate the WSL relay bind address). */
-export function localIpv4Addresses(): readonly string[] {
-  const out: string[] = []
-  for (const list of Object.values(os.networkInterfaces())) {
+/** This machine's own IPv4 addresses with their interface names (to validate the WSL relay bind address). */
+export function localIpv4Addresses(): ReadonlyArray<{ readonly name: string; readonly address: string }> {
+  const out: { name: string; address: string }[] = []
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
     for (const addr of list ?? []) {
-      if (addr.family === "IPv4") out.push(addr.address)
+      if (addr.family === "IPv4") out.push({ name, address: addr.address })
     }
   }
   return out

@@ -178,6 +178,8 @@ interface BridgeSession {
   codeModeEnabled: boolean
   /** Why Code Mode was switched off automatically (shown as the session's error). */
   codeModeFallbackReason?: string
+  /** Bumped on every explicit Code Mode toggle; stale relay checks are ignored. */
+  codeModeGeneration?: number
   acpSessionId?: string
   proc?: AcpProcess
   lastModelId?: string
@@ -477,11 +479,13 @@ export class SessionBridgeManager {
   private readonly wslNetwork: {
     readonly resolveHost: (distro: string) => Promise<string | null>
     readonly probe: (distro: string, host: string, port: number) => Promise<boolean>
-    readonly localAddresses: () => readonly string[]
+    readonly localAddresses: () => ReadonlyArray<{ readonly name: string; readonly address: string }>
   }
   /** Cached result of the WSL relay reachability check (see ensureWslRelayReachable). */
   private wslRelayCheck?: { readonly ok: boolean; readonly reason?: string; readonly at: number; readonly endpoint: string }
   private wslRelayCheckInFlight?: Promise<{ readonly ok: boolean; readonly reason?: string }>
+  /** Bumped when Code Mode is re-enabled; results of older checks are not cached. */
+  private wslRelayCheckGeneration = 0
   /** Foreign compaction checkpoints already handed off successfully, per OpenCode session. */
   private readonly handledCheckpoints = new Map<string, Set<string>>()
   private readonly runner: AcpRunnerConfig
@@ -507,7 +511,7 @@ export class SessionBridgeManager {
       readonly wslNetwork?: {
         readonly resolveHost: (distro: string) => Promise<string | null>
         readonly probe: (distro: string, host: string, port: number) => Promise<boolean>
-        readonly localAddresses?: () => readonly string[]
+        readonly localAddresses?: () => ReadonlyArray<{ readonly name: string; readonly address: string }>
       }
     },
   ) {
@@ -577,7 +581,7 @@ export class SessionBridgeManager {
     // Code Mode enabled. Pure ACP opt-out sessions never need it.
     for (const s of this.sessions.values()) {
       if (s.codeModeEnabled) {
-        await this.startRelay()
+        await this.startRelayForSession().catch(() => {})
         return
       }
     }
@@ -590,7 +594,7 @@ export class SessionBridgeManager {
    * addresses; otherwise (e.g. mirrored networking, where the gateway is the LAN router)
    * loopback, which mirrored mode shares with WSL. Re-binds if the address changed.
    */
-  private async startRelay(): Promise<void> {
+  private async bindRelay(): Promise<void> {
     if (this.runner.type !== "wsl") {
       await this.mcpRelay.start()
       return
@@ -613,10 +617,32 @@ export class SessionBridgeManager {
   private async wslRelayHost(): Promise<string> {
     if (this.runner.type !== "wsl") return "127.0.0.1"
     const gateway = await this.wslNetwork.resolveHost(this.runner.distro)
-    if (gateway && isIPv4(gateway) && gateway !== "0.0.0.0" && this.wslNetwork.localAddresses().includes(gateway)) {
+    // Only an address of the host-only WSL adapter itself (e.g. "vEthernet (WSL ...)"),
+    // never a LAN or other interface address.
+    if (
+      gateway &&
+      isIPv4(gateway) &&
+      gateway !== "0.0.0.0" &&
+      this.wslNetwork.localAddresses().some((a) => a.address === gateway && /\bWSL\b/i.test(a.name))
+    ) {
       return gateway
     }
     return "127.0.0.1"
+  }
+
+  /**
+   * Starts the relay for an agy session and returns the endpoint to configure. For WSL
+   * runners only an endpoint that passed the reachability check is used (binding and moving
+   * happen only inside ensureWslRelayReachable).
+   */
+  private async startRelayForSession(): Promise<string> {
+    if (this.runner.type !== "wsl") {
+      await this.mcpRelay.start()
+      return this.relayEndpoint()
+    }
+    const ready = await this.ensureWslRelayReachable()
+    if (!ready.ok) throw new Error(ready.reason ?? "OpenCode's tool relay is not reachable from WSL")
+    return this.relayEndpoint()
   }
 
   /** Relay endpoint agy sessions were configured with ("" while stopped). */
@@ -639,10 +665,11 @@ export class SessionBridgeManager {
       if (!cached.ok || cached.endpoint === this.relayEndpoint()) return cached
     }
     if (this.wslRelayCheckInFlight) return this.wslRelayCheckInFlight
-    this.wslRelayCheckInFlight = (async () => {
+    const generation = this.wslRelayCheckGeneration
+    const inFlight = (async () => {
       let result: { ok: boolean; reason?: string }
       try {
-        await this.startRelay()
+        await this.bindRelay()
         const host = this.mcpRelay.boundHost
         const port = this.mcpRelay.boundPort
         const reachable = await this.wslNetwork.probe(distro, host, port)
@@ -657,12 +684,15 @@ export class SessionBridgeManager {
       } catch (err) {
         result = { ok: false, reason: err instanceof Error ? err.message : String(err) }
       }
-      this.wslRelayCheck = { ...result, at: Date.now(), endpoint: this.relayEndpoint() }
+      if (generation === this.wslRelayCheckGeneration) {
+        this.wslRelayCheck = { ...result, at: Date.now(), endpoint: this.relayEndpoint() }
+      }
       return result
     })().finally(() => {
-      this.wslRelayCheckInFlight = undefined
+      if (this.wslRelayCheckInFlight === inFlight) this.wslRelayCheckInFlight = undefined
     })
-    return this.wslRelayCheckInFlight
+    this.wslRelayCheckInFlight = inFlight
+    return inFlight
   }
 
   /** Switches a session to Pure ACP after a failed relay check, keeping the reason visible. */
@@ -680,8 +710,10 @@ export class SessionBridgeManager {
   /** Runs the WSL relay check for a session about to start, falling back to Pure ACP. */
   private async prepareCodeMode(s: BridgeSession): Promise<void> {
     if (this.runner.type !== "wsl" || !s.codeModeEnabled) return
+    const generation = s.codeModeGeneration ?? 0
     const relay = await this.ensureWslRelayReachable()
-    // Respect a mode change made while the check was running.
+    // A toggle made while the check was running wins over its (now stale) result.
+    if ((s.codeModeGeneration ?? 0) !== generation) return
     if (!relay.ok && s.codeModeEnabled) this.applyCodeModeFallback(s, relay.reason ?? "relay unavailable")
   }
 
@@ -1132,8 +1164,15 @@ export class SessionBridgeManager {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
     s.codeModeFallbackReason = undefined
-    if (codeModeEnabled) this.wslRelayCheck = undefined
-    else this.mcpRelay.revokeSession(sessionID)
+    s.codeModeGeneration = (s.codeModeGeneration ?? 0) + 1
+    if (codeModeEnabled) {
+      // Forget cached and in-flight results: the next turn runs a fresh check.
+      this.wslRelayCheckGeneration++
+      this.wslRelayCheck = undefined
+      this.wslRelayCheckInFlight = undefined
+    } else {
+      this.mcpRelay.revokeSession(sessionID)
+    }
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
         ? buildDescriptors(s.contextSnapshot.tools, false, this.profileId)
@@ -1642,15 +1681,16 @@ export class SessionBridgeManager {
         if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, this.relayEndpoint())) {
           const proc = s.proc
           const staleId = s.acpSessionId
-          try {
-            if (s.codeModeEnabled) {
-              await this.startRelay()
-            }
-          } catch {}
           let relayUrl = ""
-          try {
-            relayUrl = s.codeModeEnabled ? this.mcpRelay.urlForSession(s.sessionID) : ""
-          } catch {}
+          let relayEndpointUsed = ""
+          if (s.codeModeEnabled) {
+            try {
+              await this.startRelayForSession()
+              // URL and recorded endpoint are taken together (no await in between).
+              relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+              relayEndpointUsed = this.relayEndpoint()
+            } catch {}
+          }
           const mcpServers = s.codeModeEnabled
             ? [
                 {
@@ -1669,7 +1709,7 @@ export class SessionBridgeManager {
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
             s.pendingPreambleSessionId = s.acpSessionId
-            s.acpToolsSignature = acpToolsSignatureFor(s, this.relayEndpoint())
+            s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
@@ -1731,10 +1771,13 @@ export class SessionBridgeManager {
       if (this.disposed) throw new PluginDisposedError()
       const codeModeEnabled = s.codeModeEnabled
       let relayUrl = ""
+      let relayEndpointUsed = ""
       if (codeModeEnabled) {
-        await this.startRelay()
+        await this.startRelayForSession()
         if (this.disposed) throw new PluginDisposedError()
+        // URL and recorded endpoint are taken together (no await in between).
         relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+        relayEndpointUsed = this.relayEndpoint()
       }
       if (this.disposed) throw new PluginDisposedError()
       throwIfStale()
@@ -1880,7 +1923,7 @@ export class SessionBridgeManager {
         s.acpSessionId = String(res.sessionId)
         s.pendingPreambleSessionId =
           freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
-        s.acpToolsSignature = acpToolsSignatureFor(s, this.relayEndpoint())
+        s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
