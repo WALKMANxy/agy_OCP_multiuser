@@ -1687,6 +1687,10 @@ export class SessionBridgeManager {
           let relayUrl = ""
           let relayEndpointUsed = ""
           const codeModeGeneration = s.codeModeGeneration ?? 0
+          // Superseded while this refresh waited (another start installed a session, or Code
+          // Mode was toggled): leave the newer state alone and re-evaluate.
+          const superseded = () =>
+            s.proc !== proc || s.acpSessionId !== staleId || (s.codeModeGeneration ?? 0) !== codeModeGeneration
           if (s.codeModeEnabled) {
             try {
               await this.startRelayForSession()
@@ -1696,15 +1700,11 @@ export class SessionBridgeManager {
             } catch (err) {
               // Never a Code Mode session without its tools: switch to Pure ACP, visibly. A
               // toggle made meanwhile wins over this (stale) failure.
-              if ((s.codeModeGeneration ?? 0) === codeModeGeneration && s.codeModeEnabled) {
+              if (!superseded() && s.codeModeEnabled) {
                 this.applyCodeModeFallback(s, err instanceof Error ? err.message : String(err))
               }
             }
           }
-          // Superseded while the relay check ran (another start installed a session, or Code
-          // Mode was toggled): leave the newer state alone and re-evaluate.
-          const superseded = () =>
-            s.proc !== proc || s.acpSessionId !== staleId || (s.codeModeGeneration ?? 0) !== codeModeGeneration
           if (superseded()) continue
           try {
             // Throws when Code Mode is on without a ready bridge (a stale failure above): the
