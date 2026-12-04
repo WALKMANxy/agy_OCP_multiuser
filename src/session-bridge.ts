@@ -680,7 +680,9 @@ export class SessionBridgeManager {
               ok: false,
               reason: `OpenCode's tool relay at ${host}:${port} is not reachable from WSL (allow OpenCode in Windows Firewall for the WSL network)`,
             }
-        if (!reachable) await this.mcpRelay.stop()
+        // A stale check (Code Mode re-enabled meanwhile) must not tear down a relay that a
+        // newer check verified.
+        if (!reachable && generation === this.wslRelayCheckGeneration) await this.mcpRelay.stop()
       } catch (err) {
         result = { ok: false, reason: err instanceof Error ? err.message : String(err) }
       }

@@ -213,10 +213,15 @@ describe("relay tokens", () => {
 })
 describe("WSL relay review fixes", () => {
   test("a gateway on a non-WSL interface (e.g. the host's LAN address) is never bound", async () => {
+    // The guest reports the host's LAN address as its gateway; it is local but not on the
+    // WSL adapter. (Binding it would fail here, leaving the session without Code Mode.)
     const { bridge, newSessionParams } = makeWslBridge({
-      host: "127.0.0.1",
+      host: "192.168.50.10",
       reachable: true,
-      local: [{ name: "Ethernet", address: "127.0.0.1" }],
+      local: [
+        { name: "Ethernet", address: "192.168.50.10" },
+        { name: "vEthernet (WSL)", address: "172.26.224.1" },
+      ],
     })
     await turn(bridge, "ses-lan")
     // Falls back to loopback, the only other allowed bind (never the LAN interface).
@@ -341,5 +346,31 @@ describe("WSL relay review fixes", () => {
     expect(status).toBe(401)
     expect(dispatched).toBe(0)
     await relay.stop()
+  })
+  test("a stale failing probe cannot tear down a relay a newer probe verified", async () => {
+    let releaseFirst!: (ok: boolean) => void
+    let probeCount = 0
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      profileId: WSL_ID,
+      runner: { type: "wsl", distro: "Ubuntu" },
+      discoverModels: async () => [],
+      wslNetwork: {
+        resolveHost: async () => "127.0.0.1",
+        probe: () => {
+          probeCount++
+          if (probeCount === 1) return new Promise<boolean>((r) => (releaseFirst = r))
+          return Promise.resolve(true)
+        },
+        localAddresses: () => [{ name: "vEthernet (WSL)", address: "127.0.0.1" }],
+      },
+    })
+    const first = bridge.ensureWslRelayReachable()
+    for (let i = 0; i < 20 && probeCount === 0; i++) await new Promise((r) => setTimeout(r, 5))
+    await bridge.setCodeMode("ses-teardown", true)
+    expect((await bridge.ensureWslRelayReachable()).ok).toBe(true)
+    releaseFirst(false)
+    await first
+    expect((bridge as any).mcpRelay.boundPort).toBeGreaterThan(0)
+    await bridge.disposeAll()
   })
 })
