@@ -343,14 +343,23 @@ function buildUsage(
     activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const inputTotal = rawInput ?? derivedInputFromTotal ?? fallbackContext
+  const promptInput = rawInput ?? derivedInputFromTotal
+  // session/prompt usage covers the whole turn: with several model calls (tool rounds) its
+  // input is the sum of every call, many times the real context. agy's usage_update `used`
+  // is the context size, so it wins whenever the summed input is larger; for a single call
+  // the prompt usage is exact and kept.
+  const inflated =
+    promptInput !== undefined && fallbackContext !== undefined && promptInput > fallbackContext
+  const inputTotal = inflated ? fallbackContext : (promptInput ?? fallbackContext)
+  const scale = inflated && promptInput ? (fallbackContext as number) / promptInput : 1
+  const scaled = (v: number | undefined) => (v === undefined ? undefined : Math.round(v * scale))
   const cacheRead =
     rawCacheRead !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheRead, inputTotal)
+      ? Math.min(scaled(rawCacheRead) as number, inputTotal)
       : rawCacheRead
   const cacheWrite =
     rawCacheWrite !== undefined && inputTotal !== undefined
-      ? Math.min(rawCacheWrite, Math.max(0, inputTotal - (cacheRead ?? 0)))
+      ? Math.min(scaled(rawCacheWrite) as number, Math.max(0, inputTotal - (cacheRead ?? 0)))
       : rawCacheWrite
   const outputTotal = rawOutput
   const noCache =

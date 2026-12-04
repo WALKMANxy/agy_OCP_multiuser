@@ -480,6 +480,34 @@ export function buildAgySpawnEnv(
   return env
 }
 
+/** agy compacts its own conversation at this many tokens unless configured otherwise. */
+export const DEFAULT_AGY_AUTO_COMPACT_WINDOW = 500_000
+const AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+
+/**
+ * Sets agy's auto-compaction threshold for the spawned process (unless the user already set
+ * AGY_CLI_AUTO_COMPACT_OVERRIDE) and, for WSL runners, forwards it into the distro through
+ * WSLENV (Windows environment variables are not visible inside WSL otherwise).
+ */
+export function applyAutoCompactOverride(
+  env: Record<string, string | undefined>,
+  runner: AcpRunnerConfig,
+): Record<string, string | undefined> {
+  const findKey = (name: string) => Object.keys(env).find((k) => k.toUpperCase() === name)
+  const existing = findKey(AUTO_COMPACT_ENV)
+  if (!existing || !env[existing]?.trim()) {
+    const window = runner.autoCompactWindow ?? DEFAULT_AGY_AUTO_COMPACT_WINDOW
+    env[AUTO_COMPACT_ENV] = String(window)
+  }
+  if (runner.type === "wsl") {
+    const wslenvKey = findKey("WSLENV") ?? "WSLENV"
+    const parts = (env[wslenvKey] ?? "").split(":").filter(Boolean)
+    if (!parts.some((p) => p.split("/")[0].toUpperCase() === AUTO_COMPACT_ENV)) parts.push(AUTO_COMPACT_ENV)
+    env[wslenvKey] = parts.join(":")
+  }
+  return env
+}
+
 export class AcpProcess {
   private unlock?: () => void
   private proc: ChildProcessWithoutNullStreams
@@ -520,7 +548,7 @@ export class AcpProcess {
       this.proc = spawn(binary, [...spec.args], {
         cwd: spec.spawnCwd,
         stdio: ["pipe", "pipe", "pipe", ...(options.lockHold?.fds ?? [])],
-        env: buildAgySpawnEnv(),
+        env: applyAutoCompactOverride(buildAgySpawnEnv(), runner),
         detached: process.platform !== "win32",
         windowsHide: true,
       }) as ChildProcessWithoutNullStreams

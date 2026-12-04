@@ -4,9 +4,16 @@ import os from "node:os"
 import path from "node:path"
 import { ACP_PROVIDER_ID } from "./history-sanitizer.js"
 
-export type AcpRunnerConfig =
+export type AcpRunnerConfig = (
   | { readonly type: "native"; readonly binaryPath?: string }
   | { readonly type: "wsl"; readonly distro: string; readonly binaryPath?: string }
+) & {
+  /**
+   * Token count at which agy compacts its own conversation (AGY_CLI_AUTO_COMPACT_OVERRIDE).
+   * Default 500,000. A value already set in the environment takes precedence.
+   */
+  readonly autoCompactWindow?: number
+}
 
 export interface AcpStoredProfile {
   readonly id: string
@@ -186,7 +193,12 @@ export function resolveEffectiveProfiles(options?: {
       const obj = raw as Record<string, unknown>
       const id = typeof obj.id === "string" ? obj.id.trim().toLowerCase() : ""
       if (!id || !SLUG_RE.test(id)) continue
-      const runner = normalizeRunner(obj.runner) ?? { type: "native" }
+      const baseRunner: AcpRunnerConfig = normalizeRunner(obj.runner) ?? { type: "native" }
+      const window = obj.autoCompactWindow
+      const runner: AcpRunnerConfig =
+        typeof window === "number" && Number.isFinite(window) && window > 0
+          ? { ...baseRunner, autoCompactWindow: Math.round(window) }
+          : baseRunner
       const name = typeof obj.name === "string" && obj.name.trim() ? obj.name.trim() : id
       byId.set(id, {
         id,
