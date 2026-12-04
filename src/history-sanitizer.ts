@@ -600,6 +600,51 @@ export function hasUnseenNonAcpAssistantHistory(
   return false
 }
 
+export const COMPACTION_DIGEST_HEADER =
+  "Antigravity keeps this conversation's full context in its own agy session, so no model call was made for this compaction. Plain-text digest of recent turns, for other models:"
+
+/**
+ * Local answer to an OpenCode compaction request: a plain-text digest of the most recent
+ * turns (newest kept first within `maxChars`). The last user message is OpenCode's
+ * compaction instruction, not conversation, and is left out.
+ */
+export function buildCompactionDigestText(prompt: LanguageModelV3Prompt, maxChars = 16_000): string {
+  const nonSystem = prompt.filter((m) => m.role !== "system")
+  let lastUserIdx = nonSystem.length - 1
+  while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") lastUserIdx--
+  const history = lastUserIdx >= 0 ? nonSystem.slice(0, lastUserIdx) : nonSystem
+  const lines: string[] = []
+  for (const msg of history) {
+    if (msg.role !== "user" && msg.role !== "assistant") continue
+    if (isLocalStatusMessage(msg as any)) continue
+    const text = extractHistoryText(msg)
+    if (!text) continue
+    lines.push(msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`)
+  }
+  const kept: string[] = []
+  let total = 0
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]
+    if (kept.length > 0 && total + line.length + 2 > maxChars) break
+    kept.unshift(line.length > maxChars ? `${line.slice(0, maxChars)}${HANDOFF_TRUNCATION_MARKER}` : line)
+    total += line.length + 2
+  }
+  return kept.length > 0
+    ? `${COMPACTION_DIGEST_HEADER}\n\n${kept.join("\n\n")}`
+    : COMPACTION_DIGEST_HEADER.replace(/ Plain-text digest.*$/, "")
+}
+
+/** Title for a title request answered locally: the first user message, shortened. */
+export function deriveTitleFromPrompt(prompt: LanguageModelV3Prompt): string {
+  for (const msg of prompt) {
+    if (msg.role !== "user") continue
+    const text = extractHistoryText(msg).replace(/\s+/g, " ").trim()
+    if (!text) continue
+    return text.length > 60 ? `${text.slice(0, 57)}...` : text
+  }
+  return "Antigravity session"
+}
+
 export const TEXT_ONLY_HANDOFF_HEADER =
   "Historical conversation context (plain text only; not a new request; native tool/reasoning state is not replayed):"
 

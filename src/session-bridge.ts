@@ -32,6 +32,8 @@ import {
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
   isSyntheticRestartAfterError,
+  buildCompactionDigestText,
+  deriveTitleFromPrompt,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { acquireConversationLock, LockHold } from "./conversation-lock.js"
@@ -46,6 +48,8 @@ import {
 
 /** OpenCode's built-in tool that asks the user questions. */
 const OPENCODE_QUESTION_TOOL = "question"
+/** Marks throwaway sessions created for OpenCode `generate` requests. */
+const EPHEMERAL_SESSION_MARK = "~agy-generate-"
 
 export type AcpMode = "auto" | "accept-edits" | "default" | "plan"
 
@@ -455,6 +459,7 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly profileId: string
+  private ephemeralCounter = 0
   private readonly runner: AcpRunnerConfig
   private readonly defaultCodeMode: boolean
   private readonly storageKeyPrefix: string
@@ -2545,13 +2550,20 @@ export class SessionBridgeManager {
   private createImmediateTextStream(
     text: string,
     rawFinish: string,
+    kind: "local" | "digest" = "local",
   ): ReadableStream<LanguageModelV3StreamPart> {
     // Local harness statuses (cooldown blocks, restarts, missing CLI), not
     // turns that ran through `agy acp`. Tagged with a localStatus marker so
     // hasUnseenNonAcpAssistantHistory skips them: they are neither a completed
     // ACP handoff checkpoint nor a foreign model turn.
+    // A compaction digest is this profile's own content (kept in handoffs), so it
+    // carries the normal marker instead.
     const id = "t_1"
-    const localMeta = { providerMetadata: { [this.profileId]: { localStatus: true } } } as const
+    const localMeta = {
+      providerMetadata: {
+        [this.profileId]: kind === "digest" ? { acp: true, compactionDigest: true } : { localStatus: true },
+      },
+    } as const
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] })
@@ -2573,6 +2585,42 @@ export class SessionBridgeManager {
           ...localMeta,
         })
         controller.close()
+      },
+    })
+  }
+
+  /** Runs `cleanup` once the wrapped stream ends, errors or is cancelled. */
+  private cleanupAfterStream(
+    stream: ReadableStream<LanguageModelV3StreamPart>,
+    cleanup: () => Promise<void> | void,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    let ran = false
+    const run = () => {
+      if (ran) return
+      ran = true
+      void Promise.resolve()
+        .then(cleanup)
+        .catch(() => {})
+    }
+    const reader = stream.getReader()
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      async pull(controller) {
+        try {
+          const { done, value } = await reader.read()
+          if (done) {
+            controller.close()
+            run()
+            return
+          }
+          controller.enqueue(value)
+        } catch (err) {
+          controller.error(err)
+          run()
+        }
+      },
+      cancel(reason) {
+        run()
+        return reader.cancel(reason)
       },
     })
   }
@@ -2627,6 +2675,36 @@ export class SessionBridgeManager {
         const hdrs = options.headers ?? {}
         const sessionID = String(hdrs["x-opencode-session-id"] ?? "__default__")
         const variant = String(hdrs["x-opencode-variant"] ?? "") || undefined
+        const requestKind = String(hdrs["x-opencode-request-kind"] ?? "") || "primary"
+
+        // OpenCode's own housekeeping requests never run inside (or interrupt) the
+        // thread's agy session.
+        if (requestKind === "compaction") {
+          // agy keeps the full context in its own session; a model call here would
+          // only re-read it. Answer with a digest other models can use after a handoff.
+          return {
+            stream: bridge.createImmediateTextStream(
+              buildCompactionDigestText(options.prompt),
+              "compaction_local",
+              "digest",
+            ),
+          }
+        }
+        if (requestKind === "title") {
+          return { stream: bridge.createImmediateTextStream(deriveTitleFromPrompt(options.prompt), "title_local") }
+        }
+        if (requestKind === "generate" && !sessionID.includes(EPHEMERAL_SESSION_MARK)) {
+          // One-off generation: a throwaway agy session (no OpenCode tools), deleted
+          // when its stream ends.
+          const tempId = `${sessionID}${EPHEMERAL_SESSION_MARK}${++bridge.ephemeralCounter}`
+          bridge.getOrCreateSession(tempId).codeModeEnabled = false
+          const res = await this.doStream({
+            ...options,
+            headers: { ...hdrs, "x-opencode-session-id": tempId },
+          })
+          return { ...res, stream: bridge.cleanupAfterStream(res.stream, () => bridge.deleteSession(tempId)) }
+        }
+
         const s = bridge.getOrCreateSession(sessionID)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
