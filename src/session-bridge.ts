@@ -165,6 +165,16 @@ interface ActiveTurn {
   readonly activeNativeTools: Map<string, string>
   /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
   nativeToolText?: Map<string, string>
+  /** agy invoke_subagent call ID -> display label ("Role (type)"). */
+  subagentLabels?: Map<string, string>
+  /** invoke_subagent calls whose inner conversation has not been seen yet, oldest first. */
+  unmatchedSubagents?: string[]
+  /** Inner subagent conversation ID (prefix of its tool call IDs) -> label. */
+  subagentPrefixes?: Map<string, string>
+  /** Inner subagent tool calls already announced. */
+  subagentInnerSeen?: Set<string>
+  /** Progress lines waiting for the current text/reasoning block to close. */
+  progressQueue?: string[]
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
@@ -2445,6 +2455,54 @@ export class SessionBridgeManager {
     turn.bufferedParts.push(part)
   }
 
+  /**
+   * Short progress line (agy subagent activity), emitted as its own reasoning block. While
+   * a text or reasoning block is streaming it waits, so replies are never split.
+   */
+  private emitProgress(turn: ActiveTurn, line: string): void {
+    ;(turn.progressQueue ??= []).push(line)
+    if (!turn.openTextId && !turn.openReasoningId) this.flushProgress(turn)
+  }
+
+  private flushProgress(turn: ActiveTurn): void {
+    const lines = turn.progressQueue
+    if (!lines || lines.length === 0) return
+    turn.progressQueue = []
+    const id = `p_${++turn.partSeq}`
+    const meta = { providerMetadata: { [this.profileId]: { acp: true } } }
+    this.emitPart(turn, { type: "reasoning-start", id, ...meta })
+    this.emitPart(turn, { type: "reasoning-delta", id, delta: `${lines.join("\n")}\n` })
+    this.emitPart(turn, { type: "reasoning-end", id, ...meta })
+  }
+
+  /** Tool calls made inside one of agy's subagents (IDs `<conversation>:<call>`): progress lines, not cards. */
+  private handleSubagentInnerCall(turn: ActiveTurn, update: AcpSessionUpdate, callId: string): void {
+    const prefix = callId.slice(0, callId.indexOf(":"))
+    let label = turn.subagentPrefixes?.get(prefix)
+    if (label === undefined) {
+      const invokeId = turn.unmatchedSubagents?.shift()
+      label = (invokeId && turn.subagentLabels?.get(invokeId)) || "subagent"
+      ;(turn.subagentPrefixes ??= new Map()).set(prefix, label)
+    }
+    const short = label.replace(/ \(.*\)$/, "")
+    const seen = (turn.subagentInnerSeen ??= new Set())
+    const name = String(update.name ?? update.kind ?? "tool")
+    const rawInput = update.rawInput ?? update.args ?? {}
+    const { toolName, input } = mapNativeTool(name, update.kind, rawInput)
+    if (!seen.has(callId)) {
+      seen.add(callId)
+      const args = (input ?? {}) as Record<string, unknown>
+      const pick = ["command", "filePath", "pattern", "path", "url", "query"].map((k) => args[k]).find((v) => typeof v === "string" && v.trim())
+      const summary = String(pick ?? update.title ?? "").replace(/\s+/g, " ").trim()
+      const clipped = summary.length > 160 ? `${summary.slice(0, 159)}…` : summary
+      this.emitProgress(turn, `[${short}] ${toolName.replace(/^acp_/, "")}${clipped ? `: ${clipped}` : ""}`)
+    }
+    const status = String(update.status ?? "")
+    if (status === "failed" || status === "error") {
+      this.emitProgress(turn, `[${short}] ${toolName.replace(/^acp_/, "")} failed`)
+    }
+  }
+
   private closeOpenBlocks(turn: ActiveTurn): void {
     if (turn.openReasoningId) {
       const id = turn.openReasoningId
@@ -2464,6 +2522,7 @@ export class SessionBridgeManager {
         providerMetadata: { [this.profileId]: { acp: true } },
       })
     }
+    this.flushProgress(turn)
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
@@ -2616,6 +2675,12 @@ export class SessionBridgeManager {
       const callId = String(update.toolCallId ?? "")
       if (!callId || turn.relayedUpdateIds.has(callId)) return
 
+      // Calls made inside one of agy's own subagents: progress lines, not top-level cards.
+      if (callId.includes(":") && !turn.activeNativeTools.has(callId)) {
+        this.handleSubagentInnerCall(turn, update, callId)
+        return
+      }
+
       const status = String(update.status ?? "")
       // OpenCode requires the result to use the name emitted on the call.
       let displayName = turn.activeNativeTools.get(callId)
@@ -2640,6 +2705,14 @@ export class SessionBridgeManager {
             : input,
         )
         ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
+        if (name === "invoke_subagent") {
+          const args = rawInput as Record<string, unknown>
+          const role = typeof args?.Role === "string" && args.Role.trim() ? args.Role.trim() : "subagent"
+          const type = typeof args?.TypeName === "string" && args.TypeName.trim() ? ` (${args.TypeName.trim()})` : ""
+          ;(turn.subagentLabels ??= new Map()).set(callId, `${role}${type}`)
+          ;(turn.unmatchedSubagents ??= []).push(callId)
+          this.emitProgress(turn, `▸ Subagent ${role}${type} started`)
+        }
         this.emitPart(turn, {
           type: "tool-input-start",
           id: nativeToolPartId(callId),
@@ -2668,6 +2741,13 @@ export class SessionBridgeManager {
 
       if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
         turn.activeNativeTools.delete(callId)
+        const subagentLabel = turn.subagentLabels?.get(callId)
+        if (subagentLabel !== undefined) {
+          turn.subagentLabels?.delete(callId)
+          const left = turn.unmatchedSubagents?.indexOf(callId) ?? -1
+          if (left >= 0) turn.unmatchedSubagents?.splice(left, 1)
+          this.emitProgress(turn, `${status === "completed" ? "✓" : "✗"} Subagent ${subagentLabel} ${status}`)
+        }
         const isError = status !== "completed"
         const resultPayload = extractToolContentText(update)
         this.emitPart(turn, {

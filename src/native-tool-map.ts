@@ -72,6 +72,15 @@ const toolMappings: readonly ToolMapping[] = [
     names: ["read_url_content", "search_web"], kind: "fetch", toolName: "webfetch",
     fields: { url: { aliases: ["Url", "url"], required: true } },
   },
+  {
+    // agy's own subagents. Not OpenCode's `subagent` card (that one expects a child session).
+    names: ["invoke_subagent"], toolName: "agy_subagent",
+    fields: {
+      description: { aliases: ["Role", "role", "description"] },
+      subagent_type: { aliases: ["TypeName", "typeName", "type"] },
+      prompt: { aliases: ["Prompt", "prompt"], required: true },
+    },
+  },
 ]
 
 const normalizeKey = (key: string) => key.replace(/_/g, "").toLowerCase()
