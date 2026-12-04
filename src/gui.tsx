@@ -27,6 +27,7 @@ import {
   type AcpMode,
   type AcpProfileInfo,
   type AcpQuotaBucket,
+  type AcpQuotaGroup,
   type AcpSessionState,
   type AcpUsageSummary,
 } from "./rpc.js"
@@ -114,6 +115,40 @@ function fmtResetLabel(resetTime: string | null, nowMs: number): string {
   const rel =
     days > 0 ? `${days}d ${hours}h` : hours > 0 ? `${hours}h ${mins}m` : `${mins}m`
   return `resets ${clock} (${rel})`
+}
+
+/** Quota pill icons: a circle that fills with usage, in 5% steps (drawn in currentColor, so the pill's tone colors it). */
+const QUOTA_STEP = 5
+function quotaCircleSvg(percent: number): string {
+  const outline = `<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>`
+  if (percent <= 0) return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}</svg>`
+  if (percent >= 100) {
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}<circle cx="8" cy="8" r="4.75" fill="currentColor"/></svg>`
+  }
+  // A wedge from 12 o'clock, clockwise: a circle of radius r stroked 2r wide, dashed to the fraction.
+  const r = 2.375
+  const circumference = 2 * Math.PI * r
+  const dash = ((percent / 100) * circumference).toFixed(3)
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}<circle cx="8" cy="8" r="${r}" fill="none" stroke="currentColor" stroke-width="${2 * r}" stroke-dasharray="${dash} ${circumference.toFixed(3)}" transform="rotate(-90 8 8)"/></svg>`
+}
+const QUOTA_ICONS: Readonly<Record<string, string>> = Object.fromEntries(
+  Array.from({ length: 100 / QUOTA_STEP + 1 }, (_, i) => [`quota${i * QUOTA_STEP}`, quotaCircleSvg(i * QUOTA_STEP)]),
+)
+
+/** Percent used of a bucket, rounded up (0.27 remaining -> 73% used). */
+function bucketUsedPercent(b: AcpQuotaBucket): number {
+  return Math.max(0, Math.min(100, Math.ceil((1 - b.remainingFraction) * 100 - 1e-9)))
+}
+
+/**
+ * The quota group that the composer's model draws from: Gemini/Orchestrator models use the
+ * Gemini group, Claude/GPT models theirs (agy lists each group's models in its description).
+ */
+function quotaGroupForModel(groups: readonly AcpQuotaGroup[], modelID: string | undefined): AcpQuotaGroup | undefined {
+  const id = (modelID ?? "").toLowerCase()
+  const pool = id.includes("claude") || id.includes("gpt") ? /claude|gpt/i : id.includes("gemini") || id.includes("orchestrator") ? /gemini|orchestrator/i : null
+  if (!pool) return undefined
+  return groups.find((g) => pool.test(g.name)) ?? groups.find((g) => pool.test(g.description))
 }
 
 function quotaBarTone(fraction: number): "ok" | "warn" | "low" {
@@ -723,6 +758,7 @@ interface AcpRpcClient {
 }
 
 export default Plugin.define({
+  icons: QUOTA_ICONS,
   setup(ctx) {
     ctx.add(Style, css)
 
@@ -866,6 +902,39 @@ export default Plugin.define({
         if (fetchStatePromises.get(key) === p) fetchStatePromises.delete(key)
       })
       return p
+    }
+
+    /** Quota per profile for the pill's circle (agy `/usage`, cached 60s by the server). */
+    const pillUsageSignals = new Map<string, [Accessor<AcpUsageSummary | undefined>, Setter<AcpUsageSummary | undefined>]>()
+    const pillUsageInFlight = new Set<string>()
+    const pillUsageRequested = new Set<string>()
+    const pillLastBusy = new Map<string, boolean>()
+    const getPillUsageSignal = (profileId: string) => {
+      let entry = pillUsageSignals.get(profileId)
+      if (!entry) {
+        entry = createSignal<AcpUsageSummary | undefined>(undefined)
+        pillUsageSignals.set(profileId, entry)
+      }
+      return entry
+    }
+    const setPillUsage = (profileId: string, summary: AcpUsageSummary) => {
+      if (summary.error || summary.groups.length === 0) return
+      const [read, set] = getPillUsageSignal(profileId)
+      if (!read() || summary.fetchedAt >= read()!.fetchedAt) set(summary)
+    }
+    /** Not forced: the server's 60s cache means at most one `agy /usage` run a minute. */
+    const refreshPillUsage = (profileId: string, directory?: string) => {
+      if (pillUsageInFlight.has(profileId) || ctx.signal.aborted) return
+      pillUsageInFlight.add(profileId)
+      queueMicrotask(() => {
+        void getRpc()
+          .getUsage({ force: false, profileId }, buildOpts(directory))
+          .then((res: AcpUsageSummary) => {
+            if (!ctx.signal.aborted) setPillUsage(profileId, res)
+          })
+          .catch(() => {})
+          .finally(() => pillUsageInFlight.delete(profileId))
+      })
     }
 
     const scheduleInitialFetch = (sessionID: string, profileId: string, directory?: string) => {
@@ -1332,6 +1401,7 @@ export default Plugin.define({
           )
           if (!ctx.signal.aborted) {
             setUsage(res)
+            setPillUsage(profileId(), res)
             setNow(Date.now())
           }
         } catch (err) {
@@ -1759,12 +1829,34 @@ export default Plugin.define({
 
         const profileName =
           profiles().find((p) => p.id === profileId)?.name ?? "Antigravity ACP"
+        const baseTitle = `${profileName} — ${status}`
 
+        // Quota: load once, then again after each finished turn (cached 60s server-side).
+        const busy = Boolean(state?.busy)
+        const wasBusy = pillLastBusy.get(key)
+        pillLastBusy.set(key, busy)
+        if (!pillUsageRequested.has(profileId) || (wasBusy && !busy)) {
+          pillUsageRequested.add(profileId)
+          untrack(() => refreshPillUsage(profileId, directory))
+        }
+
+        // Quota circle: the composer model's quota group, its most-used limit; yellow from 75%,
+        // red from 90%, and the percent in the label from 75% ("82% · Auto").
+        const [readUsage] = untrack(() => getPillUsageSignal(profileId))
+        const usage = readUsage()
+        const group = usage ? quotaGroupForModel(usage.groups, model?.modelID) : undefined
+        const buckets = group ? group.buckets : (usage?.groups ?? []).flatMap((g) => g.buckets)
+        if (buckets.length === 0) {
+          return { icon: "brain", label, title: baseTitle, tone }
+        }
+        const percent = Math.max(...buckets.map(bucketUsedPercent))
+        const step = Math.min(100, Math.max(0, Math.round(percent / QUOTA_STEP) * QUOTA_STEP))
+        const quotaTone: ComposerPillTone | undefined = percent >= 90 ? "danger" : percent >= 75 ? "warning" : undefined
         return {
-          icon: "brain",
-          label,
-          title: `${profileName} — ${status}`,
-          tone,
+          icon: (ctx.icons as Readonly<Record<string, NonNullable<ComposerPillView["icon"]>>>)[`quota${step}`] ?? "brain",
+          label: percent >= 75 ? `${percent}% · ${label}` : label,
+          title: `${baseTitle}${group ? ` (${group.name})` : ""}`,
+          tone: quotaTone ?? tone,
         }
       },
       menu: (input) => AcpControlsPopover(input),
