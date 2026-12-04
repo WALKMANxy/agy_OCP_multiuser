@@ -400,7 +400,7 @@ describe("McpRelayServer", () => {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
-        Authorization: `Bearer ${relay.token}`,
+        Authorization: relay.authHeaders("s1")[0].value,
       },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
     })
@@ -440,6 +440,12 @@ describe("SessionBridgeManager native ACP tool results", () => {
     const lm = bridge.createLanguageModel("gemini-4-neon")
     const headers = { "x-opencode-session-id": "relay-test" }
     const user = { role: "user", content: [{ type: "text", text: "Run tools" }] }
+    // The context hook advertises `execute` to this session (relay calls must match it).
+    bridge.updateContextSnapshot("relay-test", {
+      systemText: "",
+      agent: "build",
+      tools: { execute: { description: "Run JS", input: { type: "object", properties: {} } } },
+    })
     const firstStream = (await lm.doStream({ prompt: [user], headers } as any)).stream
     const session = (bridge as any).sessions.get("relay-test")
     const turn = session.activeTurn

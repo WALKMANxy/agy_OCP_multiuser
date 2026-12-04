@@ -351,6 +351,16 @@ export function listWslDistros(platform: NodeJS.Platform = process.platform): Pr
   })
 }
 
+/** This machine's own IPv4 addresses (used to validate the WSL relay bind address). */
+export function localIpv4Addresses(): readonly string[] {
+  const out: string[] = []
+  for (const list of Object.values(os.networkInterfaces())) {
+    for (const addr of list ?? []) {
+      if (addr.family === "IPv4") out.push(addr.address)
+    }
+  }
+  return out
+}
 /**
  * Windows-side address of the WSL virtual network, as seen from inside `distro` (its default
  * gateway). In NAT networking mode, WSL reaches Windows services only through this address;

@@ -41,7 +41,8 @@ import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "
 import { acquireConversationLock, LockHold } from "./conversation-lock.js"
 import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
-import { probeWslTcp, resolveWslHostAddress, type AcpRunnerConfig } from "./profiles.js"
+import { localIpv4Addresses, probeWslTcp, resolveWslHostAddress, type AcpRunnerConfig } from "./profiles.js"
+import { isIPv4 } from "node:net"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -175,6 +176,8 @@ interface BridgeSession {
   cwd: string
   mode: AcpMode
   codeModeEnabled: boolean
+  /** Why Code Mode was switched off automatically (shown as the session's error). */
+  codeModeFallbackReason?: string
   acpSessionId?: string
   proc?: AcpProcess
   lastModelId?: string
@@ -421,11 +424,13 @@ function buildDescriptors(
  * Pure ACP is a constant; Code Mode fingerprints the live snapshot so a
  * warmed empty-list session or a mid-session tool change is detectable.
  */
-function acpToolsSignatureFor(s: BridgeSession): string {
+function acpToolsSignatureFor(s: BridgeSession, relayEndpoint = ""): string {
   if (!s.codeModeEnabled) return "pure"
   const snap = s.contextSnapshot
   if (!snap) return "code:__missing__"
-  return `code:${snap.toolSignature}`
+  // The relay endpoint is part of the signature: if the relay moves (WSL network change),
+  // agy sessions configured with the old URL are refreshed.
+  return `code:${snap.toolSignature}@${relayEndpoint}`
 }
 
 function extractToolContentText(update: AcpSessionUpdate): unknown {
@@ -472,9 +477,10 @@ export class SessionBridgeManager {
   private readonly wslNetwork: {
     readonly resolveHost: (distro: string) => Promise<string | null>
     readonly probe: (distro: string, host: string, port: number) => Promise<boolean>
+    readonly localAddresses: () => readonly string[]
   }
   /** Cached result of the WSL relay reachability check (see ensureWslRelayReachable). */
-  private wslRelayCheck?: { readonly ok: boolean; readonly reason?: string; readonly at: number; readonly port: number }
+  private wslRelayCheck?: { readonly ok: boolean; readonly reason?: string; readonly at: number; readonly endpoint: string }
   private wslRelayCheckInFlight?: Promise<{ readonly ok: boolean; readonly reason?: string }>
   /** Foreign compaction checkpoints already handed off successfully, per OpenCode session. */
   private readonly handledCheckpoints = new Map<string, Set<string>>()
@@ -501,10 +507,15 @@ export class SessionBridgeManager {
       readonly wslNetwork?: {
         readonly resolveHost: (distro: string) => Promise<string | null>
         readonly probe: (distro: string, host: string, port: number) => Promise<boolean>
+        readonly localAddresses?: () => readonly string[]
       }
     },
   ) {
-    this.wslNetwork = options?.wslNetwork ?? { resolveHost: resolveWslHostAddress, probe: probeWslTcp }
+    this.wslNetwork = {
+      resolveHost: options?.wslNetwork?.resolveHost ?? resolveWslHostAddress,
+      probe: options?.wslNetwork?.probe ?? probeWslTcp,
+      localAddresses: options?.wslNetwork?.localAddresses ?? localIpv4Addresses,
+    }
     this.profileId = options?.profileId || ACP_PROVIDER_ID
     this.runner = options?.runner ?? { type: "native" }
     // Code Mode (OpenCode tools, including real OpenCode subagents) is on for every runner.
@@ -574,59 +585,104 @@ export class SessionBridgeManager {
 
   /**
    * Starts the OpenCode tool relay on the interface agy can reach: loopback for native
-   * runners; for WSL runners (NAT networking) the Windows-side address of the WSL network,
-   * because Windows loopback is not reachable from inside WSL.
+   * runners. For WSL runners, the Windows address of the WSL network (the distro's default
+   * gateway, NAT networking), accepted only if it is one of this machine's own IPv4
+   * addresses; otherwise (e.g. mirrored networking, where the gateway is the LAN router)
+   * loopback, which mirrored mode shares with WSL. Re-binds if the address changed.
    */
   private async startRelay(): Promise<void> {
     if (this.runner.type !== "wsl") {
       await this.mcpRelay.start()
       return
     }
-    if (this.mcpRelay.boundPort > 0) return
-    const host = await this.wslNetwork.resolveHost(this.runner.distro)
-    if (!host) throw new Error(`could not determine the Windows address of WSL distro "${this.runner.distro}"`)
+    const host = await this.wslRelayHost()
+    if (this.disposed) throw new PluginDisposedError()
+    if (this.mcpRelay.boundPort > 0) {
+      if (this.mcpRelay.boundHost === host) return
+      // The WSL network changed (e.g. after `wsl --shutdown`): move the relay.
+      await this.mcpRelay.stop()
+      if (this.disposed) throw new PluginDisposedError()
+    }
     await this.mcpRelay.start(host)
+    if (this.disposed) {
+      await this.mcpRelay.stop()
+      throw new PluginDisposedError()
+    }
+  }
+
+  private async wslRelayHost(): Promise<string> {
+    if (this.runner.type !== "wsl") return "127.0.0.1"
+    const gateway = await this.wslNetwork.resolveHost(this.runner.distro)
+    if (gateway && isIPv4(gateway) && gateway !== "0.0.0.0" && this.wslNetwork.localAddresses().includes(gateway)) {
+      return gateway
+    }
+    return "127.0.0.1"
+  }
+
+  /** Relay endpoint agy sessions were configured with ("" while stopped). */
+  private relayEndpoint(): string {
+    return this.mcpRelay.boundPort > 0 ? `${this.mcpRelay.boundHost}:${this.mcpRelay.boundPort}` : ""
   }
 
   /**
-   * For WSL runners: starts the relay and checks from inside the distro that it is
-   * reachable (Windows Firewall can block it). Success is cached for 10 minutes per relay
-   * port, failure for 1 minute. Native runners always pass.
+   * For WSL runners: starts (or moves) the relay and checks from inside the distro that it
+   * is reachable (Windows Firewall can block it). Success is cached for 10 minutes per
+   * endpoint, failure for 1 minute; an unreachable listener is closed. Native runners
+   * always pass.
    */
   async ensureWslRelayReachable(): Promise<{ readonly ok: boolean; readonly reason?: string }> {
     if (this.runner.type !== "wsl") return { ok: true }
     const distro = this.runner.distro
     const cached = this.wslRelayCheck
     const now = Date.now()
-    if (
-      cached &&
-      cached.port === this.mcpRelay.boundPort &&
-      now - cached.at < (cached.ok ? 10 * 60_000 : 60_000)
-    ) {
-      return cached
+    if (cached && now - cached.at < (cached.ok ? 10 * 60_000 : 60_000)) {
+      if (!cached.ok || cached.endpoint === this.relayEndpoint()) return cached
     }
     if (this.wslRelayCheckInFlight) return this.wslRelayCheckInFlight
     this.wslRelayCheckInFlight = (async () => {
       let result: { ok: boolean; reason?: string }
       try {
         await this.startRelay()
-        const url = new URL(this.mcpRelay.urlForSession("probe"))
-        const reachable = await this.wslNetwork.probe(distro, url.hostname, Number(url.port))
+        const host = this.mcpRelay.boundHost
+        const port = this.mcpRelay.boundPort
+        const reachable = await this.wslNetwork.probe(distro, host, port)
+        if (this.disposed) throw new PluginDisposedError()
         result = reachable
           ? { ok: true }
           : {
               ok: false,
-              reason: `OpenCode's tool relay at ${url.hostname}:${url.port} is not reachable from WSL (allow OpenCode in Windows Firewall for the WSL network)`,
+              reason: `OpenCode's tool relay at ${host}:${port} is not reachable from WSL (allow OpenCode in Windows Firewall for the WSL network)`,
             }
+        if (!reachable) await this.mcpRelay.stop()
       } catch (err) {
         result = { ok: false, reason: err instanceof Error ? err.message : String(err) }
       }
-      this.wslRelayCheck = { ...result, at: Date.now(), port: this.mcpRelay.boundPort }
+      this.wslRelayCheck = { ...result, at: Date.now(), endpoint: this.relayEndpoint() }
       return result
     })().finally(() => {
       this.wslRelayCheckInFlight = undefined
     })
     return this.wslRelayCheckInFlight
+  }
+
+  /** Switches a session to Pure ACP after a failed relay check, keeping the reason visible. */
+  private applyCodeModeFallback(s: BridgeSession, reason: string): void {
+    s.codeModeEnabled = false
+    s.codeModeFallbackReason = `Code Mode is off for this session: ${reason}.`
+    if (s.contextSnapshot) {
+      s.contextSnapshot = { ...s.contextSnapshot, mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
+    }
+    this.mcpRelay.revokeSession(s.sessionID)
+    console.warn(`[${this.profileId}:${s.sessionID}] ${s.codeModeFallbackReason}`)
+    this.notifyChanged(s.sessionID)
+  }
+
+  /** Runs the WSL relay check for a session about to start, falling back to Pure ACP. */
+  private async prepareCodeMode(s: BridgeSession): Promise<void> {
+    if (this.runner.type !== "wsl" || !s.codeModeEnabled) return
+    const relay = await this.ensureWslRelayReachable()
+    // Respect a mode change made while the check was running.
+    if (!relay.ok && s.codeModeEnabled) this.applyCodeModeFallback(s, relay.reason ?? "relay unavailable")
   }
 
   getModels(): readonly AcpDiscoveredModel[] {
@@ -917,7 +973,8 @@ export class SessionBridgeManager {
         // down (the foreground turn re-warms on demand) instead of eagerly
         // reinstalling behind the reset. markFreshHandoff arms the text-handoff
         // restore in case resume fails and the fresh session owns no history.
-        void this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true })
+        void this.prepareCodeMode(s)
+          .then(() => this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true }))
           .then(() => this.trackWarmedIdle(sessionID))
           .catch(() => {})
       }
@@ -1051,7 +1108,7 @@ export class SessionBridgeManager {
       busy: Boolean(s?.activeTurn),
       modelCount: this.catalog.length,
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
-      lastError: s?.lastError ?? null,
+      lastError: s?.lastError ?? s?.codeModeFallbackReason ?? null,
       cooldownUntil: this.activeCooldownForSession(s)?.until ?? null,
     }
   }
@@ -1074,6 +1131,9 @@ export class SessionBridgeManager {
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.codeModeEnabled = codeModeEnabled
+    s.codeModeFallbackReason = undefined
+    if (codeModeEnabled) this.wslRelayCheck = undefined
+    else this.mcpRelay.revokeSession(sessionID)
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
         ? buildDescriptors(s.contextSnapshot.tools, false, this.profileId)
@@ -1112,6 +1172,8 @@ export class SessionBridgeManager {
   }
 
   async resetSession(sessionID: string): Promise<SessionPublicState> {
+    // The replaced agy session must not keep calling OpenCode tools with its token.
+    this.mcpRelay.revokeSession(sessionID)
     const s = this.sessions.get(sessionID)
     if (s) {
       let claim = s.hold?.ref()
@@ -1577,7 +1639,7 @@ export class SessionBridgeManager {
         // (warmed empty list, or mid-session tool/agent change), refresh the
         // ACP session on the SAME proc (no extra spawn) with the correct tools.
         // freshSession=true arms the plain-text handoff so history is preserved.
-        if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s)) {
+        if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, this.relayEndpoint())) {
           const proc = s.proc
           const staleId = s.acpSessionId
           try {
@@ -1595,7 +1657,7 @@ export class SessionBridgeManager {
                   type: "http" as const,
                   name: "oc",
                   url: relayUrl,
-                  headers: this.mcpRelay.authHeaders(),
+                  headers: this.mcpRelay.authHeaders(s.sessionID),
                 },
               ]
             : []
@@ -1607,7 +1669,7 @@ export class SessionBridgeManager {
             if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
             s.acpSessionId = String(res.sessionId)
             s.pendingPreambleSessionId = s.acpSessionId
-            s.acpToolsSignature = acpToolsSignatureFor(s)
+            s.acpToolsSignature = acpToolsSignatureFor(s, this.relayEndpoint())
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
@@ -1766,7 +1828,7 @@ export class SessionBridgeManager {
                 type: "http" as const,
                 name: "oc",
                 url: relayUrl,
-                headers: this.mcpRelay.authHeaders(),
+                headers: this.mcpRelay.authHeaders(s.sessionID),
               },
             ]
           : []
@@ -1818,7 +1880,7 @@ export class SessionBridgeManager {
         s.acpSessionId = String(res.sessionId)
         s.pendingPreambleSessionId =
           freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
-        s.acpToolsSignature = acpToolsSignatureFor(s)
+        s.acpToolsSignature = acpToolsSignatureFor(s, this.relayEndpoint())
         s.lastError = null
         // A warm-driven fresh *replacement* (a stored id existed but resume
         // failed) owns no server-side history: arm the text-handoff restore
@@ -2148,6 +2210,13 @@ export class SessionBridgeManager {
     if (!s || !turn || turn.promptSettled) {
       return {
         content: [{ type: "text", text: "No active Antigravity turn to execute OpenCode tool." }],
+        isError: true,
+      }
+    }
+    // Only tools this session advertised, and only while it is in Code Mode.
+    if (!s.codeModeEnabled || !s.contextSnapshot?.mcpSafeToOriginal.has(mcpToolName)) {
+      return {
+        content: [{ type: "text", text: `OpenCode tool "${mcpToolName}" is not available in this session.` }],
         isError: true,
       }
     }
@@ -3028,16 +3097,7 @@ export class SessionBridgeManager {
         }
         let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
         try {
-          if (s.codeModeEnabled && !s.activeTurn) {
-            const relay = await bridge.ensureWslRelayReachable()
-            if (!relay.ok) {
-              // Fall back to Pure ACP for this session instead of failing the turn.
-              s.codeModeEnabled = false
-              s.lastError = `Code Mode is off for this session: ${relay.reason}.`
-              console.warn(`[${bridge.profileId}:${sessionID}] ${s.lastError}`)
-              bridge.notifyChanged(sessionID)
-            }
-          }
+          if (!s.activeTurn) await bridge.prepareCodeMode(s)
           if (needsHandoff) await bridge.softResetForHandoff(sessionID)
           ensured = await bridge.ensureAcpSession(s)
         } catch (err) {

@@ -38,8 +38,18 @@ export function normalizeMcpInputSchema(schema: any): Record<string, any> {
   return copy
 }
 
+/** Largest JSON-RPC request body the relay accepts (tool arguments can carry file contents). */
+export const MAX_RELAY_BODY_BYTES = 8 * 1024 * 1024
+
+function tokensMatch(given: string, expected: string): boolean {
+  const a = Buffer.from(given, "utf8")
+  const b = Buffer.from(expected, "utf8")
+  return a.length === b.length && crypto.timingSafeEqual(a, b)
+}
+
 export class McpRelayServer {
-  readonly token: string
+  /** Per-session bearer tokens: a token only works for its own session and is revocable. */
+  private readonly tokens = new Map<string, string>()
   private server?: http.Server
   private port = 0
   private started = false
@@ -48,8 +58,25 @@ export class McpRelayServer {
   /** Interface the relay listens on (loopback, or the WSL adapter's address for WSL runners). */
   private host = "127.0.0.1"
 
-  constructor(private readonly handlers: McpRelayHandlers) {
-    this.token = crypto.randomBytes(24).toString("hex")
+  constructor(private readonly handlers: McpRelayHandlers) {}
+
+  /** Bound host while started (the interface the relay listens on). */
+  get boundHost(): string {
+    return this.host
+  }
+
+  /** Invalidates a session's token (session reset, deleted, or no longer in Code Mode). */
+  revokeSession(sessionID: string): void {
+    this.tokens.delete(sessionID)
+  }
+
+  private tokenFor(sessionID: string): string {
+    let token = this.tokens.get(sessionID)
+    if (!token) {
+      token = crypto.randomBytes(24).toString("hex")
+      this.tokens.set(sessionID, token)
+    }
+    return token
   }
 
   /** Bound port while started, else 0. */
@@ -70,6 +97,11 @@ export class McpRelayServer {
     const server = http.createServer((req, res) => {
       void this.handleHttp(req, res)
     })
+    // Bound slow or abusive clients: headers and the request body must arrive promptly
+    // (the response to a tool call may still take as long as the tool runs).
+    server.headersTimeout = 15_000
+    server.requestTimeout = 60_000
+    server.maxConnections = 64
     this.server = server
 
     this.startPromise = new Promise<void>((resolve, reject) => {
@@ -150,8 +182,8 @@ export class McpRelayServer {
     return `http://${this.host}:${this.port}/mcp/${encodeURIComponent(sessionID)}`
   }
 
-  authHeaders(): ReadonlyArray<{ readonly name: string; readonly value: string }> {
-    return [{ name: "Authorization", value: `Bearer ${this.token}` }]
+  authHeaders(sessionID: string): ReadonlyArray<{ readonly name: string; readonly value: string }> {
+    return [{ name: "Authorization", value: `Bearer ${this.tokenFor(sessionID)}` }]
   }
 
   async stop(): Promise<void> {
@@ -188,22 +220,30 @@ export class McpRelayServer {
 
   private async handleHttp(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     try {
-      const auth = req.headers["authorization"]
-      if (auth !== `Bearer ${this.token}`) {
-        res.writeHead(401, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ error: "Unauthorized" }))
+      // Only requests addressed to the bound endpoint (no DNS-rebinding style Host values).
+      const hostHeader = String(req.headers["host"] ?? "")
+      const allowedHosts = new Set([`${this.host}:${this.port}`])
+      if (this.host === "127.0.0.1") allowedHosts.add(`localhost:${this.port}`)
+      if (!allowedHosts.has(hostHeader)) {
+        res.writeHead(421, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Misdirected request" }))
         return
       }
 
       const rawUrl = req.url ?? "/"
       const pathname = new URL(rawUrl, "http://127.0.0.1").pathname
       const match = /^\/mcp\/([^/]+)$/.exec(pathname)
-      if (!match) {
-        res.writeHead(404, { "Content-Type": "application/json" })
-        res.end(JSON.stringify({ error: "Not found" }))
+      let sessionID = ""
+      try {
+        sessionID = match ? decodeURIComponent(match[1]) : ""
+      } catch {}
+      const expected = sessionID ? this.tokens.get(sessionID) : undefined
+      const auth = String(req.headers["authorization"] ?? "")
+      if (!expected || !tokensMatch(auth, `Bearer ${expected}`)) {
+        res.writeHead(401, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Unauthorized" }))
         return
       }
-      const sessionID = decodeURIComponent(match[1])
 
       if (req.method === "DELETE" || req.method === "GET") {
         // Session teardown / unsupported SSE GET -> 200/405 clean response
@@ -218,9 +258,25 @@ export class McpRelayServer {
         return
       }
 
+      const declared = Number(req.headers["content-length"] ?? 0)
+      if (declared > MAX_RELAY_BODY_BYTES) {
+        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" })
+        res.end(JSON.stringify({ error: "Request body too large" }))
+        req.destroy()
+        return
+      }
       const chunks: Buffer[] = []
+      let received = 0
       for await (const chunk of req) {
-        chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk
+        received += buf.byteLength
+        if (received > MAX_RELAY_BODY_BYTES) {
+          res.writeHead(413, { "Content-Type": "application/json", Connection: "close" })
+          res.end(JSON.stringify({ error: "Request body too large" }))
+          req.destroy()
+          return
+        }
+        chunks.push(buf)
       }
       const rawBody = Buffer.concat(chunks).toString("utf8")
       let msg: any
