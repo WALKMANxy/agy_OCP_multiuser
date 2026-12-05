@@ -1,0 +1,24 @@
+# Changelog
+
+## Unreleased (0.2.0)
+
+### Added
+- **WSL Code Mode without a firewall rule:** WSL profiles reach OpenCode's tool relay through a small PowerShell stdio bridge started via WSL interop. Code Mode is on by default for WSL profiles.
+- **Approvals through OpenCode:** `antigravity.*` actions ask by default (inserted right after an agent's catch-all allow, so your own rules still win), "Always" is saved for the exact command or path, and each request has its own source.
+- **Quota UI:** a circle on the Antigravity pill fills with usage (yellow from 75%, red from 90%, with the percent shown), refreshed from agy after every turn and following the composer model's quota group; the popover shows "% used" bars per profile.
+- OpenCode compaction, title and generate requests are handled; agy's real context size is reported and agy compacts at 500k.
+- agy's own subagents show as cards and progress lines; text attachments are embedded and other files passed by path (PDF input declared).
+
+### Security
+- Permission requests are cancelled, never auto-approved, when no handler is wired.
+- Modes fail closed: a turn is refused if a more restrictive mode (Plan, or Ask/Accept edits after Auto) can't be applied, and the applied mode is tracked across every await; no extra mode calls when nothing changed.
+- Authentication defaults to your Google sign-in; `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are only used when `ANTIGRAVITY_ACP_AUTH_METHOD` selects an API-key method.
+- Relay: requests with an `Origin` header are rejected; a session's token is revoked on reset, handoff, idle eviction, proc exit, every intentional teardown and relay stop.
+- Attachments go to a private per-user store (hashed session folders, exclusive 0600 files) and are deleted with the session.
+- The profile registry is written through a unique owner-only temp file; WSL distro names are validated before reaching `wsl.exe` or the setup hint.
+- Error text shown in the UI, stored, or sent to the model masks tokens, keys, JWTs, emails and your home path.
+
+### Fixed
+- Compaction checkpoints are decided per request and only count real turns; failed handoffs are retried.
+- Generate requests run in the parent's directory, read-only, with cleanup on setup failure.
+- Several WSL relay refresh races (superseded refreshes no longer tear down newer sessions).
