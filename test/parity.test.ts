@@ -328,3 +328,29 @@ test("a reordered tool map (or schema keys) leaves the descriptor signature unch
   expect((bridge as any).sessions.get(sid).contextSnapshot.toolSignature).toBe(first)
   await bridge.disposeAll()
 })
+
+test("setting Code Mode to the value it already has does nothing", async () => {
+  const agy = makeFakeAgy()
+  const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    createProc: agy.createProc,
+  })
+  const sid = "ses-idem"
+  bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: { t: { description: "", input: {} } } })
+  await turn(bridge, "gemini-4-neon", sid, [user("hi")])
+  const before = agy.calls.length
+  const s = (bridge as any).sessions.get(sid)
+  const generation = s.codeModeGeneration
+  const token = (bridge as any).mcpRelay.tokens.get(sid)
+  await bridge.setCodeMode(sid, true)
+  await bridge.setCodeMode(sid, true)
+  expect(agy.calls.length).toBe(before)
+  expect(s.codeModeGeneration).toBe(generation)
+  expect((bridge as any).mcpRelay.tokens.get(sid)).toBe(token)
+  expect(bridge.getState(sid).acpSessionId).toBe("acp-1")
+  // A real change still takes dev's reset path.
+  await bridge.setCodeMode(sid, false)
+  expect(bridge.getState(sid).acpSessionId).toBeNull()
+  expect(agy.count("dispose")).toBe(1)
+  await bridge.disposeAll()
+})

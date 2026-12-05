@@ -1406,6 +1406,9 @@ describe("History sanitizer & cross-model context handoff", () => {
     })
     const s = (bridge as any).getOrCreateSession("race-sess")
     expect(s.startGeneration).toBe(0)
+    // Code Mode starts on: switch it off first so the flip below is a real change.
+    await bridge.setCodeMode("race-sess", false)
+    const base = s.startGeneration
 
     // Kick off a startup with Code Mode off; it parks at initialize.
     const startP = (bridge as any).ensureAcpSession(s)
@@ -1414,7 +1417,7 @@ describe("History sanitizer & cross-model context handoff", () => {
 
     // Flip the mode mid-startup: reset invalidates the in-flight start...
     const modeP = bridge.setCodeMode("race-sess", true)
-    expect((bridge as any).getOrCreateSession("race-sess").startGeneration).toBe(1)
+    expect((bridge as any).getOrCreateSession("race-sess").startGeneration).toBe(base + 1)
     // ...then let the stale start proceed; it must dispose itself, not install.
     openFirstInitialize()
     await modeP

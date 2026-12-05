@@ -1293,6 +1293,8 @@ export class SessionBridgeManager {
 
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
+    // Setting the value it already has changes nothing: no reset, no rebuild.
+    if (s.codeModeEnabled === codeModeEnabled) return this.getState(sessionID)
     s.codeModeEnabled = codeModeEnabled
     s.codeModeFallbackReason = undefined
     s.codeModeGeneration = (s.codeModeGeneration ?? 0) + 1
