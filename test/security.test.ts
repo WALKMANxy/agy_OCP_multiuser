@@ -732,28 +732,6 @@ describe("pre-prompt mode window", () => {
     await bridge.disposeAll()
   })
 
-  test("a failed switch to Plan during the deferred storage write still refuses the turn", async () => {
-    let releaseSet: (() => void) | undefined
-    const { bridge, calls, hooks } = makeBridge({
-      setMode: (_sid: string, mode: string) => {
-        calls.setMode.push(mode)
-        return mode === "plan" ? Promise.reject(new Error("plan refused")) : Promise.resolve()
-      },
-    })
-    await runTurn(bridge, "ses-store")
-    ;(bridge as any).sessions.get("ses-store").pendingFreshHandoff = true
-    hooks.beforeSet = () => new Promise<void>((r) => (releaseSet = r))
-    const turn = runTurn(bridge, "ses-store")
-    await waitFor(() => !!releaseSet)
-    hooks.beforeSet = undefined
-    await bridge.setMode("ses-store", "plan")
-    releaseSet!()
-    const parts = await turn
-    expect(calls.prompts.length).toBe(1)
-    expect(textOf(parts)).toContain("Plan (read-only)")
-    await bridge.disposeAll()
-  })
-
   test("a mode switch that fails in the stale-install retry is reported, not thrown", async () => {
     let n = 0
     const { bridge, calls } = makeBridge({

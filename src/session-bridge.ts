@@ -526,7 +526,7 @@ function buildDescriptors(
  * Signature of the MCP tool set that `agy acp` actually sees for a session
  * (`tools/list` is fetched once at session/new and cached per acpSessionId).
  * Pure ACP is a constant; Code Mode fingerprints the live snapshot so a
- * warmed empty-list session or a mid-session tool change is detectable.
+ * mid-session tool change is detectable.
  */
 function acpToolsSignatureFor(s: BridgeSession, relayEndpoint = ""): string {
   if (!s.codeModeEnabled) return "pure"
@@ -1835,7 +1835,7 @@ export class SessionBridgeManager {
       if (s.proc && !s.proc.isClosed && s.acpSessionId) {
         // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
         // now serves a different tool set than the session was created with
-        // (warmed empty list, or mid-session tool/agent change), refresh the
+        // (a mid-session tool/agent change), refresh the
         // ACP session on the SAME proc (no extra spawn) with the correct tools.
         // freshSession=true arms the plain-text handoff so history is preserved.
         if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, this.relayEndpoint())) {
@@ -3493,18 +3493,13 @@ export class SessionBridgeManager {
         // session/new owns no history — hand off prior turns as plain text so the
         // earlier conversation isn't silently lost. Brand-new conversations (a
         // single user turn, nothing prior) stay on the raw thin prompt.
-        // pendingFreshHandoff covers the warm path: the fresh install happened
-        // in an earlier call, so this turn consumes the flag to restore history.
+        // pendingFreshHandoff covers a fresh install from an earlier, cancelled setup:
+        // this turn consumes the flag to restore history.
         const nonSystemTurnCount = options.prompt.filter((m) => m.role !== "system").length
         const hadPendingFresh = s.pendingFreshHandoff === true
         // A cancelled setup can leave a fresh session installed without its
         // first prompt. On retry pendingFreshHandoff still triggers the handoff.
         const hadFreshStart = freshSession || hadPendingFresh
-        if (hadPendingFresh && !freshSession) {
-          // Warm-installed fresh session deferred its storage write: persist
-          // on its first real turn.
-          await bridge.runStorageSet(sessionID, acpSessionId)
-        }
 
         // The mode agy runs in must match the session's before prompting. A switch that failed
         // or raced (setMode RPC, warm session) leaves lastModeApplied unset: retry, also when
