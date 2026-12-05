@@ -365,60 +365,52 @@ function buildUsage(
 ): LanguageModelV3Usage {
   const r = raw as (NonNullable<AcpPromptResult["usage"]> & Record<string, unknown>) | undefined
   const asNum = (v: unknown): number | undefined =>
-    typeof v === "number" && Number.isFinite(v) ? v : undefined
+    typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined
   const rawInput = asNum(r?.inputTokens) ?? asNum(r?.input_tokens)
   const rawOutput = asNum(r?.outputTokens) ?? asNum(r?.output_tokens)
   const rawTotal = asNum(r?.totalTokens) ?? asNum(r?.total_tokens)
-  const rawCacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
-  const rawCacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
+  const cacheRead = asNum(r?.cachedReadTokens) ?? asNum(r?.cached_read_tokens)
+  const cacheWrite = asNum(r?.cachedWriteTokens) ?? asNum(r?.cached_write_tokens)
   const reasoning = asNum(r?.thoughtTokens) ?? asNum(r?.thought_tokens)
-  const derivedInputFromTotal =
-    rawTotal !== undefined && rawOutput !== undefined
-      ? Math.max(0, rawTotal - rawOutput)
-      : undefined
-  const fallbackContext =
-    typeof activeContextUsed === "number" &&
-    Number.isFinite(activeContextUsed) &&
-    activeContextUsed > 0
+  const contextUsed =
+    activeContextUsed !== undefined && asNum(activeContextUsed) && activeContextUsed > 0
       ? activeContextUsed
       : undefined
-  const promptInput = rawInput ?? derivedInputFromTotal
-  // session/prompt usage covers the whole turn: with several model calls (tool rounds) its
-  // input is the sum of every call, many times the real context. agy's usage_update `used`
-  // is the context size, so it wins whenever the summed input is larger; for a single call
-  // the prompt usage is exact and kept.
-  const inflated =
-    promptInput !== undefined && fallbackContext !== undefined && promptInput > fallbackContext
-  const inputTotal = inflated ? fallbackContext : (promptInput ?? fallbackContext)
-  const scale = inflated && promptInput ? (fallbackContext as number) / promptInput : 1
-  const scaled = (v: number | undefined) => (v === undefined ? undefined : Math.round(v * scale))
-  const cacheRead =
-    rawCacheRead !== undefined && inputTotal !== undefined
-      ? Math.min(scaled(rawCacheRead) as number, inputTotal)
-      : rawCacheRead
-  const cacheWrite =
-    rawCacheWrite !== undefined && inputTotal !== undefined
-      ? Math.min(scaled(rawCacheWrite) as number, Math.max(0, inputTotal - (cacheRead ?? 0)))
-      : rawCacheWrite
-  const outputTotal = rawOutput
-  const noCache =
-    inputTotal !== undefined
-      ? Math.max(0, inputTotal - (cacheRead ?? 0) - (cacheWrite ?? 0))
-      : undefined
+  const cached = (cacheRead ?? 0) + (cacheWrite ?? 0)
+  // agy's counters are the turn's raw spend, summed over every model call in it. Measured
+  // (agy 1.5.24): inputTokens is the uncached part, so a warm turn reads
+  // input 2,131 + cachedRead 8,981 + output 2 = total 11,114. A payload whose total only
+  // adds up with the cache inside input is the older shape and is read that way.
+  let total: number | undefined
+  let noCache: number | undefined
+  if (rawInput !== undefined) {
+    const includesCache =
+      cached > 0 &&
+      rawTotal !== undefined &&
+      rawOutput !== undefined &&
+      Math.abs(rawInput + rawOutput - rawTotal) < Math.abs(rawInput + cached + rawOutput - rawTotal)
+    total = includesCache ? rawInput : rawInput + cached
+    noCache = includesCache ? Math.max(0, rawInput - cached) : rawInput
+  } else if (rawTotal !== undefined && rawOutput !== undefined) {
+    total = Math.max(0, rawTotal - rawOutput)
+    noCache = Math.max(0, total - cached)
+  } else if (contextUsed !== undefined && cacheRead === undefined && cacheWrite === undefined) {
+    // No prompt counters at all: the context size is the only input figure there is.
+    total = contextUsed
+    noCache = contextUsed
+  }
   const text =
-    outputTotal !== undefined ? Math.max(0, outputTotal - (reasoning ?? 0)) : undefined
+    rawOutput !== undefined ? Math.max(0, rawOutput - (reasoning ?? 0)) : undefined
+  const rawJson: Record<string, number> = {}
+  if (r) {
+    for (const [k, v] of Object.entries(r)) if (asNum(v) !== undefined) rawJson[k] = v as number
+  }
+  // agy's usage_update `used` is the context size, not spend: kept beside the counters.
+  if (contextUsed !== undefined) rawJson.contextUsed = contextUsed
   return {
-    inputTokens: {
-      total: inputTotal,
-      noCache,
-      cacheRead,
-      cacheWrite,
-    },
-    outputTokens: {
-      total: outputTotal,
-      text,
-      reasoning,
-    },
+    inputTokens: { total, noCache, cacheRead, cacheWrite },
+    outputTokens: { total: rawOutput, text, reasoning },
+    ...(Object.keys(rawJson).length ? { raw: rawJson } : {}),
   }
 }
 

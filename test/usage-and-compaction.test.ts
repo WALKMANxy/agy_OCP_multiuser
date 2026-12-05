@@ -74,26 +74,50 @@ async function finishUsage(used: number, usage: Record<string, number>) {
 }
 
 describe("turn usage", () => {
-  test("a multi-call turn reports agy's context size, not the summed prompt input", async () => {
-    // Five tool rounds over a ~60k context: the prompt usage sums all of them.
+  // Counters recorded from agy 1.5.24 (gemini-4-hydrogen-low): inputTokens is uncached.
+  test("cold turn: all input uncached", async () => {
+    const usage = await finishUsage(11_032, { inputTokens: 11_030, outputTokens: 2, totalTokens: 11_032 })
+    expect(usage.inputTokens).toEqual({ total: 11_030, noCache: 11_030, cacheRead: undefined, cacheWrite: undefined })
+    expect(usage.outputTokens.total).toBe(2)
+    expect(usage.raw.contextUsed).toBe(11_032)
+  })
+
+  test("warm turn: agy's uncached and cached counters are kept as reported", async () => {
+    const usage = await finishUsage(11_114, {
+      inputTokens: 2_131,
+      cachedReadTokens: 8_981,
+      outputTokens: 2,
+      totalTokens: 11_114,
+    })
+    expect(usage.inputTokens.total).toBe(11_112)
+    expect(usage.inputTokens.noCache).toBe(2_131)
+    expect(usage.inputTokens.cacheRead).toBe(8_981)
+    expect(usage.raw.inputTokens).toBe(2_131)
+    expect(usage.raw.contextUsed).toBe(11_114)
+  })
+
+  test("multi-round turn reports the summed spend; context size rides separately", async () => {
     const usage = await finishUsage(60_000, {
-      inputTokens: 300_000,
+      inputTokens: 10_000,
       cachedReadTokens: 290_000,
       cachedWriteTokens: 5_000,
       outputTokens: 4_000,
       thoughtTokens: 1_000,
+      totalTokens: 309_000,
     })
-    expect(usage.inputTokens.total).toBe(60_000)
-    expect(usage.inputTokens.cacheRead).toBe(58_000)
-    expect(usage.inputTokens.cacheWrite).toBe(1_000)
-    expect(usage.inputTokens.noCache).toBe(1_000)
-    // Output is real work done in the turn and stays as reported.
+    expect(usage.inputTokens.total).toBe(305_000)
+    expect(usage.inputTokens.noCache).toBe(10_000)
+    expect(usage.inputTokens.cacheRead).toBe(290_000)
+    expect(usage.inputTokens.cacheWrite).toBe(5_000)
     expect(usage.outputTokens.total).toBe(4_000)
+    expect(usage.outputTokens.text).toBe(3_000)
+    expect(usage.raw.contextUsed).toBe(60_000)
   })
 
-  test("a single-call turn keeps the exact prompt usage", async () => {
-    const usage = await finishUsage(1_200, { inputTokens: 1_000, cachedReadTokens: 300, outputTokens: 200 })
+  test("a payload whose total only adds up with cache inside input is read that way", async () => {
+    const usage = await finishUsage(1_200, { inputTokens: 1_000, cachedReadTokens: 300, outputTokens: 200, totalTokens: 1_200 })
     expect(usage.inputTokens.total).toBe(1_000)
+    expect(usage.inputTokens.noCache).toBe(700)
     expect(usage.inputTokens.cacheRead).toBe(300)
   })
 })
