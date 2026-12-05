@@ -1127,6 +1127,8 @@ export class SessionBridgeManager {
           this.intentionallyDisposed.add(proc)
           this.activeProcs.delete(proc)
           if (victim.proc === proc) victim.proc = undefined
+          // Nothing uses the session's relay token once its proc is gone; a resume mints a new one.
+          this.mcpRelay.revokeSession(victimID)
           if (!proc.isClosed) {
             try {
               await proc.dispose()
@@ -1337,6 +1339,9 @@ export class SessionBridgeManager {
    * and error recovery.
    */
   async softResetForHandoff(sessionID: string): Promise<SessionPublicState> {
+    // The closed agy session must not keep calling OpenCode tools with its token; the fresh
+    // session gets a new one.
+    this.mcpRelay.revokeSession(sessionID)
     const s = this.sessions.get(sessionID)
     if (s) {
       let claim = s.hold?.ref()
@@ -2045,6 +2050,7 @@ export class SessionBridgeManager {
     ) {
       return
     }
+    this.mcpRelay.revokeSession(s.sessionID)
     s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.acpSessionId = undefined
     s.acpToolsSignature = undefined

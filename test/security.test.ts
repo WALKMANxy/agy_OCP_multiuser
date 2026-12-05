@@ -171,3 +171,47 @@ describe("MCP relay", () => {
     }
   })
 })
+
+describe("relay token revocation", () => {
+  const spyRevokes = (bridge: SessionBridgeManager) => {
+    const revoked: string[] = []
+    const relay = (bridge as any).mcpRelay
+    const orig = relay.revokeSession.bind(relay)
+    relay.revokeSession = (id: string) => {
+      revoked.push(id)
+      orig(id)
+    }
+    return revoked
+  }
+
+  test("a handoff soft reset revokes the session's token", async () => {
+    const { bridge } = makeBridge()
+    await runTurn(bridge, "ses-soft")
+    const revoked = spyRevokes(bridge)
+    await bridge.softResetForHandoff("ses-soft")
+    expect(revoked).toContain("ses-soft")
+    await bridge.disposeAll()
+  })
+
+  test("idle eviction of a session's proc revokes its token", async () => {
+    const { bridge } = makeBridge()
+    const revoked = spyRevokes(bridge)
+    for (const id of ["ses-e1", "ses-e2", "ses-e3"]) {
+      await runTurn(bridge, id)
+      await (bridge as any).trackWarmedIdle(id)
+    }
+    expect(revoked).toContain("ses-e1")
+    expect(revoked).not.toContain("ses-e3")
+    await bridge.disposeAll()
+  })
+
+  test("an unexpected exit of the session's proc revokes its token", async () => {
+    const { bridge } = makeBridge()
+    await runTurn(bridge, "ses-exit")
+    const revoked = spyRevokes(bridge)
+    const s = (bridge as any).sessions.get("ses-exit")
+    ;(bridge as any).handleProcExit(s, s.proc, 1, null, "")
+    expect(revoked).toContain("ses-exit")
+    await bridge.disposeAll()
+  })
+})
