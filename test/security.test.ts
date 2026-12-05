@@ -1,5 +1,91 @@
-import { describe, expect, test } from "bun:test"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { Effect } from "effect"
 import { AcpProcess } from "../src/acp-client.js"
+import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+
+let previousPreamble: string | undefined
+beforeEach(() => {
+  previousPreamble = process.env.ANTIGRAVITY_ACP_PREAMBLE
+  process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
+})
+afterEach(() => {
+  if (previousPreamble === undefined) delete process.env.ANTIGRAVITY_ACP_PREAMBLE
+  else process.env.ANTIGRAVITY_ACP_PREAMBLE = previousPreamble
+  resetSharedCatalogForTests()
+})
+
+const bytes = (s: string) => new TextEncoder().encode(s)
+const userText = (text: string) => [{ role: "user", content: [{ type: "text", text }] }]
+
+/** A bridge over a fake agy process; `overrides` replace fake proc methods. */
+export function makeBridge(overrides: Record<string, any> = {}) {
+  const store = new Map<string, unknown>()
+  const calls: { prompts: any[][]; setMode: string[]; disposed: number } = { prompts: [], setMode: [], disposed: 0 }
+  const ctx = {
+    location: { directory: "/tmp/acp-test-dir" },
+    storage: {
+      get: (k: string) => Effect.succeed(store.get(k)),
+      set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+      remove: (k: string) => Effect.sync(() => void store.delete(k)),
+    },
+    session: { get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }), update: () => Effect.void },
+    permission: { assert: () => Effect.void },
+  } as any
+  let n = 0
+  const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    createProc: () => {
+      const proc: any = {
+        isClosed: false,
+        initialize: async () => {
+          proc.promptCapabilities = { image: true, embeddedContext: true }
+          return {}
+        },
+        toAgyPath: (p: string) => p,
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: `acp-${++n}` }),
+        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+        setModel: async () => {},
+        setMode: async (_sid: string, mode: string) => {
+          calls.setMode.push(mode)
+        },
+        setConfigOption: async () => {},
+        closeSession: async () => {},
+        notifyCancel: () => {},
+        cancel: async () => {},
+        prompt: async (_sid: string, blocks: any[]) => {
+          calls.prompts.push(blocks)
+          return { stopReason: "end_turn" }
+        },
+        dispose: async () => {
+          calls.disposed++
+          proc.isClosed = true
+        },
+        ...overrides,
+      }
+      return proc
+    },
+  })
+  return { bridge, store, calls }
+}
+
+export async function runTurn(bridge: SessionBridgeManager, sessionID: string, prompt: any[] = userText("hi")) {
+  const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+    prompt,
+    headers: { "x-opencode-session-id": sessionID },
+  } as any)
+  const reader = res.stream.getReader()
+  const parts: any[] = []
+  for (;;) {
+    const { done, value } = await reader.read()
+    if (done) break
+    parts.push(value)
+  }
+  return parts
+}
+
+export const textOf = (parts: any[]) => parts.filter((p) => p.type === "text-delta").map((p) => p.delta ?? p.textDelta ?? "").join("")
+export { bytes, userText }
 
 describe("permission requests without a handler", () => {
   test("are cancelled, never auto-approved", async () => {
@@ -12,5 +98,55 @@ describe("permission requests without a handler", () => {
       ],
     })
     expect(outcome).toEqual({ outcome: "cancelled" })
+  })
+})
+
+describe("mode switches fail closed", () => {
+  test("Plan mode that agy refuses does not run the turn", async () => {
+    const { bridge, calls } = makeBridge({
+      setMode: async () => {
+        throw new Error("set_mode rejected")
+      },
+    })
+    await bridge.setMode("ses-plan", "plan")
+    const parts = await runTurn(bridge, "ses-plan")
+    expect(calls.prompts.length).toBe(0)
+    expect(textOf(parts)).toContain("Plan (read-only)")
+    expect(bridge.getState("ses-plan").lastError).toContain("set_mode rejected")
+    await bridge.disposeAll()
+  })
+
+  test("Plan mode set on a live session that fails is retried before the next turn", async () => {
+    let fail = false
+    const modes: string[] = []
+    const { bridge, calls } = makeBridge({
+      setMode: async (_sid: string, mode: string) => {
+        modes.push(mode)
+        if (fail) throw new Error("busy")
+      },
+    })
+    await runTurn(bridge, "ses-live")
+    expect(calls.prompts.length).toBe(1)
+    fail = true
+    await bridge.setMode("ses-live", "plan")
+    const parts = await runTurn(bridge, "ses-live")
+    expect(calls.prompts.length).toBe(1)
+    expect(textOf(parts)).toContain("not run")
+    fail = false
+    await runTurn(bridge, "ses-live")
+    expect(calls.prompts.length).toBe(2)
+    expect(modes.filter((m) => m === "plan").length).toBeGreaterThanOrEqual(3)
+    await bridge.disposeAll()
+  })
+
+  test("a failed non-plan mode switch still runs the turn", async () => {
+    const { bridge, calls } = makeBridge({
+      setMode: async () => {
+        throw new Error("nope")
+      },
+    })
+    await runTurn(bridge, "ses-auto")
+    expect(calls.prompts.length).toBe(1)
+    await bridge.disposeAll()
   })
 })

@@ -90,6 +90,17 @@ const RESET_BUSY_TEXT = "Another Antigravity process is still using this convers
  * The stale proc is disposed without being installed; the caller retries once
  * with the current mode.
  */
+/** Plan mode (read-only) could not be applied: the turn must not run in agy's default mode. */
+class ModeNotAppliedError extends Error {
+  constructor(mode: string, cause: unknown) {
+    const why = cause instanceof Error ? cause.message : String(cause)
+    super(
+      `Could not switch Antigravity to ${mode === "plan" ? "Plan (read-only)" : `"${mode}"`} mode, so this turn was not run: ${why}`,
+    )
+    this.name = "ModeNotAppliedError"
+  }
+}
+
 class StaleAcpStartError extends Error {
   constructor() {
     super("ACP session start superseded by a mode change; retrying")
@@ -1148,6 +1159,22 @@ export class SessionBridgeManager {
     }
   }
 
+  /**
+   * Applies the session's mode to a fresh ACP session. lastModeApplied is only recorded on
+   * success. Plan mode (read-only) and one-off generate sessions fail closed: a failed switch
+   * throws instead of letting the turn run in agy's default mode.
+   */
+  private async applySessionMode(proc: AcpProcess, s: BridgeSession, acpSessionId: string): Promise<void> {
+    const mode = s.mode
+    try {
+      await proc.setMode(acpSessionId, mode)
+      s.lastModeApplied = mode
+    } catch (err) {
+      s.lastModeApplied = undefined
+      if (mode === "plan" || isEphemeralSession(s.sessionID)) throw new ModeNotAppliedError(mode, err)
+    }
+  }
+
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.mode = mode
@@ -1725,13 +1752,7 @@ export class SessionBridgeManager {
             s.lastModelId = undefined
             s.lastModeApplied = undefined
             s.lastError = null
-            if (s.mode !== "default") {
-              await proc.setMode(s.acpSessionId, s.mode).catch((err) => {
-          // A one-off generate session must be read-only; never run it in another mode.
-          if (isEphemeralSession(s.sessionID)) throw err
-        })
-              s.lastModeApplied = s.mode
-            }
+            if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId)
             await this.runStorageSet(s.sessionID, s.acpSessionId)
             this.notifyChanged(s.sessionID)
             return { proc, acpSessionId: s.acpSessionId, freshSession: true }
@@ -1958,13 +1979,7 @@ export class SessionBridgeManager {
           }
         }
 
-        if (s.mode !== "default") {
-          await proc.setMode(s.acpSessionId, s.mode).catch((err) => {
-          // A one-off generate session must be read-only; never run it in another mode.
-          if (isEphemeralSession(s.sessionID)) throw err
-        })
-          s.lastModeApplied = s.mode
-        }
+        if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId)
         if (this.disposed) throw new PluginDisposedError()
       } catch (err) {
         disposedByBridge = true
@@ -3240,6 +3255,11 @@ export class SessionBridgeManager {
           bridge.notifyChanged(sessionID)
           return { stream: bridge.createImmediateTextStream(text, err.busy ? "agy_session_busy" : "agy_lock_unavailable") }
         }
+        const modeFailure = (err: ModeNotAppliedError) => {
+          s.lastError = err.message
+          bridge.notifyChanged(sessionID)
+          return { stream: bridge.createImmediateTextStream(err.message, "agy_mode_failed") }
+        }
         let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
         try {
           if (!s.activeTurn) await bridge.prepareCodeMode(s)
@@ -3247,6 +3267,7 @@ export class SessionBridgeManager {
           ensured = await bridge.ensureAcpSession(s)
         } catch (err) {
           if (err instanceof ConversationLockError) return lockFailure(err)
+          if (err instanceof ModeNotAppliedError) return modeFailure(err)
           if (err instanceof PluginDisposedError || bridge.disposed) {
             return {
               stream: bridge.createImmediateTextStream(
@@ -3314,6 +3335,17 @@ export class SessionBridgeManager {
           await applyModelTarget()
           if (isStaleInstall()) {
             throw new StaleAcpStartError()
+          }
+        }
+
+        // Plan mode is read-only: if switching to it failed earlier (setMode RPC, or a
+        // warm session), retry now and refuse the turn rather than run in another mode.
+        if (s.mode === "plan" && s.lastModeApplied !== "plan") {
+          try {
+            await bridge.applySessionMode(proc, s, acpSessionId)
+          } catch (err) {
+            if (err instanceof ModeNotAppliedError) return modeFailure(err)
+            throw err
           }
         }
 
