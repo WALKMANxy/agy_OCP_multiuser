@@ -1406,15 +1406,15 @@ describe("History sanitizer & cross-model context handoff", () => {
     })
     const s = (bridge as any).getOrCreateSession("race-sess")
     expect(s.startGeneration).toBe(0)
-    await bridge.setCodeMode("race-sess", false)
 
     // Kick off a startup with Code Mode off; it parks at initialize.
     const startP = (bridge as any).ensureAcpSession(s)
     await new Promise((r) => setTimeout(r, 20))
     expect(factoryCalls.length).toBe(1)
 
-    // Flip the mode mid-startup: the in-flight start sees the changed mode...
+    // Flip the mode mid-startup: reset invalidates the in-flight start...
     const modeP = bridge.setCodeMode("race-sess", true)
+    expect((bridge as any).getOrCreateSession("race-sess").startGeneration).toBe(1)
     // ...then let the stale start proceed; it must dispose itself, not install.
     openFirstInitialize()
     await modeP
@@ -1494,7 +1494,6 @@ describe("History sanitizer & cross-model context handoff", () => {
 
   test("a warm opens no conversation; the first turn creates one with its tools on the warm proc", async () => {
     const newSessionCalls: any[] = []
-    const resumeCalls: any[] = []
     let procInstance: any
     const makeFakeProc = () => {
       const state = { disposed: false, closed: false, prompts: [] as any[] }
@@ -1511,10 +1510,7 @@ describe("History sanitizer & cross-model context handoff", () => {
           newSessionCalls.push(params)
           return { sessionId: `acp-sess-${newSessionCalls.length}` }
         },
-        resumeSession: async (params: any) => {
-          resumeCalls.push(params)
-          return { sessionId: params.sessionId }
-        },
+        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
         setModel: async () => {},
         setMode: async () => {},
         setConfigOption: async () => {},
@@ -1562,7 +1558,6 @@ describe("History sanitizer & cross-model context handoff", () => {
     // One conversation, created by the turn with the real tool set.
     expect(newSessionCalls).toHaveLength(1)
     expect(newSessionCalls[0].mcpServers).toHaveLength(1)
-    expect(resumeCalls).toHaveLength(0)
     expect((bridge as any).getOrCreateSession("ses-tools-refresh").acpSessionId).toBe("acp-sess-1")
     expect((bridge as any).getOrCreateSession("ses-tools-refresh").proc).toBe(procInstance)
     await bridge.disposeAll()

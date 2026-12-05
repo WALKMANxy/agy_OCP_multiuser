@@ -246,29 +246,26 @@ test("an abort while starting a replacement preserves its preamble and history h
   }
 })
 
-test("a same-process tool-set refresh keeps the conversation and sends its preamble once", async () => {
+test("a same-process tool-set refresh sends a preamble only on the replacement's first prompt", async () => {
   writeFileSync(preamblePath, "opening")
-  const { bridge, prompts, newSessions, send, warmInstalled } = mockBridge()
+  const { bridge, prompts, newSessions, send } = mockBridge()
+  const tools = (d: string) => ({ sample: { description: d, input: { type: "object" } } })
   try {
-    await bridge.warmSession(sessionID)
-    await warmInstalled
-    bridge.updateContextSnapshot(sessionID, {
-      systemText: "outer instructions",
-      agent: "default",
-      tools: { sample: { description: "Sample tool", input: { type: "object" } } },
-    })
+    bridge.updateContextSnapshot(sessionID, { systemText: "", agent: "default", tools: tools("one") })
     await send([user("first")])
+    bridge.updateContextSnapshot(sessionID, { systemText: "", agent: "default", tools: tools("two") })
     await send([user("second")])
-    expect(newSessions).toEqual(["agy-1"])
+    await send([user("third")])
+    expect(newSessions).toEqual(["agy-1", "agy-2"])
     expect(prompts).toEqual([
       { id: "agy-1", blocks: [text("opening"), text("first")] },
-      { id: "agy-1", blocks: [text("second")] },
+      { id: "agy-2", blocks: [text("opening"), text("second")] },
+      { id: "agy-2", blocks: [text("third")] },
     ])
   } finally {
     await bridge.disposeAll()
   }
 })
-
 test("without a file the upstream prompt stays unchanged, even if a file appears later", async () => {
   const { bridge, prompts, send } = mockBridge()
   try {
