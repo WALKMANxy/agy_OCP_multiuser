@@ -1228,6 +1228,7 @@ export class SessionBridgeManager {
 
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
+    if (s.codeModeEnabled === codeModeEnabled) return this.getState(sessionID)
     s.codeModeEnabled = codeModeEnabled
     s.codeModeFallbackReason = undefined
     s.codeModeGeneration = (s.codeModeGeneration ?? 0) + 1
@@ -1236,9 +1237,10 @@ export class SessionBridgeManager {
       this.wslRelayCheckGeneration++
       this.wslRelayCheck = undefined
       this.wslRelayCheckInFlight = undefined
-    } else {
-      this.mcpRelay.revokeSession(sessionID)
     }
+    // The agy session's current MCP configuration must not keep calling OpenCode tools: its
+    // token dies now, and the reconfigured session gets a new one.
+    this.mcpRelay.revokeSession(sessionID)
     if (s.contextSnapshot) {
       const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
         ? buildDescriptors(s.contextSnapshot.tools, false, this.profileId)
@@ -1249,8 +1251,11 @@ export class SessionBridgeManager {
         mcpSafeToOriginal,
       }
     }
-    // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
-    await this.resetSession(sessionID)
+    // The agy conversation is kept: the next turn sees the tool-signature change and resumes
+    // the same id with the new MCP servers (a stored id that is not live resumes with them
+    // anyway). A running turn ends here, as its tools just changed.
+    await this.handleInterrupt(sessionID, "Code Mode changed")
+    this.notifyChanged(sessionID)
     return this.getState(sessionID)
   }
 
@@ -1757,8 +1762,8 @@ export class SessionBridgeManager {
         // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
         // now serves a different tool set than the session was created with
         // (warmed empty list, or mid-session tool/agent change), refresh the
-        // ACP session on the SAME proc (no extra spawn) with the correct tools.
-        // freshSession=true arms the plain-text handoff so history is preserved.
+        // ACP session on the SAME proc (no extra spawn) with the correct tools:
+        // close + resume of the same id, or a new session plus text handoff if that fails.
         if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, this.relayEndpoint())) {
           const proc = s.proc
           const staleId = s.acpSessionId
@@ -1797,23 +1802,44 @@ export class SessionBridgeManager {
             if (!proc.isClosed && staleId) {
               await proc.closeSession(staleId).catch(() => {})
             }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers })
-            if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
-            if (superseded()) {
+            // Same conversation, new MCP configuration: agy keeps the id and its history and
+            // lists the tools again. Only when that fails does a new session (plus the text
+            // handoff armed by freshSession) take over.
+            let res: any
+            try {
+              res = await proc.resumeSession({ sessionId: staleId, cwd: s.cwd, mcpServers })
+            } catch {
+              res = undefined
+            }
+            // Superseded meanwhile: whoever superseded owns this id now (a reset closes it, a
+            // new toggle refreshes it again).
+            if (superseded()) continue
+            if (res?.sessionId && String(res.sessionId) !== staleId) {
               await proc.closeSession(String(res.sessionId)).catch(() => {})
-              continue
+              res = undefined
+            }
+            const fresh = !res?.sessionId
+            if (fresh) {
+              res = await proc.newSession({ cwd: s.cwd, mcpServers })
+              if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
+              if (superseded()) {
+                await proc.closeSession(String(res.sessionId)).catch(() => {})
+                continue
+              }
             }
             s.acpSessionId = String(res.sessionId)
-            s.pendingPreambleSessionId = s.acpSessionId
+            if (fresh) s.pendingPreambleSessionId = s.acpSessionId
             s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
             s.lastModelId = undefined
-            // A brand-new agy session starts in its default (Ask) mode.
-            s.lastModeApplied = "default"
+            // A brand-new agy session starts in its default (Ask) mode; a resumed one is set
+            // explicitly.
+            const knownMode: AcpMode | undefined = fresh ? "default" : undefined
+            s.lastModeApplied = knownMode
             s.lastError = null
-            if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId, "default", true)
-            await this.runStorageSet(s.sessionID, s.acpSessionId)
+            if (s.mode !== knownMode) await this.applySessionMode(proc, s, s.acpSessionId, knownMode, true)
+            if (fresh) await this.runStorageSet(s.sessionID, s.acpSessionId)
             this.notifyChanged(s.sessionID)
-            return { proc, acpSessionId: s.acpSessionId, freshSession: true }
+            return { proc, acpSessionId: s.acpSessionId, freshSession: fresh }
           } catch {
             if (superseded()) continue
             // Refresh failed: drop the stale id so the full start path below
@@ -1834,12 +1860,18 @@ export class SessionBridgeManager {
     // Capture the mode/generation up front: a concurrent setCodeMode() /
     // resetSession() invalidates this start before it installs s.proc.
     const startCodeMode = s.codeModeEnabled
+    const startCodeModeGeneration = s.codeModeGeneration ?? 0
     const startGeneration = s.startGeneration
     // Re-checked after every await below: an invalidation landing mid-start
     // must abort before any further side effects (spawn, storage read, resume,
     // session/new), not just before install.
     const throwIfStale = () => {
-      if (s.startGeneration !== startGeneration || s.codeModeEnabled !== startCodeMode) {
+      if (
+        s.startGeneration !== startGeneration ||
+        s.codeModeEnabled !== startCodeMode ||
+        // Toggled away and back: the token this start may have handed agy was revoked.
+        (s.codeModeGeneration ?? 0) !== startCodeModeGeneration
+      ) {
         throw new StaleAcpStartError()
       }
     }

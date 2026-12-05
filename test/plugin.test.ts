@@ -1400,15 +1400,15 @@ describe("History sanitizer & cross-model context handoff", () => {
     })
     const s = (bridge as any).getOrCreateSession("race-sess")
     expect(s.startGeneration).toBe(0)
+    await bridge.setCodeMode("race-sess", false)
 
     // Kick off a startup with Code Mode off; it parks at initialize.
     const startP = (bridge as any).ensureAcpSession(s)
     await new Promise((r) => setTimeout(r, 20))
     expect(factoryCalls.length).toBe(1)
 
-    // Flip the mode mid-startup: reset invalidates the in-flight start...
+    // Flip the mode mid-startup: the in-flight start sees the changed mode...
     const modeP = bridge.setCodeMode("race-sess", true)
-    expect((bridge as any).getOrCreateSession("race-sess").startGeneration).toBe(1)
     // ...then let the stale start proceed; it must dispose itself, not install.
     openFirstInitialize()
     await modeP
@@ -1487,6 +1487,7 @@ describe("History sanitizer & cross-model context handoff", () => {
 
   test("warmed empty tools/list refreshes on first real turn with same proc", async () => {
     const newSessionCalls: any[] = []
+    const resumeCalls: any[] = []
     let procInstance: any
     const makeFakeProc = () => {
       const state = { disposed: false, closed: false, prompts: [] as any[] }
@@ -1503,7 +1504,10 @@ describe("History sanitizer & cross-model context handoff", () => {
           newSessionCalls.push(params)
           return { sessionId: `acp-sess-${newSessionCalls.length}` }
         },
-        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+        resumeSession: async (params: any) => {
+          resumeCalls.push(params)
+          return { sessionId: params.sessionId }
+        },
         setModel: async () => {},
         setMode: async () => {},
         setConfigOption: async () => {},
@@ -1551,11 +1555,15 @@ describe("History sanitizer & cross-model context handoff", () => {
     const parts = await readAllParts(res.stream)
     expect(parts.some((p) => p.type === "error")).toBe(false)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
-    // Same proc reused (no extra spawn) but ACP session refreshed for tools.
-    expect(newSessionCalls).toHaveLength(2)
+    // Same proc and same conversation: resumed with the new tool set, no second session.
+    expect(newSessionCalls).toHaveLength(1)
+    expect(resumeCalls).toHaveLength(1)
+    expect(resumeCalls[0].sessionId).toBe(warmedId)
+    expect(resumeCalls[0].mcpServers).toHaveLength(1)
     const refreshedId = (bridge as any).getOrCreateSession("ses-tools-refresh").acpSessionId
-    expect(refreshedId).toBe("acp-sess-2")
-    expect(refreshedId).not.toBe(warmedId)
+    expect(refreshedId).toBe(warmedId)
+    // Resumed, not fresh: the prompt is the thin one, with no history handoff.
+    expect(JSON.stringify(procInstance._prompts[0])).not.toContain("Historical")
     expect((bridge as any).getOrCreateSession("ses-tools-refresh").proc).toBe(procInstance)
     await bridge.disposeAll()
   })

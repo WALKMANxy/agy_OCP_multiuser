@@ -246,7 +246,7 @@ test("an abort while starting a replacement preserves its preamble and history h
   }
 })
 
-test("a same-process tool-set refresh sends a preamble only on the replacement's first prompt", async () => {
+test("a same-process tool-set refresh keeps the conversation and sends its preamble once", async () => {
   writeFileSync(preamblePath, "opening")
   const { bridge, prompts, newSessions, send, warmInstalled } = mockBridge()
   try {
@@ -259,10 +259,10 @@ test("a same-process tool-set refresh sends a preamble only on the replacement's
     })
     await send([user("first")])
     await send([user("second")])
-    expect(newSessions).toEqual(["agy-1", "agy-2"])
+    expect(newSessions).toEqual(["agy-1"])
     expect(prompts).toEqual([
-      { id: "agy-2", blocks: [text("opening"), text("first")] },
-      { id: "agy-2", blocks: [text("second")] },
+      { id: "agy-1", blocks: [text("opening"), text("first")] },
+      { id: "agy-1", blocks: [text("second")] },
     ])
   } finally {
     await bridge.disposeAll()

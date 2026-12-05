@@ -180,3 +180,129 @@ describe("same-profile model switch", () => {
     await bridge.disposeAll()
   })
 })
+
+describe("Code Mode toggle keeps the agy conversation", () => {
+  const tools = { mytool: { description: "r", input: { type: "object" } } }
+
+  async function setup(opts?: { resumeFails?: boolean }) {
+    const agy = makeFakeAgy(opts)
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: agy.createProc,
+    })
+    return { agy, bridge }
+  }
+
+  test("setting the same value does nothing", async () => {
+    const { agy, bridge } = await setup()
+    const sid = "ses-idem"
+    bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools })
+    await turn(bridge, "gemini-4-neon", sid, [user("hi")])
+    const before = agy.calls.length
+    const generation = (bridge as any).getOrCreateSession(sid).codeModeGeneration
+    const token = (bridge as any).mcpRelay.tokens.get(sid)
+    await bridge.setCodeMode(sid, true)
+    await bridge.setCodeMode(sid, true)
+    expect(agy.calls.length).toBe(before)
+    expect((bridge as any).getOrCreateSession(sid).codeModeGeneration).toBe(generation)
+    expect((bridge as any).mcpRelay.tokens.get(sid)).toBe(token)
+    expect(bridge.getState(sid).acpSessionId).toBe("acp-1")
+    await bridge.disposeAll()
+  })
+
+  test("a toggle resumes the same id with the new MCP servers, without a handoff", async () => {
+    const { agy, bridge } = await setup()
+    const sid = "ses-toggle"
+    bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools })
+    await turn(bridge, "gemini-4-neon", sid, [user("remember plum")])
+    const firstServers = agy.calls.find((c) => c.method === "newSession")!.args[0].mcpServers
+    expect(firstServers).toHaveLength(1)
+    const oldToken = (bridge as any).mcpRelay.tokens.get(sid)
+    expect(oldToken).toBeDefined()
+
+    await bridge.setCodeMode(sid, false)
+    // The old configuration's token is dead before agy is reconfigured.
+    expect((bridge as any).mcpRelay.tokens.get(sid)).toBeUndefined()
+    expect(bridge.getState(sid).acpSessionId).toBe("acp-1")
+
+    await turn(bridge, "gemini-4-neon", sid, [user("remember plum"), bareAssistant("reply 1"), user("word?")])
+    const resumes = agy.calls.filter((c) => c.method === "resumeSession")
+    expect(resumes).toHaveLength(1)
+    expect(resumes[0].args[0].sessionId).toBe("acp-1")
+    expect(resumes[0].args[0].mcpServers).toEqual([])
+    expect(agy.count("newSession")).toBe(1)
+    expect(agy.spawns()).toBe(1)
+    expect(agy.prompts[1].map((b: any) => b.text).join("\n")).toBe("word?")
+
+    // And back on: same id again, with a freshly minted token.
+    await bridge.setCodeMode(sid, true)
+    await turn(bridge, "gemini-4-neon", sid, [
+      user("remember plum"),
+      bareAssistant("reply 1"),
+      user("word?"),
+      bareAssistant("reply 2"),
+      user("again"),
+    ])
+    const last = agy.calls.filter((c) => c.method === "resumeSession").at(-1)!.args[0]
+    expect(last.sessionId).toBe("acp-1")
+    expect(last.mcpServers).toHaveLength(1)
+    const newToken = (bridge as any).mcpRelay.tokens.get(sid)
+    expect(newToken).toBeDefined()
+    expect(newToken).not.toBe(oldToken)
+    expect(agy.count("newSession")).toBe(1)
+    expect(agy.prompts[2].map((b: any) => b.text).join("\n")).toBe("again")
+    await bridge.disposeAll()
+  })
+
+  test("a failed resume falls back to a new session with the text handoff", async () => {
+    const { agy, bridge } = await setup({ resumeFails: true })
+    const sid = "ses-toggle-fallback"
+    bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools })
+    await turn(bridge, "gemini-4-neon", sid, [user("remember plum")])
+    await bridge.setCodeMode(sid, false)
+    await turn(bridge, "gemini-4-neon", sid, [user("remember plum"), bareAssistant("reply 1"), user("word?")])
+    expect(agy.count("newSession")).toBe(2)
+    expect(bridge.getState(sid).acpSessionId).toBe("acp-2")
+    const handoff = agy.prompts[1].map((b: any) => b.text ?? "").join("\n")
+    expect(handoff).toContain(TEXT_ONLY_HANDOFF_HEADER)
+    expect(handoff).toContain("reply 1")
+    await bridge.disposeAll()
+  })
+})
+
+test("a start that sees Code Mode toggled away and back retries with a live token", async () => {
+  let release!: () => void
+  const gate = new Promise<void>((r) => (release = r))
+  const agy = makeFakeAgy()
+  const { ctx } = makeMockCtx()
+  let spawned = 0
+  const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    createProc: (o: any) => {
+      const proc = agy.createProc(o)
+      if (spawned++ === 0) {
+        const auth = proc.authenticate
+        proc.authenticate = async () => {
+          await gate
+          return auth()
+        }
+      }
+      return proc
+    },
+  })
+  const sid = "ses-flipflop"
+  bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: { t: { description: "", input: {} } } })
+  const s = (bridge as any).getOrCreateSession(sid)
+  const start = (bridge as any).ensureAcpSession(s)
+  await new Promise((r) => setTimeout(r, 20))
+  await bridge.setCodeMode(sid, false)
+  await bridge.setCodeMode(sid, true)
+  release()
+  await start
+  expect(spawned).toBe(2)
+  const servers = agy.calls.filter((c) => c.method === "newSession").at(-1)!.args[0].mcpServers
+  const auth = servers[0].headers.find((h: any) => h.name === "Authorization").value
+  expect(auth).toBe(`Bearer ${(bridge as any).mcpRelay.tokens.get(sid)}`)
+  await bridge.disposeAll()
+})
