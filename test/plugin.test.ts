@@ -991,9 +991,10 @@ describe("History sanitizer & cross-model context handoff", () => {
     ).toBe(false)
   })
 
-  test("resolveAcpAuthMethod honors override, GEMINI_API_KEY, and oauth-personal default", () => {
+  test("resolveAcpAuthMethod honors the override; an ambient GEMINI_API_KEY keeps oauth-personal", () => {
     expect(resolveAcpAuthMethod({ ANTIGRAVITY_ACP_AUTH_METHOD: "agent-platform" } as any)).toBe("agent-platform")
-    expect(resolveAcpAuthMethod({ GEMINI_API_KEY: "key-123" } as any)).toBe("gemini-api-key")
+    expect(resolveAcpAuthMethod({ GEMINI_API_KEY: "key-123" } as any)).toBe("oauth-personal")
+    expect(resolveAcpAuthMethod({ ANTIGRAVITY_ACP_AUTH_METHOD: "bogus", GEMINI_API_KEY: "key-123" } as any)).toBe("oauth-personal")
     expect(
       resolveAcpAuthMethod({
         ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key",
@@ -1176,6 +1177,14 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(oauthEnv.GOOGLE_API_KEY).toBeUndefined()
     expect(oauthEnv.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
     expect(oauthEnv.OTHER).toBe("keep")
+
+    // No explicit method: ambient keys are not forwarded.
+    const defaultEnv = buildAgySpawnEnv({ GEMINI_API_KEY: "k", GOOGLE_API_KEY: "g", GOOGLE_APPLICATION_CREDENTIALS: "/c" } as any, "linux")
+    expect(defaultEnv.GEMINI_API_KEY).toBeUndefined()
+    expect(defaultEnv.GOOGLE_API_KEY).toBeUndefined()
+    expect(defaultEnv.GOOGLE_APPLICATION_CREDENTIALS).toBeUndefined()
+    const winEnv = buildAgySpawnEnv({ Gemini_Api_Key: "k" } as any, "win32")
+    expect(winEnv.Gemini_Api_Key).toBeUndefined()
 
     const keyEnv = buildAgySpawnEnv({
       ANTIGRAVITY_ACP_AUTH_METHOD: "gemini-api-key",

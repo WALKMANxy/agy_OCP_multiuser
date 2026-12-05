@@ -435,16 +435,17 @@ const KNOWN_AUTH_METHODS: readonly string[] = [
 ]
 
 /**
- * Resolves which ACP auth method to use.
- * Explicit `ANTIGRAVITY_ACP_AUTH_METHOD` wins; otherwise `GEMINI_API_KEY`
- * selects `gemini-api-key`; otherwise thin consumer default `oauth-personal`.
+ * Resolves which ACP auth method to use: an explicit, known
+ * `ANTIGRAVITY_ACP_AUTH_METHOD`, else `oauth-personal`. An ambient
+ * `GEMINI_API_KEY` never switches the method on its own: API-key auth is
+ * opt-in, so a stray key in the environment cannot silently replace the
+ * user's own Google sign-in.
  */
 export function resolveAcpAuthMethod(env: NodeJS.ProcessEnv = process.env): AcpAuthMethodId {
   const override = env.ANTIGRAVITY_ACP_AUTH_METHOD?.trim()
   if (override && (KNOWN_AUTH_METHODS as readonly string[]).includes(override)) {
     return override as AcpAuthMethodId
   }
-  if (env.GEMINI_API_KEY?.trim()) return "gemini-api-key"
   return "oauth-personal"
 }
 
@@ -461,10 +462,10 @@ const OAUTH_COLLIDING_ENV_KEYS = [
 
 /**
  * Builds the child-process env for spawning `agy acp`.
- * When the effective auth method is an OAuth browser flow (`oauth-personal`
- * or `oauth-business`), ambient `GEMINI_API_KEY` / `GOOGLE_API_KEY` /
- * `GOOGLE_APPLICATION_CREDENTIALS` are scrubbed so stray keys never collide
- * with the OAuth login. Kept when `gemini-api-key` or `agent-platform` is selected.
+ * `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are
+ * forwarded only when `ANTIGRAVITY_ACP_AUTH_METHOD` explicitly selects an
+ * API-key method (`gemini-api-key` or `agent-platform`); for the OAuth flows
+ * (the default) they are scrubbed so stray keys never collide with the login.
  * On Windows the match is case-insensitive (env vars are case-insensitive
  * there); exact match everywhere else.
  */
@@ -965,8 +966,7 @@ export class AcpProcess {
   /**
    * Explicit ACP authentication against the local `agy acp` server.
    * Uses the official `authenticate` method with `{ methodId }`:
-   * explicit `ANTIGRAVITY_ACP_AUTH_METHOD` wins, else `GEMINI_API_KEY`
-   * selects `gemini-api-key`, else thin consumer default `oauth-personal`.
+   * explicit `ANTIGRAVITY_ACP_AUTH_METHOD`, else `oauth-personal`.
    * Benign already-authenticated errors resolve `undefined` so cached/env
    * auth keeps working seamlessly. Unknown servers resolve `undefined`.
    */

@@ -66,6 +66,9 @@ Currently supported on Windows with WSL2 only.
 - Added `windowsHide: true` to `AcpProcess` and usage spawns so `agy.exe` and `wsl.exe` run without opening stray console windows.
 - Updated `src/debug-tools-log.ts` so opt-in tool diagnostics (`ANTIGRAVITY_ACP_DEBUG_TOOLS=1`) work on `win32`.
 
+### Authentication
+- `agy acp` signs in with `oauth-personal` (your own Google login) unless `ANTIGRAVITY_ACP_AUTH_METHOD` selects another method (`oauth-business`, `gemini-api-key`, `agent-platform`). An ambient `GEMINI_API_KEY` no longer switches to API-key auth by itself, and `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are passed to `agy` only when `ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key` or `agent-platform`.
+
 ### GUI & Quota Tracking
 - Compact ACP composer pill (`order: 1000`) showing the status-colored icon and active approval mode (`Auto`, `Accept edits`, `Ask`, `Plan`), with live profile and connection status in the hover tooltip.
 - Live Quota & resets card inside the ACP popover (`agy --print /usage --output-format json`, 60s cache per profile) with 5-hour and weekly progress bars, local reset times + countdowns, manual refresh, and `/agy-usage` slash command.
