@@ -1,7 +1,4 @@
-import { createHash } from "node:crypto"
-import { existsSync, mkdirSync, writeFileSync } from "node:fs"
-import { tmpdir } from "node:os"
-import { basename, join } from "node:path"
+import { removeSessionAttachments, saveSessionAttachment } from "./attachment-store.js"
 import { randomUUID } from "node:crypto"
 import type {
   LanguageModelV3,
@@ -1322,7 +1319,12 @@ export class SessionBridgeManager {
 
   async deleteSession(sessionID: string): Promise<void> {
     this.handledCheckpoints.delete(sessionID)
-    await this.resetSession(sessionID)
+    try {
+      await this.resetSession(sessionID)
+    } finally {
+      // The session is gone: so are the files saved for agy to open.
+      removeSessionAttachments(sessionID)
+    }
     const s = this.sessions.get(sessionID)
     if (s && !s.activeTurn && !s.startLock) {
       this.sessions.delete(sessionID)
@@ -2920,17 +2922,9 @@ export class SessionBridgeManager {
    * files saved under the temp folder (content-addressed) and referenced by agy's path.
    */
   attachmentOptions(sessionID: string, proc: AcpProcess): AttachmentOptions {
-    const dir = join(tmpdir(), "agy-acp-attachments", sessionID.replace(/[^\w.-]+/g, "_"))
     return {
       embeddedContext: proc.promptCapabilities?.embeddedContext === true,
-      save: (bytes, _mediaType, filename) => {
-        const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 12)
-        const safeName = (filename ? basename(filename) : "attachment").replace(/[^\w.-]+/g, "_").slice(-80) || "attachment"
-        const filePath = join(dir, `${hash}-${safeName}`)
-        mkdirSync(dir, { recursive: true })
-        if (!existsSync(filePath)) writeFileSync(filePath, bytes)
-        return proc.toAgyPath(filePath)
-      },
+      save: (bytes, _mediaType, filename) => proc.toAgyPath(saveSessionAttachment(sessionID, bytes, filename)),
     }
   }
 

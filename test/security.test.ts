@@ -12,6 +12,7 @@ import {
   writeProfilesRegistry,
 } from "../src/profiles.js"
 import { resolveWslPowershell } from "../src/wsl-stdio-bridge.js"
+import { attachmentsBaseDir, removeSessionAttachments, saveSessionAttachment, sessionAttachmentsDir } from "../src/attachment-store.js"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -299,5 +300,61 @@ describe("profiles registry file", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe("attachment store", () => {
+  test("session dirs are hashed (no traversal), private, and files are exclusive 0600", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sec-att-"))
+    try {
+      const base = attachmentsBaseDir(root)
+      const p1 = saveSessionAttachment("..", bytes("%PDF"), "../../evil.pdf", root)
+      expect(path.dirname(path.dirname(p1))).toBe(base)
+      expect(path.basename(path.dirname(p1))).toMatch(/^[0-9a-f]{32}$/)
+      expect(path.basename(p1)).toMatch(/^[0-9a-f]{12}-evil\.pdf$/)
+      expect(fs.readFileSync(p1, "utf8")).toBe("%PDF")
+      // Same content and name: the file is reused.
+      expect(saveSessionAttachment("..", bytes("%PDF"), "evil.pdf", root)).toBe(p1)
+      const p2 = saveSessionAttachment("../other", bytes("x"), undefined, root)
+      expect(path.dirname(p2)).not.toBe(path.dirname(p1))
+      expect(path.dirname(p2)).toBe(sessionAttachmentsDir("../other", root))
+      if (process.platform !== "win32") {
+        expect(fs.statSync(base).mode & 0o777).toBe(0o700)
+        expect(fs.statSync(path.dirname(p1)).mode & 0o777).toBe(0o700)
+        expect(fs.statSync(p1).mode & 0o777).toBe(0o600)
+      }
+      removeSessionAttachments("..", root)
+      expect(fs.existsSync(path.dirname(p1))).toBe(false)
+      expect(fs.existsSync(p2)).toBe(true)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  test.skipIf(process.platform === "win32")("a symlinked session directory is refused", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sec-att-"))
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sec-target-"))
+    try {
+      fs.mkdirSync(attachmentsBaseDir(root), { mode: 0o700 })
+      fs.symlinkSync(elsewhere, sessionAttachmentsDir("ses", root))
+      expect(() => saveSessionAttachment("ses", bytes("x"), "a.bin", root)).toThrow(/not a plain directory/)
+      expect(fs.readdirSync(elsewhere)).toEqual([])
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+      fs.rmSync(elsewhere, { recursive: true, force: true })
+    }
+  })
+
+  test("deleting a session removes its attachments", async () => {
+    const { bridge, calls } = makeBridge()
+    const prompt = [{ role: "user", content: [{ type: "text", text: "see" }, { type: "file", data: bytes("%PDF-9"), mediaType: "application/pdf", filename: "d.pdf" }] }]
+    await runTurn(bridge, "ses-del-att", prompt)
+    const line = calls.prompts[0].find((b: any) => b.type === "text" && b.text.includes("d.pdf"))?.text as string
+    const saved = /saved at (.+?)\. Open it from there\./.exec(line)?.[1]
+    expect(saved && fs.existsSync(saved)).toBe(true)
+    expect(path.dirname(saved!)).toBe(sessionAttachmentsDir("ses-del-att"))
+    await bridge.deleteSession("ses-del-att")
+    expect(fs.existsSync(path.dirname(saved!))).toBe(false)
+    await bridge.disposeAll()
   })
 })
