@@ -2038,7 +2038,8 @@ export default Plugin.define({
                       <span class="agy-activity-label" title={item()?.description || item()?.label}>{item()?.label}</span>
                       <span class="agy-activity-stats">
                         {formatActivityElapsed(activityNow() - (item()?.startedAt ?? activityNow()))}
-                        {` · ${item()?.toolCount ?? 0} ${item()?.toolCount === 1 ? "tool" : "tools"}`}
+                        {/* Estimates: agy doesn't say which subagent an inner call belongs to (and may send none). */}
+                        {(item()?.toolCount ?? 0) > 0 ? ` · ~${item()?.toolCount} ${item()?.toolCount === 1 ? "tool" : "tools"}` : ""}
                       </span>
                       <Show when={item()?.lastAction}>
                         {(action) => <span class="agy-activity-action" title={action()}>{action()}</span>}
