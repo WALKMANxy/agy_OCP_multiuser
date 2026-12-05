@@ -27,6 +27,7 @@ import {
   type AcpProfileConfig,
 } from "./profiles.js"
 import { AcpRpc, type AcpProfileInfo, type AcpUsageSummary } from "./rpc.js"
+import type { AcpActivityChanged } from "./activity.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 import { createAgyUsageFetcher, createUsagePushFilter } from "./usage.js"
 
@@ -125,6 +126,7 @@ export default Plugin.define({
 
       /** Set once the RPC is registered; used to push fresh quota to the GUI. */
       let emitUsageChanged: ((profileId: string, usage: AcpUsageSummary) => void) | undefined
+      let emitActivityChanged: ((event: AcpActivityChanged) => void) | undefined
 
       const createProfileRuntime = (profile: AcpProfileConfig): ProfileRuntime => {
         // After each finished turn (busy -> idle), refresh quota through the 60s cache and push
@@ -148,6 +150,7 @@ export default Plugin.define({
         }
         const bridge = new SessionBridgeManager(ctx, ctx.location.directory, onStateChanged, {
           profileId: profile.id,
+          onActivityChanged: (event) => emitActivityChanged?.(event),
           runner: profile.runner,
           readDefaults: () => readAcpDefaults(registryPath),
           onCatalogChanged: () => {
@@ -415,6 +418,10 @@ export default Plugin.define({
           const { force, profileId } = (input ?? {}) as { force?: boolean; profileId?: string }
           return Effect.promise(() => resolveRuntime(profileId).getUsage(Boolean(force)))
         },
+        getActivity: (input) => {
+          const { sessionID, profileId } = input as { sessionID: string; profileId: string }
+          return Effect.sync(() => runtimes.get(profileId)?.bridge.getActivity(sessionID) ?? { items: [] })
+        },
         listProfiles: () =>
           Effect.promise(async () => {
             const wslDistros = await listWslDistros()
@@ -505,6 +512,9 @@ export default Plugin.define({
       emitUsageChanged = (profileId, usage) => {
         Effect.runFork(rpcReg.events.emit("usageChanged", { profileId, usage } as any).pipe(Effect.catch(() => Effect.void)))
       }
+      emitActivityChanged = (event) => {
+        Effect.runFork(rpcReg.events.emit("activityChanged", { ...event }).pipe(Effect.catch(() => Effect.void)))
+      }
 
       for (const rt of staleRuntimes) {
         yield* Effect.forkScoped(
@@ -538,6 +548,7 @@ export default Plugin.define({
                           evt.type === "session.execution.interrupted"
                             ? "Interrupted by user"
                             : "Session execution failed",
+                          evt.type === "session.execution.interrupted" ? "cancelled" : "failed",
                         ),
                   ),
                 )

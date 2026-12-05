@@ -2,6 +2,7 @@ import {
   For,
   Show,
   createEffect,
+  createMemo,
   createSignal,
   createUniqueId,
   getOwner,
@@ -33,6 +34,11 @@ import {
   type AcpSessionState,
   type AcpUsageSummary,
 } from "./rpc.js"
+import {
+  formatActivityElapsed,
+  type AcpActivityChanged,
+  type AcpActivitySnapshot,
+} from "./activity.js"
 
 const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
@@ -136,8 +142,10 @@ function fmtResetLabel(resetTime: string | null, nowMs: number): string {
 
 /** Quota pill icons: a circle that fills with usage, in 5% steps (drawn in currentColor, so the pill's tone colors it). */
 const QUOTA_STEP = 5
-function quotaCircleSvg(percent: number): string {
-  const outline = `<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>`
+function quotaCircleSvg(percent: number, spinning = false): string {
+  const outline = spinning
+    ? `<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="27 14" stroke-linecap="round"><animateTransform attributeName="transform" type="rotate" from="0 8 8" to="360 8 8" dur="0.9s" repeatCount="indefinite"/></circle>`
+    : `<circle cx="8" cy="8" r="6.5" fill="none" stroke="currentColor" stroke-width="1.5"/>`
   if (percent <= 0) return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}</svg>`
   if (percent >= 100) {
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}<circle cx="8" cy="8" r="4.75" fill="currentColor"/></svg>`
@@ -148,8 +156,14 @@ function quotaCircleSvg(percent: number): string {
   const dash = ((percent / 100) * circumference).toFixed(3)
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">${outline}<circle cx="8" cy="8" r="${r}" fill="none" stroke="currentColor" stroke-width="${2 * r}" stroke-dasharray="${dash} ${circumference.toFixed(3)}" transform="rotate(-90 8 8)"/></svg>`
 }
-const QUOTA_ICONS: Readonly<Record<string, string>> = Object.fromEntries(
-  Array.from({ length: 100 / QUOTA_STEP + 1 }, (_, i) => [`quota${i * QUOTA_STEP}`, quotaCircleSvg(i * QUOTA_STEP)]),
+const PILL_ICONS: Readonly<Record<string, string>> = Object.fromEntries(
+  Array.from({ length: 100 / QUOTA_STEP + 1 }, (_, i) => {
+    const percent = i * QUOTA_STEP
+    return [
+      [`quota${percent}`, quotaCircleSvg(percent)],
+      [`activity${percent}`, quotaCircleSvg(percent, true)],
+    ]
+  }).flat(),
 )
 
 /** Percent used of a bucket, rounded up (0.27 remaining -> 73% used). */
@@ -331,6 +345,30 @@ const css = `
   font-weight: 500;
   line-height: 15px;
   color: var(--v2-text-text-muted, #aeaeae);
+}
+
+.agy-activity-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 8px;
+  font-size: 12px;
+}
+
+.agy-activity-label,
+.agy-activity-action {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agy-activity-stats,
+.agy-activity-action {
+  color: var(--v2-text-text-muted, #aeaeae);
+}
+
+.agy-activity-action {
+  grid-column: 1 / -1;
+  font-family: var(--font-mono, monospace);
 }
 
 .agy-mode-grid {
@@ -803,6 +841,10 @@ interface AcpRpcClient {
     input: { readonly force?: boolean; readonly profileId?: string },
     options?: RpcCallOptions,
   ): Promise<AcpUsageSummary>
+  getActivity(
+    input: { readonly sessionID: string; readonly profileId: string },
+    options?: RpcCallOptions,
+  ): Promise<AcpActivitySnapshot>
   listProfiles(
     input: Record<string, never>,
     options?: RpcCallOptions,
@@ -839,11 +881,16 @@ interface AcpRpcClient {
       handler: (event: { readonly data: { readonly profileId: string; readonly usage: AcpUsageSummary } }) => void | Promise<void>,
       options?: { readonly signal?: AbortSignal },
     ): () => void
+    on(
+      name: "activityChanged",
+      handler: (event: { readonly data: AcpActivityChanged }) => void,
+      options?: { readonly signal?: AbortSignal },
+    ): () => void
   }
 }
 
 export default Plugin.define({
-  icons: QUOTA_ICONS,
+  icons: PILL_ICONS,
   setup(ctx) {
     ctx.add(Style, css)
 
@@ -908,6 +955,36 @@ export default Plugin.define({
       ...(directory ? { location: { directory } } : {}),
       signal: ctx.signal,
     })
+
+    const activitySignals = new Map<string, [Accessor<AcpActivitySnapshot | undefined>, Setter<AcpActivitySnapshot | undefined>]>()
+    const activityRequested = new Set<string>()
+    const activityInFlight = new Set<string>()
+    const getActivitySignal = (key: string) => {
+      let entry = activitySignals.get(key)
+      if (!entry) {
+        entry = createSignal<AcpActivitySnapshot>()
+        activitySignals.set(key, entry)
+      }
+      return entry
+    }
+
+    const refreshActivity = async (sessionID: string, profileId: string, directory?: string) => {
+      const key = stateKey(sessionID, profileId)
+      if (!sessionID || ctx.signal.aborted || activityInFlight.has(key)) return
+      activityRequested.add(key)
+      activityInFlight.add(key)
+      const [read, set] = getActivitySignal(key)
+      const before = read()
+      try {
+        const snapshot = await getRpc().getActivity({ sessionID, profileId }, buildOpts(directory))
+        // A push received in flight is fresher than the requested snapshot.
+        if (!ctx.signal.aborted && read() === before) set(snapshot)
+      } catch {
+        // The next popover open retries; live updates can still arrive from the server.
+      } finally {
+        activityInFlight.delete(key)
+      }
+    }
 
     const refreshProfiles = async (directory?: string): Promise<ListProfilesOutput | undefined> => {
       if (ctx.signal.aborted) return undefined
@@ -1065,6 +1142,13 @@ export default Plugin.define({
         { signal: ctx.signal },
       )
     }
+    rpcEvents?.on(
+      "activityChanged",
+      ({ data }) => {
+        getActivitySignal(stateKey(data.sessionID, data.profileId))[1]({ items: data.items })
+      },
+      { signal: ctx.signal },
+    )
     const clearPillUsage = (profileId: string) => {
       pillUsageGeneration.set(profileId, (pillUsageGeneration.get(profileId) ?? 0) + 1)
       pillClearedAt.set(profileId, Date.now())
@@ -1707,6 +1791,19 @@ export default Plugin.define({
       }
       const profileInfo = () => profiles().find((p) => p.id === profileId())
       const state = () => getSessionSignal(stateKey(sessionID(), profileId()))[0]()
+      const activityById = createMemo(() => {
+        const items = getActivitySignal(stateKey(sessionID(), profileId()))[0]()?.items ?? []
+        return new Map(items.map((item) => [item.id, item]))
+      })
+      const activityIds = () => [...activityById().keys()]
+      const hasActivity = createMemo(() => activityById().size > 0)
+      const [activityNow, setActivityNow] = createSignal(Date.now())
+      createEffect(() => {
+        if (!hasActivity()) return
+        setActivityNow(Date.now())
+        const ticker = setInterval(() => setActivityNow(Date.now()), 1000)
+        onCleanup(() => clearInterval(ticker))
+      })
 
       /** The profile whose usage request is in flight (one per profile; a switch starts its own). */
       let loadingFor: string | undefined
@@ -1747,6 +1844,7 @@ export default Plugin.define({
         untrack(() => {
           void fetchState(sid, pid, dir, true)
           void loadUsage(false)
+          void refreshActivity(sid, pid, dir)
         })
       })
 
@@ -1927,6 +2025,29 @@ export default Plugin.define({
                 <span class="agy-alert-body">{info().text}</span>
               </div>
             )}
+          </Show>
+
+          <Show when={hasActivity()}>
+            <section class="agy-sec" aria-labelledby={`${uid}-running`}>
+              <span id={`${uid}-running`} class="agy-sec-title">Running now</span>
+              <For each={activityIds()}>
+                {(id) => {
+                  const item = () => activityById().get(id)
+                  return (
+                    <div class="agy-activity-row">
+                      <span class="agy-activity-label" title={item()?.description || item()?.label}>{item()?.label}</span>
+                      <span class="agy-activity-stats">
+                        {formatActivityElapsed(activityNow() - (item()?.startedAt ?? activityNow()))}
+                        {` · ${item()?.toolCount ?? 0} ${item()?.toolCount === 1 ? "tool" : "tools"}`}
+                      </span>
+                      <Show when={item()?.lastAction}>
+                        {(action) => <span class="agy-activity-action" title={action()}>{action()}</span>}
+                      </Show>
+                    </div>
+                  )
+                }}
+              </For>
+            </section>
           </Show>
 
           <div class="agy-sec">
@@ -2120,7 +2241,13 @@ export default Plugin.define({
           untrack(() => scheduleStartingPoll(sessionID, profileId, directory))
         }
 
-        const label = MODE_LABELS[activeMode]
+        const [readActivity] = untrack(() => getActivitySignal(key))
+        if (sessionID && !activityRequested.has(key)) {
+          untrack(() => void refreshActivity(sessionID, profileId, directory))
+        }
+        const count = readActivity()?.items.length ?? 0
+        const label = count ? `${count} ${count === 1 ? "agent" : "agents"} · ${MODE_LABELS[activeMode]}` : MODE_LABELS[activeMode]
+        const icons = ctx.icons as Readonly<Record<string, NonNullable<ComposerPillView["icon"]>>>
         let tone: ComposerPillTone | undefined
         let status = "Standby"
         if (state?.busy) {
@@ -2141,7 +2268,7 @@ export default Plugin.define({
 
         const profileName =
           profiles().find((p) => p.id === profileId)?.name ?? "Antigravity ACP"
-        const baseTitle = `${profileName} — ${status}`
+        const baseTitle = `${profileName} - ${status}${count ? ` · ${count} ${count === 1 ? "agent" : "agents"}` : ""}`
 
         // Quota: load once here; the server pushes fresh numbers after each finished turn.
         if (!pillUsageRequested.has(profileId)) {
@@ -2156,13 +2283,13 @@ export default Plugin.define({
         const group = usage ? quotaGroupForModel(usage.groups, model?.modelID) : undefined
         const buckets = group ? group.buckets : (usage?.groups ?? []).flatMap((g) => g.buckets)
         if (buckets.length === 0) {
-          return { icon: "brain", label, title: baseTitle, tone }
+          return { icon: count ? icons.activity0 : "brain", label, title: baseTitle, tone }
         }
         const percent = Math.max(...buckets.map(bucketUsedPercent))
         const step = Math.min(100, Math.max(0, Math.round(percent / QUOTA_STEP) * QUOTA_STEP))
         const quotaTone: ComposerPillTone | undefined = percent >= 90 ? "danger" : percent >= 75 ? "warning" : undefined
         return {
-          icon: (ctx.icons as Readonly<Record<string, NonNullable<ComposerPillView["icon"]>>>)[`quota${step}`] ?? "brain",
+          icon: icons[`${count ? "activity" : "quota"}${step}`] ?? "brain",
           label: percent >= 75 ? `${percent}% · ${label}` : label,
           title: `${baseTitle}${group ? ` (${group.name})` : ""}`,
           tone: quotaTone ?? tone,

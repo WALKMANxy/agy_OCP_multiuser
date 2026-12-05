@@ -1,4 +1,5 @@
 import { removeSessionAttachments, saveSessionAttachment } from "./attachment-store.js"
+import { formatActivityElapsed, type AcpActivityChanged, type AcpActivityItem, type AcpActivitySnapshot } from "./activity.js"
 import { redactedErrorMessage, redactErrorInPlace, redactSecrets } from "./redact.js"
 import { randomUUID } from "node:crypto"
 import type {
@@ -186,18 +187,21 @@ interface ActiveTurn {
   readonly bufferedParts: LanguageModelV3StreamPart[]
   openTextId?: string
   openReasoningId?: string
+  pendingReasoningWhitespace?: string
   partSeq: number
   readonly activeNativeTools: Map<string, string>
   /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
   nativeToolText?: Map<string, string>
-  /** agy invoke_subagent call ID -> display label ("Role (type)"). */
-  subagentLabels?: Map<string, string>
+  /** null after the ACP turn has ended; late updates cannot resurrect its activity. */
+  subagents?: Map<string, AcpActivityItem> | null
+  finishedSubagents?: Set<string>
   /** invoke_subagent calls whose inner conversation has not been seen yet, oldest first. */
   unmatchedSubagents?: string[]
-  /** Inner subagent conversation ID (prefix of its tool call IDs) -> label. */
-  subagentPrefixes?: Map<string, string>
-  /** Inner subagent tool calls already announced. */
+  /** Inner conversation prefix -> invoke_subagent call ID (null when unassigned). */
+  subagentPrefixes?: Map<string, string | null>
+  /** Inner subagent tool calls already counted. */
   subagentInnerSeen?: Set<string>
+  activityTimer?: ReturnType<typeof setTimeout>
   /** Progress lines waiting for the current text/reasoning block to close. */
   progressQueue?: string[]
   readonly relayedUpdateIds: Set<string>
@@ -246,6 +250,7 @@ interface BridgeSession {
   lastTitleSent?: string
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
+  activitySentAt?: number
   startLock?: Promise<void>
   /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
   startGeneration: number
@@ -576,11 +581,42 @@ function redactNullable(text: string | null): string | null {
   return text === null ? null : redactSecrets(text)
 }
 
+function activityLine(text: string, limit: number): string {
+  const line = redactSecrets(text).replace(/\s+/g, " ").trim()
+  return line.length > limit ? `${line.slice(0, limit - 1)}…` : line
+}
+
+function subagentSummary(update: AcpSessionUpdate): string {
+  const output = update.rawOutput
+  let text = typeof output === "string" ? output : ""
+  if (!text && output && typeof output === "object") {
+    const fields = Object.entries(output)
+    for (const key of ["summary", "result", "response", "output", "message", "text"]) {
+      const field = fields.find(([name]) => name.toLowerCase() === key)?.[1]
+      if (typeof field === "string" && field.trim()) {
+        text = field
+        break
+      }
+    }
+  }
+  if (!text.trim() && Array.isArray(update.content)) {
+    for (const block of update.content as { type?: string; text?: string; content?: { type?: string; text?: string } }[]) {
+      const part = block?.type === "text" ? block : block?.content
+      if (part?.type === "text" && typeof part.text === "string" && part.text.trim()) {
+        text = part.text
+        break
+      }
+    }
+  }
+  return activityLine(text.trim().split(/\r\n?|\n/, 1)[0] ?? "", 160)
+}
+
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
   private catalog: readonly AcpDiscoveredModel[] = FALLBACK_MODELS
   private onStateChanged?: (sessionID: string) => void
+  private readonly onActivityChanged?: (event: AcpActivityChanged) => void
   private onCatalogChanged?: () => void
   private discoverModelsFn: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
   private createProcFn: (options: AcpProcessOptions) => AcpProcess
@@ -629,6 +665,7 @@ export class SessionBridgeManager {
       readonly profileId?: string
       readonly runner?: AcpRunnerConfig
       readonly onCatalogChanged?: () => void
+      readonly onActivityChanged?: (event: AcpActivityChanged) => void
       readonly discoverModels?: (cwd: string) => Promise<readonly AcpDiscoveredModel[]>
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
@@ -647,6 +684,7 @@ export class SessionBridgeManager {
       resolvePowershell: options?.wslInterop?.resolvePowershell ?? ((distro) => resolveWslPowershell(distro)),
     }
     this.profileId = options?.profileId || ACP_PROVIDER_ID
+    this.onActivityChanged = options?.onActivityChanged
     this.runner = options?.runner ?? { type: "native" }
     // Code Mode ("OpenCode tools", including real OpenCode subagents) is on by default for
     // every runner; the stored defaults can turn it off for new threads. WSL profiles reach
@@ -1415,6 +1453,7 @@ export class SessionBridgeManager {
     this.mcpRelay.revokeSession(sessionID)
     const s = this.sessions.get(sessionID)
     if (s) {
+      if (s.activeTurn) this.endSubagentActivity(s, s.activeTurn, "cancelled")
       let claim = s.hold?.ref()
       // Publish a completion barrier BEFORE doing anything async: joiners in
       // ensureAcpSession (and its stale-start retry) await this lock, so a
@@ -1608,10 +1647,15 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
-  async handleInterrupt(sessionID: string, reason = "Cancelled"): Promise<void> {
+  async handleInterrupt(
+    sessionID: string,
+    reason = "Cancelled",
+    subagentStatus: "cancelled" | "failed" = "cancelled",
+  ): Promise<void> {
     const s = this.sessions.get(sessionID)
     if (!s?.activeTurn) return
     const turn = s.activeTurn
+    this.endSubagentActivity(s, turn, subagentStatus)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1658,6 +1702,7 @@ export class SessionBridgeManager {
     rawFinish: string,
     local = false,
   ): void {
+    this.endSubagentActivity(s, turn, rawFinish === "plugin_unloaded" ? "cancelled" : "failed")
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1721,6 +1766,9 @@ export class SessionBridgeManager {
 
   async disposeAll(): Promise<void> {
     this.disposed = true
+    for (const s of this.sessions.values()) {
+      if (s.activeTurn) this.endSubagentActivity(s, s.activeTurn, "cancelled")
+    }
     // Let an in-flight spare warm settle, then dispose it so zero orphan procs leak.
     const warmLock = this.warmSpareLock
     if (warmLock) {
@@ -2303,6 +2351,7 @@ export class SessionBridgeManager {
     s.pendingFreshHandoff = undefined
     if (s.activeTurn) {
       const turn = s.activeTurn
+      this.endSubagentActivity(s, turn, "failed")
       if (turn.flushTimer) {
         clearTimeout(turn.flushTimer)
         turn.flushTimer = undefined
@@ -2726,35 +2775,94 @@ export class SessionBridgeManager {
     this.emitPart(turn, { type: "reasoning-end", id, ...meta })
   }
 
-  /** Tool calls made inside one of agy's subagents (IDs `<conversation>:<call>`): progress lines, not cards. */
-  private handleSubagentInnerCall(turn: ActiveTurn, update: AcpSessionUpdate, callId: string): void {
-    const prefix = callId.slice(0, callId.indexOf(":"))
-    let label = turn.subagentPrefixes?.get(prefix)
-    if (label === undefined) {
-      const invokeId = turn.unmatchedSubagents?.shift()
-      label = (invokeId && turn.subagentLabels?.get(invokeId)) || "subagent"
-      ;(turn.subagentPrefixes ??= new Map()).set(prefix, label)
+  getActivity(sessionID: string): AcpActivitySnapshot {
+    const subagents = this.sessions.get(sessionID)?.activeTurn?.subagents
+    return { items: subagents && !isEphemeralSession(sessionID) ? [...subagents.values()] : [] }
+  }
+
+  private publishActivity(s: BridgeSession, turn: ActiveTurn): void {
+    if (!this.onActivityChanged || isEphemeralSession(s.sessionID) || s.activeTurn !== turn) return
+    const send = () => {
+      if (turn.activityTimer) clearTimeout(turn.activityTimer)
+      turn.activityTimer = undefined
+      if (s.activeTurn !== turn) return
+      if (turn.subagents?.size) s.activitySentAt = performance.now()
+      try {
+        this.onActivityChanged?.({
+          profileId: this.profileId,
+          sessionID: s.sessionID,
+          ...this.getActivity(s.sessionID),
+        })
+      } catch {}
     }
-    const short = label.replace(/ \(.*\)$/, "")
+    const remaining = s.activitySentAt === undefined ? 0 : 1000 - (performance.now() - s.activitySentAt)
+    if (!turn.subagents?.size || remaining <= 0) send()
+    else turn.activityTimer ??= setTimeout(send, Math.ceil(remaining))
+  }
+
+  private startSubagent(s: BridgeSession, turn: ActiveTurn, callId: string, rawInput: unknown): void {
+    if (turn.subagents === null || turn.finishedSubagents?.has(callId)) return
+    const args = rawInput as Record<string, unknown> | undefined
+    const role = typeof args?.Role === "string" ? activityLine(args.Role, 100) : ""
+    const type = typeof args?.TypeName === "string" ? activityLine(args.TypeName, 50) : ""
+    const label = `${role || "subagent"}${type ? ` (${type})` : ""}`
+    const description = typeof args?.Prompt === "string" ? activityLine(args.Prompt, 160) : ""
+    ;(turn.subagents ??= new Map()).set(callId, {
+      id: callId, kind: "subagent", label, description, startedAt: Date.now(), toolCount: 0,
+    })
+    ;(turn.unmatchedSubagents ??= []).push(callId)
+    this.emitProgress(turn, `▸ Subagent ${label} started${description ? `: ${description}` : ""}`)
+    this.publishActivity(s, turn)
+  }
+
+  private emitSubagentFinish(turn: ActiveTurn, item: AcpActivityItem, status: string, summary = ""): void {
+    const elapsed = formatActivityElapsed(Date.now() - item.startedAt)
+    const tools = item.toolCount ? ` · ${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""
+    this.emitProgress(turn, `${status === "completed" ? "✓" : "✗"} Subagent ${item.label} ${status} in ${elapsed}${tools}${summary ? `: ${summary}` : ""}`)
+  }
+
+  private endSubagentActivity(s: BridgeSession, turn: ActiveTurn, status: string): void {
+    const subagents = turn.subagents
+    turn.subagents = null
+    turn.unmatchedSubagents = undefined
+    turn.subagentPrefixes = undefined
+    turn.subagentInnerSeen = undefined
+    turn.finishedSubagents = undefined
+    if (!subagents?.size) return
+    for (const item of subagents.values()) this.emitSubagentFinish(turn, item, status)
+    this.publishActivity(s, turn)
+  }
+
+  /** agy sends inner calls as `<conversation>:<call>`, without their parent invoke ID. */
+  private handleSubagentInnerCall(s: BridgeSession, turn: ActiveTurn, update: AcpSessionUpdate, callId: string): void {
+    if (!turn.subagents?.size) return
+    const prefix = callId.slice(0, callId.indexOf(":"))
+    let invokeId = turn.subagentPrefixes?.get(prefix)
+    if (invokeId === undefined) {
+      invokeId = turn.unmatchedSubagents?.shift() ?? null
+      ;(turn.subagentPrefixes ??= new Map()).set(prefix, invokeId)
+    }
+    const item = invokeId ? turn.subagents.get(invokeId) : undefined
+    if (!item) return
     const seen = (turn.subagentInnerSeen ??= new Set())
+    if (seen.has(callId)) return
+    seen.add(callId)
     const name = String(update.name ?? update.kind ?? "tool")
     const rawInput = update.rawInput ?? update.args ?? {}
     const { toolName, input } = mapNativeTool(name, update.kind, rawInput)
-    if (!seen.has(callId)) {
-      seen.add(callId)
-      const args = (input ?? {}) as Record<string, unknown>
-      const pick = ["command", "filePath", "pattern", "path", "url", "query"].map((k) => args[k]).find((v) => typeof v === "string" && v.trim())
-      const summary = String(pick ?? update.title ?? "").replace(/\s+/g, " ").trim()
-      const clipped = summary.length > 160 ? `${summary.slice(0, 159)}…` : summary
-      this.emitProgress(turn, `[${short}] ${toolName.replace(/^acp_/, "")}${clipped ? `: ${clipped}` : ""}`)
-    }
-    const status = String(update.status ?? "")
-    if (status === "failed" || status === "error") {
-      this.emitProgress(turn, `[${short}] ${toolName.replace(/^acp_/, "")} failed`)
-    }
+    const args = (input ?? {}) as Record<string, unknown>
+    const detail = ["command", "filePath", "pattern", "path", "url", "query"]
+      .map((key) => args[key])
+      .find((value) => typeof value === "string" && value.trim())
+    const tool = toolName.replace(/^acp_/, "")
+    const title = String(detail ?? update.title ?? "").trim()
+    const lastAction = activityLine(`${tool.charAt(0).toUpperCase()}${tool.slice(1)}${title ? `: ${title}` : ""}`, 120)
+    turn.subagents.set(item.id, { ...item, toolCount: item.toolCount + 1, lastAction })
+    this.publishActivity(s, turn)
   }
 
   private closeOpenBlocks(turn: ActiveTurn): void {
+    turn.pendingReasoningWhitespace = undefined
     if (turn.openReasoningId) {
       const id = turn.openReasoningId
       turn.openReasoningId = undefined
@@ -2778,6 +2886,7 @@ export class SessionBridgeManager {
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
     redactErrorInPlace(error)
+    if (turn.progressQueue?.length) this.closeOpenBlocks(turn)
     const ctrl = this.detachController(turn)
     if (!ctrl) {
       turn.bufferedParts.push({ type: "error", error })
@@ -2817,6 +2926,10 @@ export class SessionBridgeManager {
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
+      if (!turn.openReasoningId && !text.trim()) {
+        turn.pendingReasoningWhitespace = (turn.pendingReasoningWhitespace ?? "") + text
+        return
+      }
       if (turn.openTextId) {
         const tid = turn.openTextId
         turn.openTextId = undefined
@@ -2837,14 +2950,16 @@ export class SessionBridgeManager {
       this.emitPart(turn, {
         type: "reasoning-delta",
         id: turn.openReasoningId,
-        delta: text,
+        delta: (turn.pendingReasoningWhitespace ?? "") + text,
       })
+      turn.pendingReasoningWhitespace = undefined
       return
     }
 
     if (kind === "agent_message_chunk") {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
+      turn.pendingReasoningWhitespace = undefined
 
       if (API_ERROR_ABORT_PATTERN.test(text)) {
         turn.abortedOnApiError = true
@@ -2929,9 +3044,9 @@ export class SessionBridgeManager {
       const callId = String(update.toolCallId ?? "")
       if (!callId || turn.relayedUpdateIds.has(callId)) return
 
-      // Calls made inside one of agy's own subagents: progress lines, not top-level cards.
+      // Calls inside agy's own subagents only update their live status.
       if (callId.includes(":") && !turn.activeNativeTools.has(callId)) {
-        this.handleSubagentInnerCall(turn, update, callId)
+        this.handleSubagentInnerCall(s, turn, update, callId)
         return
       }
 
@@ -2959,14 +3074,7 @@ export class SessionBridgeManager {
             : input,
         )
         ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
-        if (name === "invoke_subagent") {
-          const args = rawInput as Record<string, unknown>
-          const role = typeof args?.Role === "string" && args.Role.trim() ? args.Role.trim() : "subagent"
-          const type = typeof args?.TypeName === "string" && args.TypeName.trim() ? ` (${args.TypeName.trim()})` : ""
-          ;(turn.subagentLabels ??= new Map()).set(callId, `${role}${type}`)
-          ;(turn.unmatchedSubagents ??= []).push(callId)
-          this.emitProgress(turn, `▸ Subagent ${role}${type} started`)
-        }
+        if (name === "invoke_subagent") this.startSubagent(s, turn, callId, rawInput)
         this.emitPart(turn, {
           type: "tool-input-start",
           id: nativeToolPartId(callId),
@@ -2995,12 +3103,14 @@ export class SessionBridgeManager {
 
       if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
         turn.activeNativeTools.delete(callId)
-        const subagentLabel = turn.subagentLabels?.get(callId)
-        if (subagentLabel !== undefined) {
-          turn.subagentLabels?.delete(callId)
+        const subagent = turn.subagents?.get(callId)
+        if (subagent) {
+          turn.subagents?.delete(callId)
+          ;(turn.finishedSubagents ??= new Set()).add(callId)
           const left = turn.unmatchedSubagents?.indexOf(callId) ?? -1
           if (left >= 0) turn.unmatchedSubagents?.splice(left, 1)
-          this.emitProgress(turn, `${status === "completed" ? "✓" : "✗"} Subagent ${subagentLabel} ${status}`)
+          this.emitSubagentFinish(turn, subagent, status === "error" ? "failed" : status, subagentSummary(update))
+          this.publishActivity(s, turn)
         }
         const isError = status !== "completed"
         const resultPayload = extractToolContentText(update)
@@ -3683,6 +3793,7 @@ export class SessionBridgeManager {
           pending
             .then((res) => {
               if (turn.abortedOnApiError || bridge.disposed) return
+              bridge.endSubagentActivity(s, turn, res?.stopReason === "cancelled" ? "cancelled" : "ended")
               turn.promptSettled = true
               turn.promptResult = res
               // Only a turn that really ran counts (a cancelled one retries the handoff).
@@ -3714,6 +3825,7 @@ export class SessionBridgeManager {
             })
             .catch((err) => {
               if (turn.abortedOnApiError || bridge.disposed) return
+              bridge.endSubagentActivity(s, turn, "failed")
               turn.promptSettled = true
               // Everything below surfaces this message (UI, RPC state, storage, tool results to agy).
               const error = redactErrorInPlace(err instanceof Error ? err : new Error(String(err)))

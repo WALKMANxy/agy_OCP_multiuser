@@ -122,6 +122,24 @@ const sessionIdSchema = {
   additionalProperties: false,
 } as const
 
+const activityItemsSchema = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      id: { type: "string" },
+      kind: { type: "string", enum: ["subagent"] },
+      label: { type: "string" },
+      description: { type: "string" },
+      startedAt: { type: "number" },
+      toolCount: { type: "integer", minimum: 0 },
+      lastAction: { type: "string" },
+    },
+    required: ["id", "kind", "label", "description", "startedAt", "toolCount"],
+    additionalProperties: false,
+  },
+} as const
+
 const stateSchema = {
   type: "object",
   properties: {
@@ -306,6 +324,15 @@ export const AcpRpc = Rpc.define({
       },
       output: usageSchema,
     },
+    getActivity: {
+      input: { ...sessionIdSchema, required: ["sessionID", "profileId"] },
+      output: {
+        type: "object",
+        properties: { items: activityItemsSchema },
+        required: ["items"],
+        additionalProperties: false,
+      },
+    },
     listProfiles: {
       input: {
         type: "object",
@@ -411,6 +438,18 @@ export const AcpRpc = Rpc.define({
     },
   },
   events: {
+    activityChanged: {
+      schema: {
+        type: "object",
+        properties: {
+          profileId: { type: "string" },
+          sessionID: { type: "string" },
+          items: activityItemsSchema,
+        },
+        required: ["profileId", "sessionID", "items"],
+        additionalProperties: false,
+      } as const,
+    },
     /** Fresh quota after a finished turn (agy /usage through the 60s cache); drives the pill's circle. */
     usageChanged: {
       schema: {

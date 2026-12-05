@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
+import type { AcpActivityChanged } from "../src/activity.js"
+import type { AcpPromptResult, AcpProcessOptions, AcpSessionUpdate } from "../src/acp-client.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 let previousPreamble: string | undefined
@@ -37,9 +39,52 @@ const invoke = (id: string, role: string, status: string) => ({
   rawInput: { Prompt: `Task for ${role}`, Role: role, TypeName: "research" },
 })
 
+function mockProc(prompt: (sid: string) => Promise<AcpPromptResult>) {
+  return {
+    isClosed: false,
+    initialize: async () => ({}),
+    authenticate: async () => ({}),
+    newSession: async () => ({ sessionId: "acp-sub" }),
+    resumeSession: async (params: { sessionId: string }) => ({ sessionId: params.sessionId }),
+    setModel: async () => {},
+    setMode: async () => {},
+    setConfigOption: async () => {},
+    closeSession: async () => {},
+    notifyCancel: () => {},
+    cancel: async () => {},
+    prompt,
+    dispose: async () => {},
+  } as any
+}
+
+async function startTurn(bridge: SessionBridgeManager) {
+  return bridge.createLanguageModel("gemini-4-neon").doStream({
+    prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
+    headers: { "x-opencode-session-id": "ses-sub" },
+  })
+}
+
+async function readParts(stream: Awaited<ReturnType<typeof startTurn>>["stream"]) {
+  const reader = stream.getReader()
+  const parts: any[] = []
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) return parts
+    parts.push(value)
+  }
+}
+
+const thought = (text: string) => ({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text } })
+const message = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+const progressLines = (parts: any[]) => parts
+  .filter((p) => p.type === "reasoning-delta" && String(p.id).startsWith("p_"))
+  .flatMap((p) => p.delta.trimEnd().split("\n"))
+
 /** Shape recorded from agy 1.5.24 (`agy acp`) running two research subagents in parallel. */
 const RECORDED = [
-  { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Planning two subagents." } },
+  thought(""),
+  thought(" \n"),
+  thought("Planning two subagents."),
   invoke("call_16630839837705979474", "Directory Lister", "in_progress"),
   invoke("call_16630839837705980889", "README Reader", "in_progress"),
   {
@@ -60,46 +105,24 @@ const RECORDED = [
     rawInput: { CommandLine: "Get-ChildItem -Force -LiteralPath 'D:\\repo'" },
     rawOutput: { output: "README.md" },
   },
-  invoke("call_16630839837705979474", "Directory Lister", "completed"),
-  invoke("call_16630839837705980889", "README Reader", "completed"),
-  { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Both done." } },
+  message("Both"),
+  { ...invoke("call_16630839837705979474", "Directory Lister", "completed"), rawOutput: { Summary: "Found README.md\nIgnore this detail" } },
+  { ...invoke("call_16630839837705980889", "README Reader", "failed"), rawOutput: `password=some-test-value ${"x".repeat(200)}` },
+  message(" done."),
+  thought(""),
+  thought("\n "),
 ]
 
 describe("agy's own subagents", () => {
-  test("show as agy_subagent cards plus progress lines; inner calls never become top-level cards", async () => {
+  test("keep cards and batch only start/finish milestones without splitting streamed text", async () => {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       discoverModels: async () => [],
-      createProc: ({ onUpdate }: any) =>
-        ({
-          isClosed: false,
-          initialize: async () => ({}),
-          authenticate: async () => ({}),
-          newSession: async () => ({ sessionId: "acp-sub" }),
-          resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
-          setModel: async () => {},
-          setMode: async () => {},
-          setConfigOption: async () => {},
-          closeSession: async () => {},
-          notifyCancel: () => {},
-          cancel: async () => {},
-          prompt: async (sid: string) => {
-            for (const update of RECORDED) onUpdate?.(sid, update)
-            return { stopReason: "end_turn" }
-          },
-          dispose: async () => {},
-        }) as any,
+      createProc: ({ onUpdate }) => mockProc(async (sid) => {
+        for (const update of RECORDED) onUpdate?.(sid, update)
+        return { stopReason: "end_turn" }
+      }),
     })
-    const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
-      prompt: [{ role: "user", content: [{ type: "text", text: "go" }] }],
-      headers: { "x-opencode-session-id": "ses-sub" },
-    } as any)
-    const reader = res.stream.getReader()
-    const parts: any[] = []
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      parts.push(value)
-    }
+    const parts = await readParts((await startTurn(bridge)).stream)
 
     const calls = parts.filter((p) => p.type === "tool-call")
     expect(calls.map((p) => [p.toolName, JSON.parse(p.input).description])).toEqual([
@@ -110,15 +133,18 @@ describe("agy's own subagents", () => {
     // The inner run_command is not a top-level card.
     expect(parts.some((p) => String(p.toolCallId ?? p.id ?? "").includes("489aadaa"))).toBe(false)
 
-    const progress = parts
-      .filter((p) => p.type === "reasoning-delta" && String(p.id).startsWith("p_"))
-      .map((p) => p.delta)
-      .join("")
-    expect(progress).toContain("▸ Subagent Directory Lister (research) started")
-    expect(progress).toContain("▸ Subagent README Reader (research) started")
-    expect(progress).toContain("[Directory Lister] bash: Get-ChildItem -Force -LiteralPath 'D:\\repo'")
-    expect(progress).toContain("✓ Subagent Directory Lister (research) completed")
-    expect(progress).toContain("✓ Subagent README Reader (research) completed")
+    const progress = progressLines(parts)
+    expect(progress).toEqual([
+      "▸ Subagent Directory Lister (research) started: Task for Directory Lister",
+      "▸ Subagent README Reader (research) started: Task for README Reader",
+      expect.stringMatching(/^✓ Subagent Directory Lister \(research\) completed in .+ · 1 tool: Found README\.md$/),
+      expect.stringMatching(/^✗ Subagent README Reader \(research\) failed in .+: password=<redacted> x+…$/),
+    ])
+    expect(progress[3].split(": ")[1]).toHaveLength(160)
+    const reasoning = parts.filter((p) => p.type === "reasoning-delta")
+    expect(reasoning[0].delta).toBe(" \nPlanning two subagents.")
+    expect(reasoning.length).toBe(4) // real thought, two starts, one batch for both finishes
+    expect(parts.indexOf(reasoning.at(-1))).toBeGreaterThan(parts.findIndex((p) => p.type === "text-end"))
 
     // Well-formed: no text or reasoning delta outside its open block, every start ended.
     const open = new Set<string>()
@@ -130,5 +156,120 @@ describe("agy's own subagents", () => {
     expect([...open]).toEqual([])
     expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe("Both done.")
     await bridge.disposeAll()
+  })
+
+  test("publishes a trailing snapshot, counts each inner call once, and immediately clears the last agent", async () => {
+    const events: AcpActivityChanged[] = []
+    const trailing = Promise.withResolvers<void>()
+    const prompt = Promise.withResolvers<AcpPromptResult>()
+    let update!: (value: AcpSessionUpdate) => void
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      profileId: "antigravity-acp-testing",
+      discoverModels: async () => [],
+      onActivityChanged: (event) => {
+        events.push(event)
+        if (events.length === 2) trailing.resolve()
+      },
+      createProc: ({ onUpdate }) => mockProc((sid) => {
+        update = (value) => onUpdate?.(sid, value)
+        return prompt.promise
+      }),
+    })
+    try {
+      const parts = readParts((await startTurn(bridge)).stream)
+      update(invoke("call_a", "Lister", "in_progress"))
+      update(invoke("call_b", "Reader", "in_progress"))
+      expect(events).toHaveLength(1)
+      expect(events[0]).toMatchObject({
+        profileId: "antigravity-acp-testing", sessionID: "ses-sub",
+        items: [{ id: "call_a", kind: "subagent", startedAt: expect.any(Number), toolCount: 0 }],
+      })
+      const call = (id: string, command: string) => ({
+        sessionUpdate: "tool_call", toolCallId: id, name: "run_command", kind: "execute",
+        rawInput: { CommandLine: command },
+      })
+      for (let i = 0; i < 1200; i++) {
+        const inner = call(`inner-a:call_${i}`, `dir ${i}`)
+        update(inner)
+        update({ ...inner, sessionUpdate: "tool_call_update", status: "failed" })
+      }
+      update(call("inner-b:call_1", `npm test\npassword=some-test-value ${"x".repeat(150)}`))
+      const snapshot = bridge.getActivity("ses-sub")
+      expect(snapshot.items).toMatchObject([
+        { id: "call_a", toolCount: 1200, lastAction: "Bash: dir 1199" },
+        { id: "call_b", toolCount: 1, description: "Task for Reader" },
+      ])
+      expect(snapshot.items[1]?.lastAction).toMatch(/^Bash: npm test password=<redacted> x+…$/)
+      expect(snapshot.items[1]?.lastAction).toHaveLength(120)
+      expect(bridge.getActivity("ses-other")).toEqual({ items: [] })
+      expect(events).toHaveLength(1)
+      await trailing.promise
+      expect(events[1].items).toEqual(snapshot.items)
+
+      update(invoke("call_a", "Lister", "completed"))
+      update(invoke("call_b", "Reader", "cancelled"))
+      expect(events).toHaveLength(3)
+      expect(events[2].items).toEqual([])
+      expect(bridge.getActivity("ses-sub")).toEqual({ items: [] })
+      prompt.resolve({ stopReason: "end_turn" })
+      expect(progressLines(await parts)).toEqual([
+        expect.stringContaining("Lister (research) started"),
+        expect.stringContaining("Reader (research) started"),
+        expect.stringMatching(/Lister \(research\) completed in .+ · 1200 tools$/),
+        expect.stringMatching(/Reader \(research\) cancelled in .+ · 1 tool$/),
+      ])
+      expect(events).toHaveLength(3)
+    } finally {
+      prompt.resolve({ stopReason: "cancelled" })
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each([
+    ["turn ends", "ended"],
+    ["turn cancels", "cancelled"],
+    ["prompt fails", "failed"],
+    ["process exits", "failed"],
+    ["reset", "cancelled"],
+    ["delete", "cancelled"],
+    ["dispose", "cancelled"],
+  ])("clears unconfirmed agents when %s", async (ending, status) => {
+    const events: AcpActivityChanged[] = []
+    const prompt = Promise.withResolvers<AcpPromptResult>()
+    let handlers!: AcpProcessOptions
+    let extendTurn!: () => void
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      onActivityChanged: (event) => events.push(event),
+      createProc: (options) => mockProc((sid) => {
+        handlers = options
+        extendTurn = () => handlers.onUpdate?.(sid, invoke("call_late", "Late", "in_progress"))
+        options.onUpdate?.(sid, invoke("call_a", "Lister", "in_progress"))
+        options.onUpdate?.(sid, invoke("call_b", "Reader", "in_progress"))
+        return prompt.promise
+      }),
+    })
+    try {
+      const parts = readParts((await startTurn(bridge)).stream)
+      expect(bridge.getActivity("ses-sub").items).toHaveLength(2)
+      expect(events).toHaveLength(1)
+      if (ending === "turn ends") prompt.resolve({ stopReason: "end_turn" })
+      if (ending === "turn cancels") prompt.resolve({ stopReason: "cancelled" })
+      if (ending === "prompt fails") prompt.reject(new Error("Prompt failed"))
+      if (ending === "process exits") handlers.onExit?.(1, null, "")
+      if (ending === "reset") await bridge.resetSession("ses-sub")
+      if (ending === "delete") await bridge.deleteSession("ses-sub")
+      if (ending === "dispose") await bridge.disposeAll()
+      expect(progressLines(await parts).slice(2)).toEqual([
+        expect.stringContaining(`✗ Subagent Lister (research) ${status}`),
+        expect.stringContaining(`✗ Subagent Reader (research) ${status}`),
+      ])
+      extendTurn()
+      expect(bridge.getActivity("ses-sub")).toEqual({ items: [] })
+      expect(events.map((event) => event.items.length)).toEqual([1, 0])
+    } finally {
+      prompt.resolve({ stopReason: "cancelled" })
+      await bridge.disposeAll()
+    }
   })
 })
