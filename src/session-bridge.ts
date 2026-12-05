@@ -82,23 +82,34 @@ const BUSY_TEXT = "Another Antigravity process is still using this conversation.
 const LOCK_UNAVAILABLE_TEXT = "Antigravity could not take the single-writer lock, so nothing was started."
 const RESET_BUSY_TEXT = "Another Antigravity process is still using this conversation, so it was not reset."
 
+const MODE_LABELS: Record<AcpMode, string> = {
+  auto: "Auto",
+  "accept-edits": "Accept edits",
+  default: "Ask",
+  plan: "Plan (read-only)",
+}
+
+/** How restrictive a mode is: a higher rank lets agy do less without asking. */
+const MODE_RANK: Record<AcpMode, number> = { auto: 0, "accept-edits": 1, default: 2, plan: 3 }
+
+/**
+ * A mode switch failed while agy may be running a more permissive mode: the turn must not
+ * run (e.g. Plan or Ask requested, but agy could still be in Auto).
+ */
+class ModeNotAppliedError extends Error {
+  constructor(mode: AcpMode, cause: unknown) {
+    const why = redactedErrorMessage(cause)
+    super(`Could not switch Antigravity to ${MODE_LABELS[mode] ?? mode} mode, so this turn was not run: ${why}`)
+    this.name = "ModeNotAppliedError"
+  }
+}
+
 /**
  * Thrown when an in-flight `ensureAcpSession` start is invalidated by a
  * concurrent `setCodeMode()` / `resetSession()` (mode flip or generation bump).
  * The stale proc is disposed without being installed; the caller retries once
  * with the current mode.
  */
-/** Plan mode (read-only) could not be applied: the turn must not run in agy's default mode. */
-class ModeNotAppliedError extends Error {
-  constructor(mode: string, cause: unknown) {
-    const why = redactedErrorMessage(cause)
-    super(
-      `Could not switch Antigravity to ${mode === "plan" ? "Plan (read-only)" : `"${mode}"`} mode, so this turn was not run: ${why}`,
-    )
-    this.name = "ModeNotAppliedError"
-  }
-}
-
 class StaleAcpStartError extends Error {
   constructor() {
     super("ACP session start superseded by a mode change; retrying")
@@ -1165,29 +1176,45 @@ export class SessionBridgeManager {
   }
 
   /**
-   * Applies the session's mode to a fresh ACP session. lastModeApplied is only recorded on
-   * success. Plan mode (read-only) and one-off generate sessions fail closed: a failed switch
-   * throws instead of letting the turn run in agy's default mode.
+   * Applies s.mode to agy's ACP session `acpSessionId` on `proc`. `knownBefore` is the mode agy
+   * is known to be in beforehand (undefined: unknown, assume the most permissive).
+   *
+   * lastModeApplied is only recorded when the call succeeded and the session and target are
+   * unchanged across the await; any other outcome on that session leaves it undefined (unknown).
+   * With `failClosed`, a failed switch throws ModeNotAppliedError whenever the target is more
+   * restrictive than what agy may still be running (always for one-off generate sessions).
    */
-  private async applySessionMode(proc: AcpProcess, s: BridgeSession, acpSessionId: string): Promise<void> {
+  private async applySessionMode(
+    proc: AcpProcess,
+    s: BridgeSession,
+    acpSessionId: string,
+    knownBefore: AcpMode | undefined,
+    failClosed: boolean,
+  ): Promise<void> {
     const mode = s.mode
+    const sameSession = () => s.acpSessionId === acpSessionId && (s.proc === undefined || s.proc === proc)
     try {
       await proc.setMode(acpSessionId, mode)
-      s.lastModeApplied = mode
+      if (sameSession()) s.lastModeApplied = s.mode === mode ? mode : undefined
     } catch (err) {
-      s.lastModeApplied = undefined
-      if (mode === "plan" || isEphemeralSession(s.sessionID)) throw new ModeNotAppliedError(mode, err)
+      if (sameSession()) s.lastModeApplied = undefined
+      if (!failClosed) throw err
+      if (isEphemeralSession(s.sessionID) || MODE_RANK[mode] > MODE_RANK[knownBefore ?? "auto"]) {
+        throw new ModeNotAppliedError(mode, err)
+      }
     }
   }
 
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
     const s = this.getOrCreateSession(sessionID)
     s.mode = mode
-    if (s.proc && !s.proc.isClosed && s.acpSessionId) {
+    const proc = s.proc
+    const acpSessionId = s.acpSessionId
+    if (proc && !proc.isClosed && acpSessionId) {
       try {
-        await s.proc.setMode(s.acpSessionId, mode)
-        s.lastModeApplied = mode
+        await this.applySessionMode(proc, s, acpSessionId, s.lastModeApplied, false)
       } catch (err) {
+        // lastModeApplied is now unknown: the next turn retries and fails closed if needed.
         s.lastError = redactedErrorMessage(err)
       }
     }
@@ -1763,9 +1790,10 @@ export class SessionBridgeManager {
             s.pendingPreambleSessionId = s.acpSessionId
             s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
             s.lastModelId = undefined
-            s.lastModeApplied = undefined
+            // A brand-new agy session starts in its default (Ask) mode.
+            s.lastModeApplied = "default"
             s.lastError = null
-            if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId)
+            if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId, "default", true)
             await this.runStorageSet(s.sessionID, s.acpSessionId)
             this.notifyChanged(s.sessionID)
             return { proc, acpSessionId: s.acpSessionId, freshSession: true }
@@ -1991,7 +2019,11 @@ export class SessionBridgeManager {
           }
         }
 
-        if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId)
+        // A brand-new agy session starts in its default (Ask) mode; a resumed one may keep
+        // whatever mode it had, so it is set explicitly.
+        const startMode: AcpMode | undefined = freshSession ? "default" : undefined
+        s.lastModeApplied = startMode
+        if (s.mode !== startMode) await this.applySessionMode(proc, s, s.acpSessionId, startMode, true)
         if (this.disposed) throw new PluginDisposedError()
       } catch (err) {
         disposedByBridge = true
@@ -3344,11 +3376,12 @@ export class SessionBridgeManager {
           }
         }
 
-        // Plan mode is read-only: if switching to it failed earlier (setMode RPC, or a
-        // warm session), retry now and refuse the turn rather than run in another mode.
-        if (s.mode === "plan" && s.lastModeApplied !== "plan") {
+        // The mode agy runs in must match the session's before prompting. A switch that failed
+        // or raced earlier (setMode RPC, warm session) leaves lastModeApplied unset: retry, and
+        // refuse the turn if agy might otherwise run more permissively than requested.
+        if (s.lastModeApplied !== s.mode) {
           try {
-            await bridge.applySessionMode(proc, s, acpSessionId)
+            await bridge.applySessionMode(proc, s, acpSessionId, s.lastModeApplied, true)
           } catch (err) {
             if (err instanceof ModeNotAppliedError) return modeFailure(err)
             throw err

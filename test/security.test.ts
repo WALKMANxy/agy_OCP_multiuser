@@ -442,3 +442,127 @@ describe("secret redaction", () => {
     expect(res.error).not.toContain("zzz999")
   })
 })
+
+describe("mode state across awaits and downgrades", () => {
+  const sess = (bridge: SessionBridgeManager, id: string) => (bridge as any).sessions.get(id)
+
+  test("a failed switch leaves the applied mode unknown, so a later failed Plan switch still refuses the turn", async () => {
+    let fail = false
+    const { bridge, calls } = makeBridge({
+      setMode: async (_sid: string, mode: string) => {
+        calls.setMode.push(mode)
+        if (fail) throw new Error("timeout")
+      },
+    })
+    await bridge.setMode("ses-stale", "plan")
+    await runTurn(bridge, "ses-stale")
+    expect(sess(bridge, "ses-stale").lastModeApplied).toBe("plan")
+    fail = true
+    await bridge.setMode("ses-stale", "auto") // agy may have applied it before the local timeout
+    expect(sess(bridge, "ses-stale").lastModeApplied).toBeUndefined()
+    await bridge.setMode("ses-stale", "plan")
+    const parts = await runTurn(bridge, "ses-stale")
+    expect(calls.prompts.length).toBe(1)
+    expect(textOf(parts)).toContain("Plan (read-only)")
+    await bridge.disposeAll()
+  })
+
+  test("a slow switch resolving after a newer one does not record the stale mode", async () => {
+    const pending: Array<{ mode: string; resolve: () => void }> = []
+    let hold = false
+    const { bridge, calls } = makeBridge({
+      setMode: (_sid: string, mode: string) => {
+        calls.setMode.push(mode)
+        if (!hold) return Promise.resolve()
+        return new Promise<void>((resolve) => pending.push({ mode, resolve }))
+      },
+    })
+    await runTurn(bridge, "ses-race")
+    hold = true
+    const toPlan = bridge.setMode("ses-race", "plan")
+    const toAuto = bridge.setMode("ses-race", "auto")
+    pending.find((p) => p.mode === "auto")!.resolve()
+    await toAuto
+    expect(sess(bridge, "ses-race").lastModeApplied).toBe("auto")
+    pending.find((p) => p.mode === "plan")!.resolve()
+    await toPlan
+    // agy's final mode is unknown (plan landed last): never recorded as plan.
+    expect(sess(bridge, "ses-race").lastModeApplied).toBeUndefined()
+    hold = false
+    calls.setMode.length = 0
+    await runTurn(bridge, "ses-race")
+    expect(calls.setMode).toEqual(["auto"])
+    expect(sess(bridge, "ses-race").lastModeApplied).toBe("auto")
+    await bridge.disposeAll()
+  })
+
+  test("a slow switch resolving after the session was reset does not touch the new session", async () => {
+    let release!: () => void
+    let hold = false
+    const { bridge } = makeBridge({
+      setMode: (_sid: string, _mode: string) =>
+        hold ? new Promise<void>((resolve) => (release = resolve)) : Promise.resolve(),
+    })
+    await runTurn(bridge, "ses-reset")
+    hold = true
+    const toPlan = bridge.setMode("ses-reset", "plan")
+    await bridge.resetSession("ses-reset")
+    hold = false
+    await bridge.setMode("ses-reset", "auto")
+    await runTurn(bridge, "ses-reset")
+    expect(sess(bridge, "ses-reset").lastModeApplied).toBe("auto")
+    release()
+    await toPlan
+    expect(sess(bridge, "ses-reset").lastModeApplied).toBe("auto")
+    await bridge.disposeAll()
+  })
+
+  for (const target of ["default", "accept-edits"] as const) {
+    test(`a failed downgrade from Auto to ${target} is retried and refuses the turn`, async () => {
+      let fail = false
+      const { bridge, calls } = makeBridge({
+        setMode: async (_sid: string, mode: string) => {
+          calls.setMode.push(mode)
+          if (fail) throw new Error("busy")
+        },
+      })
+      await runTurn(bridge, `ses-down-${target}`)
+      fail = true
+      await bridge.setMode(`ses-down-${target}`, target)
+      const parts = await runTurn(bridge, `ses-down-${target}`)
+      expect(calls.prompts.length).toBe(1)
+      expect(textOf(parts)).toContain("not run")
+      fail = false
+      await runTurn(bridge, `ses-down-${target}`)
+      expect(calls.prompts.length).toBe(2)
+      expect(sess(bridge, `ses-down-${target}`).lastModeApplied).toBe(target)
+      await bridge.disposeAll()
+    })
+  }
+
+  test("a failed switch to a more permissive mode still runs the turn", async () => {
+    let fail = false
+    const { bridge, calls } = makeBridge({
+      setMode: async (_sid: string, mode: string) => {
+        calls.setMode.push(mode)
+        if (fail) throw new Error("busy")
+      },
+    })
+    await bridge.setMode("ses-up", "default")
+    await runTurn(bridge, "ses-up")
+    fail = true
+    await bridge.setMode("ses-up", "auto")
+    await runTurn(bridge, "ses-up")
+    expect(calls.prompts.length).toBe(2)
+    await bridge.disposeAll()
+  })
+
+  test("no extra set_mode call when the applied mode already matches", async () => {
+    const { bridge, calls } = makeBridge()
+    await runTurn(bridge, "ses-cheap")
+    await runTurn(bridge, "ses-cheap")
+    await runTurn(bridge, "ses-cheap")
+    expect(calls.setMode).toEqual(["auto"])
+    await bridge.disposeAll()
+  })
+})
