@@ -49,6 +49,22 @@ const RESERVED_IDS = new Set([
   "opencode",
 ])
 
+/** WSL distribution names this plugin accepts (they end up in wsl.exe arguments and shell hints). */
+export const WSL_DISTRO_NAME_RE = /^[A-Za-z0-9._-]+$/
+
+export function isValidWslDistroName(name: string): boolean {
+  return WSL_DISTRO_NAME_RE.test(name)
+}
+
+/** Throws a clear error unless `name` is a plain WSL distribution name. */
+export function assertValidWslDistroName(name: string): void {
+  if (!isValidWslDistroName(name)) {
+    throw new Error(
+      `Invalid WSL2 distribution name ${JSON.stringify(name)}: use only letters, digits, ".", "_" and "-".`,
+    )
+  }
+}
+
 export function resolveProfilesRegistryPath(options?: {
   readonly homeDir?: string
   readonly env?: NodeJS.ProcessEnv
@@ -110,7 +126,7 @@ function normalizeRunner(raw: unknown): AcpRunnerConfig | null {
   }
   if (r.type === "wsl") {
     const distro = typeof r.distro === "string" ? r.distro.trim() : ""
-    if (!distro) return null
+    if (!distro || !isValidWslDistroName(distro)) return null
     const binaryPath = typeof r.binaryPath === "string" && r.binaryPath.trim() ? r.binaryPath.trim() : undefined
     return binaryPath ? { type: "wsl", distro, binaryPath } : { type: "wsl", distro }
   }
@@ -193,7 +209,11 @@ export function resolveEffectiveProfiles(options?: {
       const obj = raw as Record<string, unknown>
       const id = typeof obj.id === "string" ? obj.id.trim().toLowerCase() : ""
       if (!id || !SLUG_RE.test(id)) continue
-      const baseRunner: AcpRunnerConfig = normalizeRunner(obj.runner) ?? { type: "native" }
+      const normalized = normalizeRunner(obj.runner)
+      // A WSL runner that fails validation (e.g. a bad distro name) skips the profile rather
+      // than silently running it natively.
+      if (!normalized && (obj.runner as { type?: unknown } | undefined)?.type === "wsl") continue
+      const baseRunner: AcpRunnerConfig = normalized ?? { type: "native" }
       const window = obj.autoCompactWindow
       const runner: AcpRunnerConfig =
         typeof window === "number" && Number.isFinite(window) && window > 0
@@ -230,6 +250,7 @@ export function addWslProfileToRegistry(
   if (!name) throw new Error("Profile name is required.")
   const distro = input.distro.trim()
   if (!distro) throw new Error("WSL2 distribution name is required.")
+  assertValidWslDistroName(distro)
 
   const reg = readProfilesRegistry(registryPath)
   const taken = new Set<string>(existingIds ?? [ACP_PROVIDER_ID, ...reg.profiles.map((p) => p.id)])
@@ -310,6 +331,7 @@ export function buildRunnerSpawnSpec(
   resolveNativeBinary: () => string,
 ): RunnerSpawnSpec {
   if (runner.type === "wsl") {
+    assertValidWslDistroName(runner.distro)
     const agyCmd = runner.binaryPath?.trim()
       ? bashSingleQuote(runner.binaryPath.trim())
       : "agy"
@@ -368,6 +390,13 @@ export function checkWslAgyBinary(
   binaryPath?: string,
 ): Promise<{ readonly installed: boolean; readonly resolvedPath: string | null; readonly error: string | null }> {
   const target = binaryPath?.trim() || "agy"
+  if (!isValidWslDistroName(distro)) {
+    return Promise.resolve({
+      installed: false,
+      resolvedPath: null,
+      error: `Invalid WSL2 distribution name ${JSON.stringify(distro)}: use only letters, digits, ".", "_" and "-".`,
+    })
+  }
   return new Promise((resolve) => {
     execFile(
       "wsl.exe",

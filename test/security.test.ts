@@ -2,6 +2,18 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { AcpProcess } from "../src/acp-client.js"
 import { McpRelayServer } from "../src/mcp-relay.js"
+import {
+  addWslProfileToRegistry,
+  buildRunnerSpawnSpec,
+  checkWslAgyBinary,
+  isValidWslDistroName,
+  readProfilesRegistry,
+  resolveEffectiveProfiles,
+} from "../src/profiles.js"
+import { resolveWslPowershell } from "../src/wsl-stdio-bridge.js"
+import fs from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 let previousPreamble: string | undefined
@@ -213,5 +225,52 @@ describe("relay token revocation", () => {
     ;(bridge as any).handleProcExit(s, s.proc, 1, null, "")
     expect(revoked).toContain("ses-exit")
     await bridge.disposeAll()
+  })
+})
+
+describe("WSL distro names", () => {
+  const bad = ["Ubuntu; calc", "a b", "x\"y", "$(id)", "-d", "Ub`untu", "", "Ubuntu\n"]
+
+  test("only plain names are accepted", () => {
+    for (const name of ["Ubuntu", "Ubuntu-24.04", "my_distro", "Debian.12"]) expect(isValidWslDistroName(name)).toBe(true)
+    for (const name of bad.filter((b) => b !== "-d")) expect(isValidWslDistroName(name)).toBe(false)
+  })
+
+  test("adding a profile with an unsafe distro fails with a clear error and writes nothing", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sec-"))
+    const reg = path.join(dir, "profiles.json")
+    try {
+      expect(() => addWslProfileToRegistry(reg, { name: "Work", distro: "Ubuntu & calc" })).toThrow(/Invalid WSL2 distribution name/)
+      expect(fs.existsSync(reg)).toBe(false)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("registry and option profiles with unsafe distros are ignored; spawn specs refuse them", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sec-"))
+    const reg = path.join(dir, "profiles.json")
+    try {
+      fs.writeFileSync(reg, JSON.stringify({
+        version: 1,
+        profiles: [
+          { id: "antigravity-acp-bad", name: "Bad", runner: { type: "wsl", distro: "x\" & calc & \"" } },
+          { id: "antigravity-acp-ok", name: "Ok", runner: { type: "wsl", distro: "Ubuntu" } },
+        ],
+      }))
+      expect(readProfilesRegistry(reg).profiles.map((p) => p.id)).toEqual(["antigravity-acp-ok"])
+      const eff = resolveEffectiveProfiles({
+        registryPath: reg,
+        optionProfiles: [{ id: "antigravity-acp-opt", runner: { type: "wsl", distro: "a b" } }],
+      })
+      expect(eff.profiles.some((p) => p.id === "antigravity-acp-opt")).toBe(false)
+      expect(() => buildRunnerSpawnSpec({ type: "wsl", distro: "a;b" }, ["acp"], "C:/x",() => "agy")).toThrow(/Invalid WSL2/)
+      const check = await checkWslAgyBinary("a;b")
+      expect(check.installed).toBe(false)
+      expect(check.error).toMatch(/Invalid WSL2/)
+      expect("error" in (await resolveWslPowershell("a;b"))).toBe(true)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

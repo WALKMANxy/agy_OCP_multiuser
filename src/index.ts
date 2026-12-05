@@ -430,7 +430,8 @@ export default Plugin.define({
             const rt = createProfileRuntime(profile)
             runtimes.set(profile.id, rt)
             yield* Effect.promise(() => rt.bridge.loadCachedModels())
-            const check = yield* Effect.promise(() => checkWslAgyBinary(distro, binaryPath))
+            const safeDistro = stored.runner.type === "wsl" ? stored.runner.distro : distro.trim()
+            const check = yield* Effect.promise(() => checkWslAgyBinary(safeDistro, binaryPath))
             yield* ctx.provider.reload()
             if (check.installed) {
               Effect.runFork(
@@ -439,9 +440,10 @@ export default Plugin.define({
                 ),
               )
             }
+            // safeDistro passed assertValidWslDistroName in addWslProfileToRegistry.
             const warning = check.installed
               ? null
-              : `agy was not found in WSL2 distro "${distro}". Run: wsl -d ${distro} -- bash -lc "curl -fsSL https://antigravity.google/cli/install.sh | bash && agy acp --login"`
+              : `agy was not found in WSL2 distro "${safeDistro}". Run: wsl -d ${safeDistro} -- bash -lc "curl -fsSL https://antigravity.google/cli/install.sh | bash && agy acp --login"`
             return {
               profile: toProfileInfo(rt),
               profiles: listProfileInfos(),

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process"
 import path from "node:path"
+import { isValidWslDistroName } from "./profiles.js"
 
 /**
  * Code Mode for WSL profiles without any network path from WSL to Windows.
@@ -208,6 +209,7 @@ export function resolveWslPowershell(
   distro: string,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ readonly path: string } | { readonly error: string }> {
+  if (!isValidWslDistroName(distro)) return Promise.resolve({ error: `invalid WSL distro name ${JSON.stringify(distro)}` })
   const run = (args: string[], timeout: number) =>
     new Promise<{ ok: boolean; stdout: string }>((resolve) => {
       execFile("wsl.exe", ["-d", distro, "--exec", ...args], { windowsHide: true, timeout, encoding: "utf8" }, (err, stdout) =>
