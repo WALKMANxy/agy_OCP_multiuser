@@ -764,3 +764,64 @@ describe("pre-prompt mode window", () => {
     await bridge.disposeAll()
   })
 })
+
+describe("reset and tool-refresh token races", () => {
+  test("a token minted while a reset is in progress does not survive it", async () => {
+    let bridgeRef: SessionBridgeManager | undefined
+    const { bridge } = makeBridge({
+      closeSession: async () => {
+        // Something reaching relayMcpServers() mid-reset (after the entry revoke) mints a token.
+        ;(bridgeRef as any).mcpRelay.authHeaders("ses-mid-reset")
+      },
+    })
+    bridgeRef = bridge
+    await runTurn(bridge, "ses-mid-reset")
+    await bridge.resetSession("ses-mid-reset")
+    expect((bridge as any).mcpRelay.tokens.has("ses-mid-reset")).toBe(false)
+    await bridge.disposeAll()
+  })
+
+  test("a reset during a tool refresh's relay start stops the refresh before it mints a token", async () => {
+    const { bridge, calls } = makeBridge()
+    await runTurn(bridge, "ses-refresh")
+    const s = (bridge as any).sessions.get("ses-refresh")
+    expect(s.codeModeEnabled).toBe(true)
+    s.acpToolsSignature = "stale-signature"
+    const oldProc = s.proc
+    let oldProcNewSessions = 0
+    const origNew = oldProc.newSession
+    oldProc.newSession = async (...args: any[]) => {
+      oldProcNewSessions++
+      return origNew(...args)
+    }
+    const realStart = (bridge as any).startRelayForSession.bind(bridge)
+    let releaseRelay: (() => void) | undefined
+    const relayUrl = await realStart()
+    ;(bridge as any).startRelayForSession = async () => {
+      await new Promise<void>((r) => (releaseRelay = r))
+      return relayUrl
+    }
+    const mintedFor: string[] = []
+    const relay = (bridge as any).mcpRelay
+    const origAuth = relay.authHeaders.bind(relay)
+    relay.authHeaders = (id: string) => {
+      // A mint during the reset or for the proc being torn down would survive it.
+      if (s.resetLock !== undefined || s.proc === oldProc) mintedFor.push(id)
+      return origAuth(id)
+    }
+    const ensure = (bridge as any).ensureAcpSession(s).catch((e: unknown) => e)
+    for (let i = 0; i < 100 && !releaseRelay; i++) await new Promise((r) => setTimeout(r, 2))
+    expect(releaseRelay).toBeDefined()
+    const reset = bridge.resetSession("ses-refresh")
+    ;(bridge as any).startRelayForSession = realStart
+    releaseRelay!()
+    await reset
+    await ensure
+    // The superseded refresh re-evaluated instead of minting a token and opening a session on
+    // the proc the reset is tearing down.
+    expect(oldProcNewSessions).toBe(0)
+    expect(mintedFor.length).toBe(0)
+    expect(calls.prompts.length).toBe(1)
+    await bridge.disposeAll()
+  })
+})

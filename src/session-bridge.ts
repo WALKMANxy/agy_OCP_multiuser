@@ -1335,6 +1335,9 @@ export class SessionBridgeManager {
           await proc.dispose()
           this.activeProcs.delete(proc)
         }
+        // A start that was in flight when the reset began (and so skipped its own revoke once
+        // the generation moved on) may have minted a token since the revoke above.
+        this.mcpRelay.revokeSession(sessionID)
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
@@ -1763,10 +1766,16 @@ export class SessionBridgeManager {
           let relayUrl = ""
           let relayEndpointUsed = ""
           const codeModeGeneration = s.codeModeGeneration ?? 0
-          // Superseded while this refresh waited (another start installed a session, or Code
-          // Mode was toggled): leave the newer state alone and re-evaluate.
+          const refreshGeneration = s.startGeneration
+          // Superseded while this refresh waited (another start installed a session, Code Mode
+          // was toggled, or a reset began): leave the newer state alone and re-evaluate. The
+          // check runs right before relayMcpServers(), so no token is minted after a reset began.
           const superseded = () =>
-            s.proc !== proc || s.acpSessionId !== staleId || (s.codeModeGeneration ?? 0) !== codeModeGeneration
+            s.proc !== proc ||
+            s.acpSessionId !== staleId ||
+            (s.codeModeGeneration ?? 0) !== codeModeGeneration ||
+            s.startGeneration !== refreshGeneration ||
+            s.resetLock !== undefined
           if (s.codeModeEnabled) {
             try {
               await this.startRelayForSession()
