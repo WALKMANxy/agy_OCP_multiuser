@@ -1,6 +1,6 @@
 {
   "name": "agy-opencode-multiuser",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Use multiple isolated Google Antigravity subscriptions in OpenCode 2 via official agy acp (native + WSL2 on Windows), with live Quota & Resets cards and seamless cross-model handoff.",
   "author": "WALKMANxy (forked from system1970)",
   "license": "MIT",

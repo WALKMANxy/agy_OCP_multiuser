@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased (0.2.0)
+## 0.2.0 (2026-12-05)
 
 ### Added
 - **WSL Code Mode without a firewall rule:** WSL profiles reach OpenCode's tool relay through a small PowerShell stdio bridge started via WSL interop. Code Mode is on by default for WSL profiles.
@@ -17,6 +17,16 @@
 - Attachments go to a private per-user store (hashed session folders, exclusive 0600 files) and are deleted with the session.
 - The profile registry is written through a unique owner-only temp file; WSL distro names are validated before reaching `wsl.exe` or the setup hint.
 - Error text shown in the UI, stored, or sent to the model masks tokens, keys, JWTs, emails and your home path.
+
+### Speed and cost
+- Measured against agy directly: a stable thread sends one prompt per turn and reads the earlier conversation from cache, like the CLI.
+- OpenCode now gets agy's real cached and uncached input; multi-round turns report the context size so OpenCode's context meter and compaction stay accurate.
+- Warm-up starts and signs in the agy process only, opening the conversation at the first turn with its tools (no throwaway conversation); the pill requests a warm-up once and backs off after a failure; unused warm processes are released after 10 minutes.
+- Failed `/usage` checks back off (1 to 15 minutes); unchanged quota is not re-pushed; the WSL interop check no longer runs on every turn.
+- Setting Code Mode to the value it already has does nothing.
+
+### Security (continued)
+- A tool-set change closes the old agy conversation and revokes its relay token before a new one is issued, under the start lock; a reset during setup never lets a prompt reach a session being closed.
 
 ### Fixed
 - Compaction checkpoints are decided per request and only count real turns; failed handoffs are retried.
