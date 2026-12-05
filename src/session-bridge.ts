@@ -1796,6 +1796,92 @@ export class SessionBridgeManager {
     }
   }
 
+  /**
+   * `agy acp` caches `tools/list` per acpSessionId: when the live snapshot serves a different
+   * tool set than the session was created with (a mid-session tool/agent change), open a new
+   * ACP session on the SAME proc (no extra spawn) with the correct tools. freshSession=true
+   * arms the plain-text handoff so history is preserved. Called under the start lock.
+   *
+   * Returns undefined to make the caller re-evaluate: superseded, or failed (ids cleared, so
+   * the full start path runs).
+   */
+  private async refreshAcpTools(
+    s: BridgeSession,
+  ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean } | undefined> {
+    const proc = s.proc!
+    const staleId = s.acpSessionId!
+    let relayUrl = ""
+    let relayEndpointUsed = ""
+    const codeModeGeneration = s.codeModeGeneration ?? 0
+    const refreshGeneration = s.startGeneration
+    // Superseded while this refresh waited (Code Mode was toggled, a reset began, the proc
+    // went away): leave the newer state alone and re-evaluate. Checked after every await.
+    const superseded = () =>
+      this.disposed ||
+      s.proc !== proc ||
+      proc.isClosed ||
+      (s.codeModeGeneration ?? 0) !== codeModeGeneration ||
+      s.startGeneration !== refreshGeneration ||
+      s.resetLock !== undefined
+    if (s.codeModeEnabled) {
+      try {
+        await this.startRelayForSession()
+      } catch (err) {
+        // Never a Code Mode session without its tools: switch to Pure ACP, visibly. A toggle
+        // made meanwhile wins over this (stale) failure.
+        if (!superseded() && s.acpSessionId === staleId && s.codeModeEnabled) {
+          this.applyCodeModeFallback(s, err instanceof Error ? err.message : String(err))
+        }
+      }
+    }
+    if (superseded() || s.acpSessionId !== staleId) return undefined
+    // The old conversation goes first, and its bearer with it: the new session never shares a
+    // token with one created for a different tool set.
+    s.acpSessionId = undefined
+    s.acpToolsSignature = undefined
+    s.lastModelId = undefined
+    s.lastModeApplied = undefined
+    await proc.closeSession(staleId).catch(() => {})
+    this.mcpRelay.revokeSession(s.sessionID)
+    if (superseded()) return undefined
+    try {
+      let mcpServers: AcpMcpServer[] = []
+      if (s.codeModeEnabled) {
+        // URL and recorded endpoint are taken together, right before minting (no await in
+        // between). Throws when the relay is not ready: the full start path then runs its own
+        // check and fallback.
+        relayUrl = this.mcpRelay.urlForSession(s.sessionID)
+        relayEndpointUsed = this.relayEndpoint()
+        mcpServers = this.relayMcpServers(s.sessionID, relayUrl)
+      }
+      const res = await proc.newSession({ cwd: s.cwd, mcpServers })
+      if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
+      if (superseded()) {
+        await proc.closeSession(String(res.sessionId)).catch(() => {})
+        return undefined
+      }
+      s.acpSessionId = String(res.sessionId)
+      s.pendingPreambleSessionId = s.acpSessionId
+      s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
+      // A brand-new agy session starts in its default (Ask) mode.
+      s.lastModeApplied = "default"
+      s.lastError = null
+      if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId, "default", true)
+      await this.runStorageSet(s.sessionID, s.acpSessionId)
+      this.notifyChanged(s.sessionID)
+      return { proc, acpSessionId: s.acpSessionId, freshSession: true }
+    } catch {
+      if (superseded()) return undefined
+      // Refresh failed: the stale id is already dropped, so the full start path spawns cleanly
+      // instead of reusing a broken session. A token minted for the failed attempt goes too.
+      s.acpSessionId = undefined
+      s.acpToolsSignature = undefined
+      s.lastModeApplied = undefined
+      this.mcpRelay.revokeSession(s.sessionID)
+      return undefined
+    }
+  }
+
   private async ensureAcpSession(
     s: BridgeSession,
     opts?: {
@@ -1833,75 +1919,22 @@ export class SessionBridgeManager {
         continue
       }
       if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-        // `agy acp` caches `tools/list` per acpSessionId: if the live snapshot
-        // now serves a different tool set than the session was created with
-        // (a mid-session tool/agent change), refresh the
-        // ACP session on the SAME proc (no extra spawn) with the correct tools.
-        // freshSession=true arms the plain-text handoff so history is preserved.
+        // The live tool set differs from the one this session was created with: refresh it.
         if (s.acpToolsSignature !== undefined && s.acpToolsSignature !== acpToolsSignatureFor(s, this.relayEndpoint())) {
-          const proc = s.proc
-          const staleId = s.acpSessionId
-          let relayUrl = ""
-          let relayEndpointUsed = ""
-          const codeModeGeneration = s.codeModeGeneration ?? 0
-          const refreshGeneration = s.startGeneration
-          // Superseded while this refresh waited (another start installed a session, Code Mode
-          // was toggled, or a reset began): leave the newer state alone and re-evaluate. The
-          // check runs right before relayMcpServers(), so no token is minted after a reset began.
-          const superseded = () =>
-            s.proc !== proc ||
-            s.acpSessionId !== staleId ||
-            (s.codeModeGeneration ?? 0) !== codeModeGeneration ||
-            s.startGeneration !== refreshGeneration ||
-            s.resetLock !== undefined
-          if (s.codeModeEnabled) {
-            try {
-              await this.startRelayForSession()
-              // URL and recorded endpoint are taken together (no await in between).
-              relayUrl = this.mcpRelay.urlForSession(s.sessionID)
-              relayEndpointUsed = this.relayEndpoint()
-            } catch (err) {
-              // Never a Code Mode session without its tools: switch to Pure ACP, visibly. A
-              // toggle made meanwhile wins over this (stale) failure.
-              if (!superseded() && s.codeModeEnabled) {
-                this.applyCodeModeFallback(s, err instanceof Error ? err.message : String(err))
-              }
-            }
-          }
-          if (superseded()) continue
+          // Runs under the start lock (taken with no await since the checks above), so resets,
+          // toggles and other starts wait for it like for a full start.
+          let releaseRefresh!: () => void
+          const refreshLock = new Promise<void>((r) => (releaseRefresh = r))
+          s.startLock = refreshLock
+          let refreshed: { proc: AcpProcess; acpSessionId: string; freshSession: boolean } | undefined
           try {
-            // Throws when Code Mode is on without a ready bridge (a stale failure above): the
-            // full start path below then runs its own check.
-            const mcpServers = s.codeModeEnabled ? this.relayMcpServers(s.sessionID, relayUrl) : []
-            if (!proc.isClosed && staleId) {
-              await proc.closeSession(staleId).catch(() => {})
-            }
-            const res = await proc.newSession({ cwd: s.cwd, mcpServers })
-            if (!res?.sessionId) throw new Error("empty sessionId from refreshed ACP session")
-            if (superseded()) {
-              await proc.closeSession(String(res.sessionId)).catch(() => {})
-              continue
-            }
-            s.acpSessionId = String(res.sessionId)
-            s.pendingPreambleSessionId = s.acpSessionId
-            s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
-            s.lastModelId = undefined
-            // A brand-new agy session starts in its default (Ask) mode.
-            s.lastModeApplied = "default"
-            s.lastError = null
-            if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId, "default", true)
-            await this.runStorageSet(s.sessionID, s.acpSessionId)
-            this.notifyChanged(s.sessionID)
-            return { proc, acpSessionId: s.acpSessionId, freshSession: true }
-          } catch {
-            if (superseded()) continue
-            // Refresh failed: drop the stale id so the full start path below
-            // spawns cleanly instead of reusing a broken session.
-            s.acpSessionId = undefined
-            s.acpToolsSignature = undefined
-            s.lastModelId = undefined
-            s.lastModeApplied = undefined
+            refreshed = await this.refreshAcpTools(s)
+          } finally {
+            if (s.startLock === refreshLock) s.startLock = undefined
+            releaseRefresh()
           }
+          if (refreshed) return refreshed
+          continue
         } else {
           return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
         }

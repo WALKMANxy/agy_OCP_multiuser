@@ -815,4 +815,48 @@ describe("reset and tool-refresh token races", () => {
     expect(calls.prompts.length).toBe(1)
     await bridge.disposeAll()
   })
+
+  test("a tool refresh closes the old session and revokes its token before minting, under the start lock", async () => {
+    const events: string[] = []
+    let bridgeRef: SessionBridgeManager | undefined
+    const { bridge } = makeBridge({
+      closeSession: async (id: string) => {
+        events.push(`close:${id}:locked=${Boolean((bridgeRef as any).sessions.get("ses-rotate").startLock)}`)
+      },
+      newSession: async () => {
+        events.push("new")
+        return { sessionId: `acp-new-${events.length}` }
+      },
+    })
+    bridgeRef = bridge
+    await runTurn(bridge, "ses-rotate")
+    const s = (bridge as any).sessions.get("ses-rotate")
+    const relay = (bridge as any).mcpRelay
+    const oldToken = relay.tokens.get("ses-rotate")
+    expect(typeof oldToken).toBe("string")
+    const staleId = s.acpSessionId
+    const proc = s.proc
+    s.acpToolsSignature = "stale-signature"
+    const origRevoke = relay.revokeSession.bind(relay)
+    relay.revokeSession = (id: string) => {
+      events.push("revoke")
+      origRevoke(id)
+    }
+    const origAuth = relay.authHeaders.bind(relay)
+    relay.authHeaders = (id: string) => {
+      events.push(`mint:locked=${Boolean(s.startLock)}`)
+      return origAuth(id)
+    }
+    events.length = 0
+    const res = await (bridge as any).ensureAcpSession(s)
+    expect(res.freshSession).toBe(true)
+    expect(res.proc).toBe(proc)
+    expect(res.acpSessionId).not.toBe(staleId)
+    expect(events.slice(0, 4)).toEqual([`close:${staleId}:locked=true`, "revoke", "mint:locked=true", "new"])
+    const newToken = relay.tokens.get("ses-rotate")
+    expect(typeof newToken).toBe("string")
+    expect(newToken).not.toBe(oldToken)
+    expect(s.startLock).toBeUndefined()
+    await bridge.disposeAll()
+  })
 })
