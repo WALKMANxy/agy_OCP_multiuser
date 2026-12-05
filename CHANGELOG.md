@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1 (2026-12-05)
+
+### Changed
+- **Subagents, kept lean:** the chat gets one start line and one finish line per subagent, and no per-action lines. What a subagent is doing shows live and unsaved: the pill counts running agents (`2 agents · Auto`) and the popover's **Running now** list, folded by default, shows each one's elapsed time, an estimated tool count (`~N`; agy doesn't say which subagent an inner call belongs to) and latest action.
+- **Subagent endings:** agy acknowledges a subagent launch at once and reports nothing while it works, so a launched subagent stays listed until its result or failure arrives; one still unconfirmed when the turn ends gets a line saying it ended with the turn.
+
 ## 0.3.0 (2026-12-05)
 
 ### Added
