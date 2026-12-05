@@ -3381,6 +3381,7 @@ export class SessionBridgeManager {
           let retry: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
           try { retry = await bridge.ensureAcpSession(s) } catch (err) {
             if (err instanceof ConversationLockError) return lockFailure(err)
+            if (err instanceof ModeNotAppliedError) return modeFailure(err)
             throw err
           }
           proc = retry.proc

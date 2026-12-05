@@ -740,4 +740,27 @@ describe("pre-prompt mode window", () => {
     expect(textOf(parts)).toContain("Plan (read-only)")
     await bridge.disposeAll()
   })
+
+  test("a mode switch that fails in the stale-install retry is reported, not thrown", async () => {
+    let n = 0
+    const { bridge, calls } = makeBridge({
+      setModel: async function (this: any) {
+        // The first setModel of the second turn races a reset into Plan whose set_mode fails.
+        if (++n === 2) {
+          await bridge.setMode("ses-retry", "plan")
+          await bridge.resetSession("ses-retry")
+        }
+      },
+      setMode: (_sid: string, mode: string) => {
+        calls.setMode.push(mode)
+        return mode === "plan" ? Promise.reject(new Error("plan refused")) : Promise.resolve()
+      },
+    })
+    await runTurn(bridge, "ses-retry")
+    ;(bridge as any).sessions.get("ses-retry").lastModelId = undefined
+    const parts = await runTurn(bridge, "ses-retry")
+    expect(calls.prompts.length).toBe(1)
+    expect(textOf(parts)).toContain("Plan (read-only)")
+    await bridge.disposeAll()
+  })
 })
