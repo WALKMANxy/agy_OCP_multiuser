@@ -137,7 +137,7 @@ describe("agy's own subagents", () => {
     expect(progress).toEqual([
       "▸ Subagent Directory Lister (research) started: Task for Directory Lister",
       "▸ Subagent README Reader (research) started: Task for README Reader",
-      expect.stringMatching(/^✓ Subagent Directory Lister \(research\) completed in .+ · 1 tool: Found README\.md$/),
+      expect.stringMatching(/^✓ Subagent Directory Lister \(research\) completed in .+ · ~1 tool: Found README\.md$/),
       expect.stringMatching(/^✗ Subagent README Reader \(research\) failed in .+: password=<redacted> x+…$/),
     ])
     expect(progress[3].split(": ")[1]).toHaveLength(160)
@@ -156,6 +156,49 @@ describe("agy's own subagents", () => {
     expect([...open]).toEqual([])
     expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta).join("")).toBe("Both done.")
     await bridge.disposeAll()
+  })
+
+  test.each([
+    ["captured sequence: launch acknowledgement, nothing else, turn ends", "none"],
+    ["acknowledgement, inner calls, then a later result for the same call", "result"],
+    ["acknowledgement, then a later failure for the same call", "failure"],
+  ])("launched subagents: %s", async (_name, later) => {
+    const prompt = Promise.withResolvers<AcpPromptResult>()
+    let update!: (value: AcpSessionUpdate) => void
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: ({ onUpdate }) => mockProc((sid) => {
+        update = (value) => onUpdate?.(sid, value)
+        return prompt.promise
+      }),
+    })
+    try {
+      const parts = readParts((await startTurn(bridge)).stream)
+      update(invoke("call_x", "Runner", "in_progress"))
+      update(invoke("call_x", "Runner", "completed"))
+      // The acknowledgement closes the card but the subagent keeps running.
+      expect(bridge.getActivity("ses-sub").items.map((i) => i.id)).toEqual(["call_x"])
+      if (later !== "none") {
+        update({ sessionUpdate: "tool_call", toolCallId: "inner-x:c1", name: "run_command", kind: "execute", rawInput: { CommandLine: "echo one" } })
+        expect(bridge.getActivity("ses-sub").items[0]).toMatchObject({ toolCount: 1, lastAction: "Bash: echo one" })
+      }
+      if (later === "result") update({ ...invoke("call_x", "Runner", "completed"), rawOutput: { Summary: "one" } })
+      if (later === "failure") update(invoke("call_x", "Runner", "failed"))
+      if (later !== "none") expect(bridge.getActivity("ses-sub").items).toEqual([])
+      prompt.resolve({ stopReason: "end_turn" })
+      const all = await parts
+      const lines = progressLines(all)
+      expect(lines[0]).toContain("▸ Subagent Runner (research) started")
+      if (later === "none") expect(lines[1]).toMatch(/^• Subagent Runner \(research\) ended with the turn after \d+s$/)
+      if (later === "result") expect(lines[1]).toMatch(/^✓ Subagent Runner \(research\) completed in .+ · ~1 tool: one$/)
+      if (later === "failure") expect(lines[1]).toMatch(/^✗ Subagent Runner \(research\) failed in .+ · ~1 tool$/)
+      expect(lines).toHaveLength(2)
+      // One card for the invoke, never a second tool result for it.
+      expect(all.filter((p: any) => p.type === "tool-result")).toHaveLength(1)
+      expect(bridge.getActivity("ses-sub")).toEqual({ items: [] })
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 
   test("publishes a trailing snapshot, counts each inner call once, and immediately clears the last agent", async () => {
@@ -215,8 +258,8 @@ describe("agy's own subagents", () => {
       expect(progressLines(await parts)).toEqual([
         expect.stringContaining("Lister (research) started"),
         expect.stringContaining("Reader (research) started"),
-        expect.stringMatching(/Reader \(research\) cancelled in .+ · 1 tool$/),
-        expect.stringMatching(/✓ Subagent Lister \(research\) finished within .+ · 1200 tools$/),
+        expect.stringMatching(/Reader \(research\) cancelled in .+ · ~1 tool$/),
+        expect.stringMatching(/• Subagent Lister \(research\) ended with the turn after .+ · ~1200 tools$/),
       ])
       expect(events.at(-1)?.items).toEqual([])
       expect(bridge.getActivity("ses-sub")).toEqual({ items: [] })
@@ -227,7 +270,7 @@ describe("agy's own subagents", () => {
   })
 
   test.each([
-    ["turn ends", "finished"],
+    ["turn ends", "ended"],
     ["turn cancels", "cancelled"],
     ["prompt fails", "failed"],
     ["process exits", "failed"],
@@ -262,8 +305,8 @@ describe("agy's own subagents", () => {
       if (ending === "delete") await bridge.deleteSession("ses-sub")
       if (ending === "dispose") await bridge.disposeAll()
       expect(progressLines(await parts).slice(2)).toEqual([
-        expect.stringContaining(`${status === "finished" ? "✓" : "✗"} Subagent Lister (research) ${status} within `),
-        expect.stringContaining(`${status === "finished" ? "✓" : "✗"} Subagent Reader (research) ${status} within `),
+        expect.stringContaining(status === "ended" ? "• Subagent Lister (research) ended with the turn after " : `✗ Subagent Lister (research) ${status} with the turn after `),
+        expect.stringContaining(status === "ended" ? "• Subagent Reader (research) ended with the turn after " : `✗ Subagent Reader (research) ${status} with the turn after `),
       ])
       extendTurn()
       expect(bridge.getActivity("ses-sub")).toEqual({ items: [] })

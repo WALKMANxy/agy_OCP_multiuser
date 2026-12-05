@@ -586,6 +586,13 @@ function activityLine(text: string, limit: number): string {
   return line.length > limit ? `${line.slice(0, limit - 1)}…` : line
 }
 
+/** Whether a tool update carries any output at all (a summary may still be empty). */
+function hasToolOutput(update: AcpSessionUpdate): boolean {
+  const output = update.rawOutput
+  if (output !== undefined && output !== null && !(typeof output === "string" && !output.trim())) return true
+  return Array.isArray(update.content) && update.content.length > 0
+}
+
 function subagentSummary(update: AcpSessionUpdate): string {
   const output = update.rawOutput
   let text = typeof output === "string" ? output : ""
@@ -2826,13 +2833,30 @@ export class SessionBridgeManager {
   private emitSubagentFinish(turn: ActiveTurn, item: AcpActivityItem, status: string, summary = "", atTurnEnd = false): void {
     const elapsed = formatActivityElapsed(Date.now() - item.startedAt)
     if (atTurnEnd) {
-      const tools = item.toolCount ? ` · ${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""
+      // agy didn't report this subagent's own result: say only what is known (and tool counts
+      // are estimates, since agy doesn't say which subagent an inner call belongs to).
+      const tools = item.toolCount ? ` · ~${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""
       const ok = status === "completed"
-      this.emitProgress(turn, `${ok ? "✓" : "✗"} Subagent ${item.label} ${ok ? "finished" : status} within ${elapsed}${tools}`)
+      this.emitProgress(turn, `${ok ? "•" : "✗"} Subagent ${item.label} ${ok ? "ended with the turn" : `${status} with the turn`} after ${elapsed}${tools}`)
       return
     }
-    const tools = item.toolCount ? ` · ${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""
+    const tools = item.toolCount ? ` · ~${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""
     this.emitProgress(turn, `${status === "completed" ? "✓" : "✗"} Subagent ${item.label} ${status} in ${elapsed}${tools}${summary ? `: ${summary}` : ""}`)
+  }
+
+  /** A launched subagent's later update: a result, failure or cancellation ends it. */
+  private settleLaunchedSubagent(s: BridgeSession, turn: ActiveTurn, update: AcpSessionUpdate, callId: string): void {
+    const status = String(update.status ?? "")
+    if (status !== "completed" && status !== "failed" && status !== "error" && status !== "cancelled") return
+    if (status === "completed" && !hasToolOutput(update)) return
+    const item = turn.subagents?.get(callId)
+    if (!item) return
+    turn.subagents?.delete(callId)
+    ;(turn.finishedSubagents ??= new Set()).add(callId)
+    const left = turn.unmatchedSubagents?.indexOf(callId) ?? -1
+    if (left >= 0) turn.unmatchedSubagents?.splice(left, 1)
+    this.emitSubagentFinish(turn, item, status === "error" ? "failed" : status, subagentSummary(update))
+    this.publishActivity(s, turn)
   }
 
   private endSubagentActivity(s: BridgeSession, turn: ActiveTurn, status: string): void {
@@ -3074,7 +3098,12 @@ export class SessionBridgeManager {
           turn.relayedUpdateIds.add(callId)
           return
         }
-        if (kind !== "tool_call") return
+        if (kind !== "tool_call") {
+          // A later update for a subagent whose launch was already acknowledged (its card is
+          // closed): only its live status and finish line change.
+          if (turn.subagents?.has(callId)) this.settleLaunchedSubagent(s, turn, update, callId)
+          return
+        }
 
         this.closeOpenBlocks(turn)
         const rawInput = update.rawInput ?? update.args ?? {}
@@ -3121,7 +3150,7 @@ export class SessionBridgeManager {
         const subagentResult = subagent ? subagentSummary(update) : ""
         // agy answers invoke_subagent at launch, with no output, while the subagent keeps working
         // out of sight: it stays running until it reports or the turn ends (endSubagentActivity).
-        const launchedOnly = status === "completed" && !subagentResult
+        const launchedOnly = status === "completed" && !hasToolOutput(update)
         if (subagent && !launchedOnly) {
           turn.subagents?.delete(callId)
           ;(turn.finishedSubagents ??= new Set()).add(callId)
