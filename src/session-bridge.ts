@@ -2781,11 +2781,15 @@ export class SessionBridgeManager {
   }
 
   private publishActivity(s: BridgeSession, turn: ActiveTurn): void {
-    if (!this.onActivityChanged || isEphemeralSession(s.sessionID) || s.activeTurn !== turn) return
+    if (!this.onActivityChanged || isEphemeralSession(s.sessionID)) return
+    // A turn that is no longer the chat's current one may still say "nothing running" (so the
+    // GUI never keeps stale rows), but only while the current turn has nothing of its own.
+    const mayPublish = () => s.activeTurn === turn || (!turn.subagents?.size && !s.activeTurn?.subagents?.size)
+    if (!mayPublish()) return
     const send = () => {
       if (turn.activityTimer) clearTimeout(turn.activityTimer)
       turn.activityTimer = undefined
-      if (s.activeTurn !== turn) return
+      if (!mayPublish()) return
       if (turn.subagents?.size) s.activitySentAt = performance.now()
       try {
         this.onActivityChanged?.({
