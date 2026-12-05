@@ -2471,17 +2471,18 @@ export class SessionBridgeManager {
     for (const call of unsent) {
       if (call.nativeToolCallId) settleIds.add(call.nativeToolCallId)
     }
-    const bypass = unsent.some((c) => c.bypassNativeTools)
     if (settleIds.size > 0) {
       this.closeOpenBlocks(turn)
       for (const id of settleIds) this.settleNativeToolForUserInput(turn, id)
     }
-    // Remaining open native tools block the normal flush. A question with no
-    // identifiable native call may still ask the user, so it is not dropped.
-    if (turn.activeNativeTools.size > 0 && !bypass) return
+    // Remaining open native tools block the normal flush, call by call: only a question
+    // with no identifiable native call goes ahead (it may still ask the user); every other
+    // call waits for those tools to settle.
+    const ready = turn.activeNativeTools.size > 0 ? unsent.filter((c) => c.bypassNativeTools) : unsent
+    if (ready.length === 0) return
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
 
-    for (const call of unsent) {
+    for (const call of ready) {
       call.emittedToOpenCode = true
       turn.dispatchedCallIds.add(call.toolCallId)
       const jsonInput = JSON.stringify(call.args ?? {})

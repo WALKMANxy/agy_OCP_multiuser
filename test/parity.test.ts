@@ -607,3 +607,50 @@ test("a reset landing during the reattach resume is not overridden", async () =>
   if (!s.acpSessionId) expect((bridge as any).mcpRelay.tokens.get(sid)).toBeUndefined()
   await bridge.disposeAll()
 })
+
+test("an unidentified question bypasses open native tools alone; other relayed calls wait", async () => {
+  let settle!: (v: any) => void
+  const prompt = new Promise<any>((r) => (settle = r))
+  const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    createProc: () =>
+      ({
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-gate" }),
+        setModel: async () => {},
+        setMode: async () => {},
+        notifyCancel: () => {},
+        dispose: async () => {},
+        prompt: () => prompt,
+      }) as any,
+  })
+  const sid = "ses-gate"
+  await bridge.setCodeMode(sid, false)
+  const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+    prompt: [user("go")],
+    headers: { "x-opencode-session-id": sid },
+  } as any)
+  const s = (bridge as any).sessions.get(sid)
+  const turnState = s.activeTurn
+  turnState.activeNativeTools.set("native-1", "Running a command")
+  const mk = (id: string, extra: any) => ({
+    toolCallId: id,
+    mcpName: id,
+    openCodeToolName: id,
+    args: {},
+    emittedToOpenCode: false,
+    resolved: false,
+    resolve: () => {},
+    ...extra,
+  })
+  turnState.pendingMcpCalls.set("q", mk("q", { userQuestion: true, bypassNativeTools: true }))
+  turnState.pendingMcpCalls.set("x", mk("x", {}))
+  ;(bridge as any).tryFlushToolCalls(s, turnState)
+  const parts = await readAllParts(res.stream)
+  expect(parts.filter((p) => p.type === "tool-call").map((p) => p.toolCallId)).toEqual(["q"])
+  expect(turnState.pendingMcpCalls.get("x").emittedToOpenCode).toBe(false)
+  settle({ stopReason: "end_turn" })
+  await bridge.disposeAll()
+})
