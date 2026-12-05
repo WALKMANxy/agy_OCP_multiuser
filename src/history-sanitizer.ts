@@ -920,6 +920,13 @@ export const TEXT_ONLY_HANDOFF_HEADER =
 /** Appended when a single over-budget history line must be cut to fit. */
 const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
 
+/** Cheap pre-check for isCheckpointText on a user message's first text part. */
+function startsLikeCheckpoint(msg: LanguageModelV3Prompt[number]): boolean {
+  if (msg.role !== "user" || !Array.isArray(msg.content)) return false
+  const first = (msg.content as any[]).find((p) => p?.type === "text" && typeof p.text === "string")
+  return !!first && first.text.trimStart().startsWith(CHECKPOINT_PREFIX)
+}
+
 function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
   for (const part of msg.content) {
@@ -959,24 +966,34 @@ export function buildTextOnlyHandoffPromptBlocks(
   const currentUserMsg = lastUserIdx >= 0 ? nonSystem[lastUserIdx] : undefined
   const priorMsgs = lastUserIdx > 0 ? nonSystem.slice(0, lastUserIdx) : []
 
-  const lines: string[] = []
+  const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
+  let budget = Math.max(0, maxChars - framingOverhead)
+  // Newest first, back to the latest compaction checkpoint, which stands for everything
+  // before it and is always kept. Lines beyond the budget would be dropped below, so they
+  // are not built; past it only user messages are looked at, to find that checkpoint.
+  const newestFirst: string[] = []
+  let collected = 0
   let pinned: string | undefined
-  for (const msg of priorMsgs) {
+  for (let i = priorMsgs.length - 1; i >= 0; i--) {
+    const msg = priorMsgs[i]
     if (msg.role !== "user" && msg.role !== "assistant") continue
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
     if (isLocalStatusMessage(msg as any)) continue
+    const collecting = collected <= budget
+    if (!collecting && !startsLikeCheckpoint(msg)) continue
     const text = extractHistoryText(msg)
     if (!text) continue
     const line = msg.role === "user" ? `[Historical user]: ${text}` : `[Historical assistant]: ${text}`
     if (msg.role === "user" && isCheckpointText(text)) {
-      // The latest compaction checkpoint stands for everything before it: always keep it.
       pinned = line
-      lines.length = 0
-      continue
+      break
     }
-    lines.push(line)
+    if (!collecting) continue
+    newestFirst.push(line)
+    collected += line.length + 2
   }
+  const lines = newestFirst.reverse()
 
   // Newest-first budget: drop oldest lines first so the most recent context survives.
   // The header line is framing overhead reserved up front (the "\n\n"
@@ -986,8 +1003,6 @@ export function buildTextOnlyHandoffPromptBlocks(
   // A pinned checkpoint is never dropped. It is kept whole when everything fits; when it
   // must share the budget with recent turns it gets at least 60% of it (more if the
   // recent turns need less).
-  const framingOverhead = TEXT_ONLY_HANDOFF_HEADER.length
-  let budget = Math.max(0, maxChars - framingOverhead)
   if (pinned !== undefined) {
     const othersTotal = lines.reduce((sum, l) => sum + l.length + 2, 0)
     const cap = Math.max(Math.floor(budget * 0.6), budget - othersTotal)

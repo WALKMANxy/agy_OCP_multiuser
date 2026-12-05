@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
-import { TEXT_ONLY_HANDOFF_HEADER } from "../src/history-sanitizer.js"
+import { TEXT_ONLY_HANDOFF_HEADER, buildTextOnlyHandoffPromptBlocks } from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 let previousPreamble: string | undefined
@@ -399,4 +399,27 @@ test("relayed tool calls dispatch within a short window that later calls never e
   expect(elapsed).toBeLessThan(45)
   settle({ stopReason: "end_turn" })
   await bridge.disposeAll()
+})
+
+test("a capped handoff keeps the newest turns and a checkpoint far beyond the cap", () => {
+  const checkpoint = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text: ["<conversation-checkpoint>", "The following is a summary and serialized record of earlier conversation.", "", "<summary>", "PINNED", "</summary>", "</conversation-checkpoint>"].join(String.fromCharCode(10)),
+      },
+    ],
+  }
+  const history: any[] = [user("before the checkpoint"), checkpoint]
+  for (let i = 0; i < 3000; i++) history.push(i % 2 ? bareAssistant(`answer ${i} ${"x".repeat(90)}`) : user(`question ${i} ${"y".repeat(90)}`))
+  history.push(user("latest"))
+  const blocks = buildTextOnlyHandoffPromptBlocks(history as any, { maxChars: 4_000 })
+  const head = (blocks[0] as any).text as string
+  expect(head.length).toBeLessThanOrEqual(4_000 + 2)
+  expect(head).toContain("PINNED")
+  expect(head).not.toContain("before the checkpoint")
+  expect(head).toContain("answer 2999")
+  expect(head).not.toContain("question 10 ")
+  expect((blocks.at(-1) as any).text).toBe("latest")
 })
