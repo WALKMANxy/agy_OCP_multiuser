@@ -1093,7 +1093,7 @@ export default Plugin.define({
         const resolvedId = () => customId().trim() || slugifyAgyProfileId(name())
         // Only plain distro names go into the copy-paste command (same rule as the server).
         const setupCmd = () =>
-          `wsl -d ${/^[A-Za-z0-9._-]+$/.test(distro().trim()) ? distro().trim() : "Ubuntu"} -- bash -lc "curl -fsSL https://antigravity.google/cli/install.sh | bash && agy acp --login"`
+          `wsl -d ${/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(distro().trim()) ? distro().trim() : "Ubuntu"} -- bash -lc "curl -fsSL https://antigravity.google/cli/install.sh | bash && agy acp --login"`
 
         const handleCheck = async () => {
           const d = distro().trim()

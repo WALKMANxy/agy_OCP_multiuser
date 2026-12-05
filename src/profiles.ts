@@ -51,7 +51,7 @@ const RESERVED_IDS = new Set([
 ])
 
 /** WSL distribution names this plugin accepts (they end up in wsl.exe arguments and shell hints). */
-export const WSL_DISTRO_NAME_RE = /^[A-Za-z0-9._-]+$/
+export const WSL_DISTRO_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
 
 export function isValidWslDistroName(name: string): boolean {
   return WSL_DISTRO_NAME_RE.test(name)
@@ -61,7 +61,7 @@ export function isValidWslDistroName(name: string): boolean {
 export function assertValidWslDistroName(name: string): void {
   if (!isValidWslDistroName(name)) {
     throw new Error(
-      `Invalid WSL2 distribution name ${JSON.stringify(name)}: use only letters, digits, ".", "_" and "-".`,
+      `Invalid WSL2 distribution name ${JSON.stringify(name)}: start with a letter or digit and use only letters, digits, ".", "_" and "-".`,
     )
   }
 }
@@ -412,7 +412,7 @@ export function checkWslAgyBinary(
     return Promise.resolve({
       installed: false,
       resolvedPath: null,
-      error: `Invalid WSL2 distribution name ${JSON.stringify(distro)}: use only letters, digits, ".", "_" and "-".`,
+      error: `Invalid WSL2 distribution name ${JSON.stringify(distro)}: start with a letter or digit and use only letters, digits, ".", "_" and "-".`,
     })
   }
   return new Promise((resolve) => {

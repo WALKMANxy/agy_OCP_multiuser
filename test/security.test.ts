@@ -242,7 +242,7 @@ describe("WSL distro names", () => {
 
   test("only plain names are accepted", () => {
     for (const name of ["Ubuntu", "Ubuntu-24.04", "my_distro", "Debian.12"]) expect(isValidWslDistroName(name)).toBe(true)
-    for (const name of bad.filter((b) => b !== "-d")) expect(isValidWslDistroName(name)).toBe(false)
+    for (const name of [...bad, ".hidden", "_x"]) expect(isValidWslDistroName(name)).toBe(false)
   })
 
   test("adding a profile with an unsafe distro fails with a clear error and writes nothing", () => {
