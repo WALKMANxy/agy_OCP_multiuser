@@ -1,29 +1,15 @@
 import { appendFileSync, closeSync, constants as fsConstants, fstatSync, openSync } from "node:fs"
-import { homedir, tmpdir } from "node:os"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { redactSecrets } from "./redact.js"
 
 const seenNativeToolPairs = new Set<string>()
 let warnedDebugLog = false
 
-const EMAIL_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
-const BEARER_RE = /Bearer\s+\S+/gi
-const SK_TOKEN_RE = /\bsk-[A-Za-z0-9_-]{16,}/g
-const GH_TOKEN_RE = /\bgh[pousr]_[A-Za-z0-9]{20,}/g
-const AIZA_TOKEN_RE = /\bAIza[0-9A-Za-z_-]{20,}/g
-const YA29_TOKEN_RE = /\bya29\.[0-9A-Za-z_-]+/g
 const BARE_TOKEN_RE = /[A-Za-z0-9_-]{32,}/g
 
 function redactString(value: string): string {
-  const home = homedir()
-  const result = home && home !== "/" ? value.replaceAll(home, "~") : value
-  return result
-    .replace(EMAIL_RE, "<email>")
-    .replace(BEARER_RE, "<redacted>")
-    .replace(SK_TOKEN_RE, "<redacted>")
-    .replace(GH_TOKEN_RE, "<redacted>")
-    .replace(AIZA_TOKEN_RE, "<redacted>")
-    .replace(YA29_TOKEN_RE, "<redacted>")
-    .replace(BARE_TOKEN_RE, "<redacted>")
+  return redactSecrets(value).replace(BARE_TOKEN_RE, "<redacted>")
 }
 
 /** Recursively redact sensitive strings (home paths, emails, tokens) in a debug value. */

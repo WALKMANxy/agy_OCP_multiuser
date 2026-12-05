@@ -12,6 +12,8 @@ import {
   writeProfilesRegistry,
 } from "../src/profiles.js"
 import { resolveWslPowershell } from "../src/wsl-stdio-bridge.js"
+import { redactHomePaths, redactSecrets } from "../src/redact.js"
+import { createAgyUsageFetcher } from "../src/usage.js"
 import { attachmentsBaseDir, removeSessionAttachments, saveSessionAttachment, sessionAttachmentsDir } from "../src/attachment-store.js"
 import fs from "node:fs"
 import os from "node:os"
@@ -356,5 +358,87 @@ describe("attachment store", () => {
     await bridge.deleteSession("ses-del-att")
     expect(fs.existsSync(path.dirname(saved!))).toBe(false)
     await bridge.disposeAll()
+  })
+})
+
+describe("secret redaction", () => {
+  const home = process.platform === "win32" ? String.raw`C:\Users\alice` : "/home/alice"
+
+  test("redactSecrets removes tokens, keys, credentials, emails and home paths", () => {
+    const fakeGh = "ghp_" + "a".repeat(36)
+    const fakeAiza = "AIza" + "B".repeat(35)
+    const fakeSk = "sk-" + "c".repeat(40)
+    const raw = [
+      "Authorization: Bearer abc.def.ghi",
+      `token=${"t".repeat(10)} api_key: shhh123 "client_secret": "xyz"`,
+      `AGY_OC_RELAY_AUTH=deadbeef`,
+      `gh ${fakeGh} key ${fakeAiza} openai ${fakeSk}`,
+      "ya29.a0AfH6SMC_token-value refresh 1//0gABCDEFGHIJKLMNOPQRSTUVWX",
+      "account alice.smith@example.com",
+      `${home}${process.platform === "win32" ? "\\" : "/"}.config/agy/creds.json`,
+      "/mnt/c/Users/bob/AppData/x /home/carol/.gemini /Users/dave/x",
+    ].join("\n")
+    const out = redactSecrets(raw, home)
+    for (const secret of ["abc.def.ghi", "t".repeat(10), "shhh123", "xyz", "deadbeef", fakeGh, fakeAiza, fakeSk,
+      "ya29.a0AfH6SMC", "1//0gABCDEF", "alice.smith@example.com", "alice", "bob", "carol", "dave"]) {
+      expect(out).not.toContain(secret)
+    }
+    expect(out).toContain("Authorization: <redacted>")
+    expect(out).toContain("<email>")
+    expect(out).toContain("~")
+    // Ordinary messages stay readable.
+    expect(redactSecrets("agy acp exited (code=1, signal=null): connection reset")).toBe(
+      "agy acp exited (code=1, signal=null): connection reset",
+    )
+  })
+
+  test("the user's own home directory is replaced in every form", () => {
+    const winHome = String.raw`C:\Users\Zed Q`
+    const out = redactHomePaths(String.raw`C:\Users\Zed Q\proj` + ` and C:/Users/Zed Q/proj and /mnt/c/Users/Zed Q/proj`, winHome)
+    expect(out).not.toContain("Zed")
+  })
+
+  test("errors surfaced from a failed turn, RPC state and persisted cooldowns are redacted", async () => {
+    const leak = "Bearer sekret-token-value for alice.smith@example.com"
+    const { bridge, store } = makeBridge({
+      prompt: async () => {
+        throw new Error(`boom: ${leak}`)
+      },
+    })
+    const parts = await runTurn(bridge, "ses-redact")
+    const errors = parts.filter((p) => p.type === "error").map((p) => String(p.error?.message ?? p.error))
+    expect(errors.length).toBeGreaterThan(0)
+    for (const e of errors) {
+      expect(e).not.toContain("sekret-token-value")
+      expect(e).not.toContain("alice.smith@example.com")
+    }
+    const state = bridge.getState("ses-redact")
+    expect(state.lastError ?? "").not.toContain("sekret-token-value")
+
+    // A quota error goes into the cooldown record persisted in plugin storage.
+    const { bridge: b2, store: store2 } = makeBridge({
+      prompt: async () => {
+        throw new Error(`RESOURCE_EXHAUSTED quota exceeded; token=abcdef123456 user bob@example.com`)
+      },
+    })
+    const quotaParts = await runTurn(b2, "ses-quota")
+    await new Promise((r) => setTimeout(r, 10))
+    const persisted = JSON.stringify([...store2.entries()])
+    expect(persisted).not.toContain("abcdef123456")
+    expect(persisted).not.toContain("bob@example.com")
+    expect(JSON.stringify(quotaParts)).not.toContain("abcdef123456")
+    expect(b2.getState("ses-quota").lastError ?? "").not.toContain("abcdef123456")
+    void store
+    await bridge.disposeAll()
+    await b2.disposeAll()
+  })
+
+  test("usage errors are redacted", async () => {
+    const getUsage = createAgyUsageFetcher({
+      runner: async () => ({ stdout: "", stderr: "auth failed for carol@example.com token=zzz999", code: 1 }),
+    })
+    const res = await getUsage(true)
+    expect(res.error).not.toContain("carol@example.com")
+    expect(res.error).not.toContain("zzz999")
   })
 })

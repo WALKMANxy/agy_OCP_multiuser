@@ -1,4 +1,5 @@
 import { removeSessionAttachments, saveSessionAttachment } from "./attachment-store.js"
+import { redactedErrorMessage, redactErrorInPlace, redactSecrets } from "./redact.js"
 import { randomUUID } from "node:crypto"
 import type {
   LanguageModelV3,
@@ -90,7 +91,7 @@ const RESET_BUSY_TEXT = "Another Antigravity process is still using this convers
 /** Plan mode (read-only) could not be applied: the turn must not run in agy's default mode. */
 class ModeNotAppliedError extends Error {
   constructor(mode: string, cause: unknown) {
-    const why = cause instanceof Error ? cause.message : String(cause)
+    const why = redactedErrorMessage(cause)
     super(
       `Could not switch Antigravity to ${mode === "plan" ? "Plan (read-only)" : `"${mode}"`} mode, so this turn was not run: ${why}`,
     )
@@ -485,6 +486,10 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
   return { status: update.status ?? "completed", title: update.title }
 }
 
+function redactNullable(text: string | null): string | null {
+  return text === null ? null : redactSecrets(text)
+}
+
 export class SessionBridgeManager {
   readonly mcpRelay: McpRelayServer
   private sessions = new Map<string, BridgeSession>()
@@ -693,7 +698,7 @@ export class SessionBridgeManager {
           result = { ok: false, reason: interop.error }
         }
       } catch (err) {
-        result = { ok: false, reason: err instanceof Error ? err.message : String(err) }
+        result = { ok: false, reason: redactedErrorMessage(err) }
       }
       if (generation === this.wslRelayCheckGeneration) {
         this.wslRelayCheck = { ...result, at: Date.now(), endpoint: this.relayEndpoint() }
@@ -709,7 +714,7 @@ export class SessionBridgeManager {
   /** Switches a session to Pure ACP after a failed relay check, keeping the reason visible. */
   private applyCodeModeFallback(s: BridgeSession, reason: string): void {
     s.codeModeEnabled = false
-    s.codeModeFallbackReason = `Code Mode is off for this session: ${reason}.`
+    s.codeModeFallbackReason = `Code Mode is off for this session: ${redactSecrets(reason)}.`
     if (s.contextSnapshot) {
       s.contextSnapshot = { ...s.contextSnapshot, mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
     }
@@ -860,7 +865,7 @@ export class SessionBridgeManager {
               if (!cur || until > cur.until) {
                 this.cooldownsByBucket.set(bucket, {
                   until,
-                  reason: typeof reason === "string" ? reason : "upstream error",
+                  reason: typeof reason === "string" ? redactSecrets(reason) : "upstream error",
                 })
               }
             }
@@ -891,7 +896,8 @@ export class SessionBridgeManager {
     bucket: CooldownBucket = "global",
   ): { until: number; reason: string } {
     const until = Date.now() + 60_000
-    const trimmed = reason.trim().slice(0, 180)
+    // Persisted and shown in the UI: redact before trimming so no partial secret survives.
+    const trimmed = redactSecrets(reason.trim()).slice(0, 180)
     this.cooldownsByBucket.set(bucket, { until, reason: trimmed })
     this.persistCooldownForBucket(bucket, until, trimmed)
     return { until, reason: trimmed }
@@ -1153,7 +1159,7 @@ export class SessionBridgeManager {
       busy: Boolean(s?.activeTurn),
       modelCount: this.catalog.length,
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,
-      lastError: s?.lastError ?? s?.codeModeFallbackReason ?? null,
+      lastError: redactNullable(s?.lastError ?? s?.codeModeFallbackReason ?? null),
       cooldownUntil: this.activeCooldownForSession(s)?.until ?? null,
     }
   }
@@ -1182,7 +1188,7 @@ export class SessionBridgeManager {
         await s.proc.setMode(s.acpSessionId, mode)
         s.lastModeApplied = mode
       } catch (err) {
-        s.lastError = err instanceof Error ? err.message : String(err)
+        s.lastError = redactedErrorMessage(err)
       }
     }
     this.notifyChanged(sessionID)
@@ -2535,6 +2541,7 @@ export class SessionBridgeManager {
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
+    redactErrorInPlace(error)
     const ctrl = this.detachController(turn)
     if (!ctrl) {
       turn.bufferedParts.push({ type: "error", error })
@@ -2630,7 +2637,7 @@ export class SessionBridgeManager {
           this.finishTurnCleanStop(
             s,
             turn,
-            `Antigravity ACP halted immediately after 1st upstream error to prevent retry loops:\n${text.trim()}`,
+            `Antigravity ACP halted immediately after 1st upstream error to prevent retry loops:\n${redactSecrets(text.trim())}`,
             "api_error_halted",
           )
         } else {
@@ -2647,7 +2654,7 @@ export class SessionBridgeManager {
           this.finishTurnCleanStop(
             s,
             turn,
-            `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${text.trim()}`,
+            `Antigravity ACP halted this turn on a ${bucket} quota error (60s cooldown for ${bucket} models — other model pools are unaffected, switch models to continue immediately):\n${redactSecrets(text.trim())}`,
             "quota_cooldown",
           )
         }
@@ -2977,7 +2984,7 @@ export class SessionBridgeManager {
 
   createLanguageModel(modelID: string): LanguageModelV3 {
     const bridge = this
-    return {
+    const model: LanguageModelV3 = {
       specificationVersion: "v3",
       provider: bridge.profileId,
       modelId: modelID,
@@ -3276,7 +3283,7 @@ export class SessionBridgeManager {
             }
           }
           if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            const msg = err instanceof Error ? err.message : String(err)
+            const msg = redactedErrorMessage(err)
             s.lastError = msg
             bridge.notifyChanged(sessionID)
             return {
@@ -3444,7 +3451,8 @@ export class SessionBridgeManager {
             .catch((err) => {
               if (turn.abortedOnApiError || bridge.disposed) return
               turn.promptSettled = true
-              const error = err instanceof Error ? err : new Error(String(err))
+              // Everything below surfaces this message (UI, RPC state, storage, tool results to agy).
+              const error = redactErrorInPlace(err instanceof Error ? err : new Error(String(err)))
               turn.promptError = error
 
               if (API_ERROR_ABORT_PATTERN.test(error.message)) {
@@ -3525,6 +3533,19 @@ export class SessionBridgeManager {
         return { stream }
         } finally {
           s.foregroundCount = Math.max(0, (s.foregroundCount ?? 1) - 1)
+        }
+      },
+    }
+    // Errors thrown out of a turn reach OpenCode's UI: redact them (agy's messages can echo
+    // tokens, emails and local paths).
+    const doStream = model.doStream.bind(model)
+    return {
+      ...model,
+      async doStream(options: LanguageModelV3CallOptions) {
+        try {
+          return await doStream(options)
+        } catch (err) {
+          throw err instanceof Error ? redactErrorInPlace(err) : new Error(redactSecrets(String(err)))
         }
       },
     }

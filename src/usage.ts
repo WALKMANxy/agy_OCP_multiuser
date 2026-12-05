@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process"
 import { buildAgySpawnEnv, resolveAgyBinary } from "./acp-client.js"
 import { buildRunnerSpawnSpec, type AcpRunnerConfig } from "./profiles.js"
+import { redactSecrets } from "./redact.js"
 import type { AcpQuotaBucket, AcpQuotaGroup, AcpUsageSummary } from "./rpc.js"
 
 const USAGE_CACHE_TTL_MS = 60_000
@@ -34,7 +35,7 @@ export function parseAgyUsageOutput(stdout: string, fetchedAt = Date.now()): Acp
       fetchedAt,
       groups: [],
       error: typeof parsed.response === "string" && parsed.response.trim()
-        ? parsed.response.trim()
+        ? redactSecrets(parsed.response.trim())
         : `agy /usage returned status ${String(parsed.status)}`,
     }
   }
@@ -157,7 +158,7 @@ export function createAgyUsageFetcher(options?: {
       try {
         const { stdout, stderr, code } = await runner(cwd)
         if (code !== 0) {
-          const msg = stderr.trim() || stdout.trim() || `agy /usage exited with code ${code}`
+          const msg = redactSecrets(stderr.trim() || stdout.trim() || `agy /usage exited with code ${code}`)
           return { fetchedAt: now(), groups: [], error: msg }
         }
         const summary = parseAgyUsageOutput(stdout, now())
@@ -166,7 +167,7 @@ export function createAgyUsageFetcher(options?: {
         }
         return summary
       } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
+        const msg = redactSecrets(err instanceof Error ? err.message : String(err))
         return { fetchedAt: now(), groups: [], error: msg }
       } finally {
         inFlight = null

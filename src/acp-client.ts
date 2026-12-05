@@ -1,4 +1,5 @@
 import type { AcpMcpServerStdio } from "./wsl-stdio-bridge.js"
+import { redactSecrets } from "./redact.js"
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process"
 import fs from "node:fs"
 import os from "node:os"
@@ -618,7 +619,8 @@ export class AcpProcess {
     this.proc.on("exit", (code, signal) => {
       this.closed = true
       this.unlock?.()
-      const tail = this.stderrLines.join("\n")
+      // Surfaced in errors, session state and the UI: never pass agy's raw stderr along.
+      const tail = redactSecrets(this.stderrLines.join("\n"))
       this.failAllPending(
         new Error(
           `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
@@ -630,7 +632,8 @@ export class AcpProcess {
     this.proc.on("close", (code, signal) => {
       this.closed = true
       this.unlock?.()
-      const tail = this.stderrLines.join("\n")
+      // Surfaced in errors, session state and the UI: never pass agy's raw stderr along.
+      const tail = redactSecrets(this.stderrLines.join("\n"))
       this.failAllPending(
         new Error(
           `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
