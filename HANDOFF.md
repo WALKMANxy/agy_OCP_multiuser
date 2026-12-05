@@ -18,10 +18,12 @@ Fork of **[system1970/opencode-antigravity-acp](https://github.com/system1970/op
 - **Usage and compaction.** Each turn reports agy's real context size (`usage_update`), not the sum of every model call in the turn. agy compacts its own conversation at 500k tokens (`AGY_CLI_AUTO_COMPACT_OVERRIDE`, per-profile `autoCompactWindow`, forwarded into WSL through `WSLENV`; a value set by the user wins).
 - **Attachments.** agy advertises `embeddedContext`: text-like files up to 1 MB are embedded as ACP resources; PDFs and other files are saved under `<temp>/agy-acp-attachments/<session>/` and passed by path (`/mnt/...` for WSL). Models declare `pdf` input so OpenCode passes PDFs through.
 - **agy's own subagents.** `invoke_subagent` shows as an `agy_subagent` card plus progress lines (`▸ Subagent … started`, `[role] tool: …`, `✓ … completed`); tool calls inside a subagent (IDs `<conversation>:call_…`) become progress lines instead of top-level cards.
+- **Quota circle.** The pill's icon is a circle (plugin-declared SVG icons in 5% steps) that fills with the composer model's quota group (Gemini, or Claude and GPT), its most-used limit: neutral below 75%, yellow from 75%, red from 90%, and the percent in the label from 75% (`82% · Auto`). After each finished turn the server refreshes `agy /usage` through its 60s cache and pushes it to the GUI (`usageChanged` RPC event); the popover's quota bars show percent used with the same colors.
 
 ### Verification (Windows 11, OpenCode 2.4.4, agy 1.5.24)
-- `npx tsc --noEmit`: 0 errors. `bun test`: **187 pass, 9 skip (POSIX-only), 0 fail** across 13 files.
+- `npx tsc --noEmit`: 0 errors. `bun test`: **188 pass, 9 skip (POSIX-only), 0 fail** across 13 files (including an end-to-end run of the PowerShell stdio bridge against a real relay).
 - Live on the WSL profile: one agy session reused across turns and across a `/compact` (conversation count unchanged); compaction accepted without a model call; Code Mode relay reachable and `mcp_oc_subagent` creating a real OpenCode `explore` child session; `AGY_CLI_AUTO_COMPACT_OVERRIDE=500000` in every agy process inside WSL; embedded text file and PDF-by-path both read by agy; `agy_subagent` card and progress lines stored.
+- Live after the stdio bridge (5 Dec 2026), with the old WSL firewall rule disabled: agy in Ubuntu called OpenCode's `execute` through the bridge (`return 6 * 7` -> `42`), Code Mode stayed on.
 - Each step was reviewed adversarially (several rounds) before merging.
 
 ---
@@ -79,5 +81,5 @@ OpenCode loads a `file://` plugin live: editing or rebuilding the checkout reloa
 ```bash
 npm run typecheck   # tsc --noEmit
 npm run build       # rebuilds dist/gui-experimental.cjs
-bun test            # 13 test files (187 pass on Windows; POSIX-only tests skip)
+bun test            # 13 test files (188 pass on Windows; POSIX-only tests skip)
 ```
