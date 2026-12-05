@@ -641,3 +641,45 @@ describe("relay token revocation on intentional teardown", () => {
     await relay.stop()
   })
 })
+
+describe("races across awaits", () => {
+  test("a reset during the pre-prompt set_mode never prompts the disposed proc", async () => {
+    let release: (() => void) | undefined
+    let hold = false
+    const { bridge, calls } = makeBridge({
+      setMode: (_sid: string, mode: string) => {
+        calls.setMode.push(mode)
+        return hold ? new Promise<void>((resolve) => (release = resolve)) : Promise.resolve()
+      },
+    })
+    await runTurn(bridge, "ses-mid")
+    ;(bridge as any).sessions.get("ses-mid").lastModeApplied = undefined
+    hold = true
+    const turn = runTurn(bridge, "ses-mid").catch((e) => e)
+    for (let i = 0; i < 50 && !release; i++) await new Promise((r) => setTimeout(r, 2))
+    expect(release).toBeDefined()
+    const reset = bridge.resetSession("ses-mid")
+    await new Promise((r) => setTimeout(r, 5))
+    hold = false
+    release!()
+    await reset
+    await turn
+    expect(calls.prompts.length).toBe(1)
+    await bridge.disposeAll()
+  })
+
+  test("a handoff soft reset revokes again after waiting for in-flight work", async () => {
+    const { bridge } = makeBridge()
+    await runTurn(bridge, "ses-soft2")
+    const relay = (bridge as any).mcpRelay
+    let n = 0
+    const orig = relay.revokeSession.bind(relay)
+    relay.revokeSession = (id: string) => {
+      if (id === "ses-soft2") n++
+      orig(id)
+    }
+    await bridge.softResetForHandoff("ses-soft2")
+    expect(n).toBeGreaterThanOrEqual(2)
+    await bridge.disposeAll()
+  })
+})

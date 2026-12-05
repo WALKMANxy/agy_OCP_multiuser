@@ -1443,6 +1443,9 @@ export class SessionBridgeManager {
             await s.proc.closeSession(s.acpSessionId)
           } catch {}
         }
+        // A start that was in flight when the reset began may have minted a token since the
+        // revoke above: revoke again so the next session never shares it.
+        this.mcpRelay.revokeSession(sessionID)
         s.acpSessionId = undefined
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
@@ -3395,6 +3398,8 @@ export class SessionBridgeManager {
             if (err instanceof ModeNotAppliedError) return modeFailure(err)
             throw err
           }
+          // A reset landing during set_mode disposed `proc`: never prompt it.
+          if (isStaleInstall()) throw new StaleAcpStartError()
         }
 
         // T3-Code-style create_with_handoff: plain-text-only history when
