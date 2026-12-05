@@ -861,11 +861,18 @@ export const TEXT_ONLY_HANDOFF_HEADER =
 /** Appended when a single over-budget history line must be cut to fit. */
 const HANDOFF_TRUNCATION_MARKER = "\n... [truncated]"
 
-/** Cheap pre-check for isCheckpointText on a user message's first text part. */
+/**
+ * Cheap pre-check for isCheckpointText(extractHistoryText(msg)): the text extractHistoryText
+ * would start with is the first text part that is nonempty once annotations are stripped.
+ */
 function startsLikeCheckpoint(msg: LanguageModelV3Prompt[number]): boolean {
   if (msg.role !== "user" || !Array.isArray(msg.content)) return false
-  const first = (msg.content as any[]).find((p) => p?.type === "text" && typeof p.text === "string")
-  return !!first && first.text.trimStart().startsWith(CHECKPOINT_PREFIX)
+  for (const part of msg.content as any[]) {
+    if (part?.type !== "text" || typeof part.text !== "string") continue
+    const text = stripCheckpointAnnotations(part.text).trim()
+    if (text) return text.startsWith(CHECKPOINT_PREFIX)
+  }
+  return false
 }
 
 function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {

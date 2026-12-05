@@ -363,6 +363,12 @@ test("a capped handoff keeps the newest turns and a checkpoint far beyond the ca
   expect(head).toContain("answer 2999")
   expect(head).not.toContain("question 10 ")
   expect((blocks.at(-1) as any).text).toBe("latest")
+
+  // A blank leading part (as the full parser ignores it) must not hide the checkpoint.
+  const blankLead = { ...checkpoint, content: [{ type: "text", text: "  " }, ...checkpoint.content] }
+  const again = buildTextOnlyHandoffPromptBlocks([user("old"), blankLead, ...history.slice(2)] as any, { maxChars: 4_000 })
+  expect((again[0] as any).text).toContain("PINNED")
+  expect((again[0] as any).text).not.toContain("old")
 })
 
 describe("tool fingerprints", () => {
