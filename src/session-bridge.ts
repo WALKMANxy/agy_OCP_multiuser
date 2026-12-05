@@ -304,9 +304,6 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
 
-/** Batch window for relayed OpenCode tool calls (see scheduleFlushToolCalls). */
-const TOOL_FLUSH_WINDOW_MS = 8
-
 /**
  * Maps a model ID to its upstream quota pool. Claude & GPT models share one
  * pool, Gemini & Orchestrator models share another, everything else is "other".
@@ -2451,18 +2448,12 @@ export class SessionBridgeManager {
     })
   }
 
-  /**
-   * Dispatches relayed calls after a short window counted from the first waiting call and
-   * never extended, so calls agy issues in parallel share one OpenCode step while a single
-   * call waits only a few milliseconds. Calls blocked behind open native tools are flushed
-   * when those settle.
-   */
   private scheduleFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
-    if (turn.flushTimer) return
+    if (turn.flushTimer) clearTimeout(turn.flushTimer)
     turn.flushTimer = setTimeout(() => {
       turn.flushTimer = undefined
       this.tryFlushToolCalls(s, turn)
-    }, TOOL_FLUSH_WINDOW_MS)
+    }, 60)
   }
 
   private tryFlushToolCalls(s: BridgeSession, turn: ActiveTurn): void {
