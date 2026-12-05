@@ -14,3 +14,14 @@ describe("default ask for agy's approval actions", () => {
     expect(insertDefaultAsk(denyAll, ANTIGRAVITY_APPROVAL_ACTIONS)).toBe(false)
   })
 })
+
+describe("approval review fixes", () => {
+  test("a narrower antigravity.* rule of the user keeps the default ask", () => {
+    const rules: any[] = [
+      { action: "*", resource: "*", effect: "allow" },
+      { action: "antigravity.*", resource: "*.env", effect: "deny" },
+    ]
+    expect(insertDefaultAsk(rules, ANTIGRAVITY_APPROVAL_ACTIONS)).toBe(true)
+    expect(rules[1]).toEqual({ action: "antigravity.*", resource: "*", effect: "ask" })
+  })
+})

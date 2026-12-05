@@ -1106,7 +1106,8 @@ export function insertDefaultAsk(
   permissions: { action: string; resource: string; effect: "allow" | "deny" | "ask" }[],
   action: string,
 ): boolean {
-  if (permissions.some((r) => r.action === action)) return false
+  // Only the user's own catch-all for these actions replaces the default; narrower rules keep it.
+  if (permissions.some((r) => r.action === action && r.resource === "*")) return false
   const catchAll = permissions.findIndex((r) => r.action === "*" && r.resource === "*" && r.effect === "allow")
   if (catchAll < 0) return false
   permissions.splice(catchAll + 1, 0, { action, resource: "*", effect: "ask" })

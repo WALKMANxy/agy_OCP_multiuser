@@ -2109,6 +2109,9 @@ export class SessionBridgeManager {
         if (loc?.path) resources.push(loc.path)
       }
     }
+    // Saved "Always" patterns are OpenCode wildcards with no escaping: save only real paths
+    // without `*` or `?`, never the generic title fallback (it would cover every call so named).
+    const save = resources.filter((r) => r && !/[*?]/.test(r))
     if (resources.length === 0) resources.push(title)
     const approvalId = randomUUID()
 
@@ -2120,7 +2123,7 @@ export class SessionBridgeManager {
           action: `antigravity.${params.toolCall?.kind ?? toolName}`,
           resources,
           // "Always" saves these (OpenCode saves nothing without save patterns).
-          save: resources.filter(Boolean),
+          ...(save.length > 0 ? { save } : {}),
           // Its own source: OpenCode rejects every pending request sharing a source when one
           // is rejected.
           source: { type: "tool", messageID: `antigravity-approval-${approvalId}`, id: approvalId },
