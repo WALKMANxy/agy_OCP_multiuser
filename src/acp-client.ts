@@ -766,7 +766,7 @@ export class AcpProcess {
       try {
         const outcome: AcpPermissionOutcome = this.options.onPermissionRequest
           ? await this.options.onPermissionRequest(params as AcpPermissionRequestParams)
-          : await this.fallbackAutoSelect(params)
+          : await this.fallbackAutoSelect(params as AcpPermissionRequestParams)
         this.write({ jsonrpc: "2.0", id, result: { outcome } })
       } catch (err) {
         this.options.onLog?.("warn", "onPermissionRequest failed; auto-cancelling", {
@@ -804,15 +804,11 @@ export class AcpProcess {
     })
   }
 
-  private async fallbackAutoSelect(params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
-    const opts = params?.options ?? []
-    const allow = opts.find((o) => {
-      const kind = (o.kind ?? "").toLowerCase()
-      const optionId = (o.optionId ?? "").toLowerCase()
-      return kind.includes("allow") || optionId.includes("allow") || optionId.includes("approve")
-    })
-    if (allow) return { outcome: "selected", optionId: allow.optionId }
-    if (opts[0]) return { outcome: "selected", optionId: opts[0].optionId }
+  /**
+   * No permission handler is wired: fail closed. A request nobody can answer is
+   * cancelled rather than approved, so agy never runs a gated action unasked.
+   */
+  private async fallbackAutoSelect(_params: AcpPermissionRequestParams): Promise<AcpPermissionOutcome> {
     return { outcome: "cancelled" }
   }
 
