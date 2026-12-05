@@ -403,6 +403,19 @@ describe("secret redaction", () => {
     expect(out).not.toContain("Zed")
   })
 
+  test("JSON-escaped home paths, Basic credentials after a key and bare JWTs are redacted", () => {
+    const home = String.raw`D:\homes\zed q`
+    const json = JSON.stringify({ path: String.raw`D:\homes\zed q\.config\agy\creds.json` })
+    expect(json).toContain(String.raw`D:\\homes`)
+    expect(redactHomePaths(json, home)).not.toContain("zed q")
+    const b64 = Buffer.from("user:hunter2").toString("base64")
+    const out = redactSecrets(`proxy_auth: Basic ${b64} and api_key = Bearer abc123def`)
+    expect(out).not.toContain(b64)
+    expect(out).not.toContain("abc123def")
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+    expect(redactSecrets(`id ${jwt} end`)).toBe("id <redacted> end")
+  })
+
   test("errors surfaced from a failed turn, RPC state and persisted cooldowns are redacted", async () => {
     const leak = "Bearer sekret-token-value for alice.smith@example.com"
     const { bridge, store } = makeBridge({

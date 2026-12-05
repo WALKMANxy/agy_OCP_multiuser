@@ -15,9 +15,14 @@ const GITHUB_PAT_RE = /\bgithub_pat_[A-Za-z0-9_]{20,}/g
 const AIZA_TOKEN_RE = /\bAIza[0-9A-Za-z_-]{20,}/g
 const YA29_TOKEN_RE = /\bya29\.[0-9A-Za-z_.-]+/g
 const GOOGLE_REFRESH_RE = /\b1\/\/0[0-9A-Za-z_-]{20,}/g
-/** `token=...`, `api_key: ...`, `"client_secret": "..."`, `AGY_OC_RELAY_AUTH=...` and similar. */
+/**
+ * `token=...`, `api_key: ...`, `"client_secret": "..."`, `AGY_OC_RELAY_AUTH=...`,
+ * `proxy_auth: Basic <b64>` and similar (an auth scheme before the value is consumed too).
+ */
 const KEY_VALUE_RE =
-  /\b((?:[A-Za-z0-9]+[_-])*(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|apikey|client[_-]?secret|secret|password|passwd|auth)["']?\s*[=:]\s*["']?)[^\s"'&,;)}\]]+/gi
+  /\b((?:[A-Za-z0-9]+[_-])*(?:access[_-]?token|refresh[_-]?token|id[_-]?token|token|api[_-]?key|apikey|client[_-]?secret|secret|password|passwd|auth)["']?\s*[=:]\s*["']?)(?:(?:bearer|basic|token)\s+)?[^\s"'&,;)}\]]+/gi
+/** A bare JWT (header.payload.signature, base64url, header and payload starting `eyJ`). */
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g
 /** Other users' home folders in paths (POSIX, macOS, Windows, and Windows drives seen from WSL). */
 const HOME_PATH_RES: readonly RegExp[] = [
   /(?<![\w.-])\/home\/[^/\s"'`:;]+/g,
@@ -32,7 +37,8 @@ function escapeRegExp(value: string): string {
 
 function homeVariants(home: string): string[] {
   if (!home || home === "/" || home.length < 3) return []
-  const variants = new Set<string>([home, home.replace(/\\/g, "/")])
+  // Raw, forward-slashed, and JSON-escaped (backslashes doubled, as in serialized errors).
+  const variants = new Set<string>([home, home.replace(/\\/g, "/"), home.replace(/\\/g, "\\\\")])
   const drive = /^([A-Za-z]):[\\/](.*)$/.exec(home)
   if (drive) variants.add(`/mnt/${drive[1]!.toLowerCase()}/${drive[2]!.replace(/\\/g, "/")}`)
   return [...variants].sort((a, b) => b.length - a.length)
@@ -54,6 +60,7 @@ export function redactSecrets(text: string, home?: string): string {
   return redactHomePaths(text, home)
     .replace(AUTHORIZATION_RE, "$1<redacted>")
     .replace(BEARER_RE, "<redacted>")
+    .replace(JWT_RE, "<redacted>")
     .replace(KEY_VALUE_RE, "$1<redacted>")
     .replace(SK_TOKEN_RE, "<redacted>")
     .replace(GH_TOKEN_RE, "<redacted>")
