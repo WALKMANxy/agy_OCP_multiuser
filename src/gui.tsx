@@ -1471,6 +1471,11 @@ export default Plugin.define({
             if (ctx.signal.aborted) return
             setDefaults(d)
             applyPluginDefaults(d)
+            // An unused (warmed) chat follows the new defaults: refresh what the pill shows.
+            const active = currentSessionTarget()
+            if (active?.sessionID) {
+              void fetchState(active.sessionID, activeProfileIdFromComposer(), active.directory, true)
+            }
           } catch (err) {
             if (!ctx.signal.aborted) setDefaultsError(fmtErr(err))
           } finally {
@@ -1809,7 +1814,7 @@ export default Plugin.define({
 
       const bridgeBadgeText = () => {
         const st = state()
-        if (!st) return "OpenCode tools"
+        if (!st) return pluginDefaults().codeModeEnabled ? "OpenCode tools" : "OpenCode tools off"
         if (st.codeModeEnabled) {
           return st.relayedToolCount > 0 ? `OpenCode tools (${st.relayedToolCount})` : "OpenCode tools"
         }

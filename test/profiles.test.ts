@@ -66,11 +66,11 @@ describe("multi-profile registry and WSL2 runner", () => {
     expect(wslSpec.isRemote).toBe(true)
   })
 
-  test("addWslProfileToRegistry and removeProfileFromRegistry round-trip cleanly", () => {
+  test("addWslProfileToRegistry and removeProfileFromRegistry round-trip cleanly", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-profiles-test-"))
     const regPath = path.join(tmpDir, "antigravity-acp-profiles.json")
     try {
-      const added = addWslProfileToRegistry(regPath, {
+      const added = await addWslProfileToRegistry(regPath, {
         name: "Work WSL",
         id: "antigravity-acp-work",
         distro: "Ubuntu",
@@ -86,7 +86,7 @@ describe("multi-profile registry and WSL2 runner", () => {
       expect(resolved.profiles[0]!.removable).toBe(false)
       expect(resolved.profiles[1]!.removable).toBe(true)
 
-      expect(removeProfileFromRegistry(regPath, "antigravity-acp-work")).toBe(true)
+      expect(await removeProfileFromRegistry(regPath, "antigravity-acp-work")).toBe(true)
       const afterRemove = resolveEffectiveProfiles({ registryPath: regPath })
       expect(afterRemove.profiles.map((p) => p.id)).toEqual(["antigravity-acp"])
     } finally {

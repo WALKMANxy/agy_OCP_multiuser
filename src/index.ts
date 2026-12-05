@@ -352,10 +352,10 @@ export default Plugin.define({
       /** Overlapping picks of one setting: only the latest is remembered. */
       const choiceGate = createLatestCallGate<"mode" | "codeModeEnabled">()
       /** "Remember my last choice": a pick in the popover becomes the next new chat's default. */
-      const rememberChoice = (choice: Parameters<typeof rememberAcpChoice>[1]) => {
+      const rememberChoice = async (choice: Parameters<typeof rememberAcpChoice>[1]): Promise<void> => {
         try {
           // Within the same locked read-modify-write, rememberLast is checked again.
-          rememberAcpChoice(registryPath, choice)
+          await rememberAcpChoice(registryPath, choice)
         } catch (err) {
           console.warn(`[${ACP_PROVIDER_ID}] could not remember the last choice: ${err instanceof Error ? err.message : String(err)}`)
         }
@@ -376,7 +376,7 @@ export default Plugin.define({
           return Effect.promise(async () => {
             const state = await resolveRuntime(profileId).bridge.setMode(sessionID, mode)
             // Only the latest pick, and only when the thread confirms it.
-            if (isLatest() && state.mode === mode) rememberChoice({ mode })
+            if (isLatest() && state.mode === mode) await rememberChoice({ mode })
             return state
           })
         },
@@ -389,7 +389,7 @@ export default Plugin.define({
           const isLatest = choiceGate.begin("codeModeEnabled")
           return Effect.promise(async () => {
             const state = await resolveRuntime(profileId).bridge.setCodeMode(sessionID, codeModeEnabled)
-            if (isLatest() && state.codeModeEnabled === codeModeEnabled) rememberChoice({ codeModeEnabled })
+            if (isLatest() && state.codeModeEnabled === codeModeEnabled) await rememberChoice({ codeModeEnabled })
             return state
           })
         },
@@ -442,11 +442,10 @@ export default Plugin.define({
                 new Error("Adding WSL2 Antigravity profiles is currently supported on Windows only."),
               )
             }
-            const stored = addWslProfileToRegistry(
-              registryPath,
-              { name, id, distro, binaryPath },
-              new Set(runtimes.keys()),
-            )
+            const stored = yield* Effect.tryPromise({
+              try: () => addWslProfileToRegistry(registryPath, { name, id, distro, binaryPath }, new Set(runtimes.keys())),
+              catch: (err) => err,
+            })
             const profile: AcpProfileConfig = {
               id: stored.id,
               name: stored.name,
@@ -482,7 +481,8 @@ export default Plugin.define({
         },
         getDefaults: () => Effect.sync(() => readAcpDefaults(registryPath)),
         // Validation rejects null, non-objects and unknown keys; an empty patch writes nothing.
-        setDefaults: (input) => Effect.try(() => updateAcpDefaults(registryPath, input)).pipe(Effect.orDie),
+        setDefaults: (input) =>
+          Effect.tryPromise({ try: () => updateAcpDefaults(registryPath, input), catch: (err) => err }).pipe(Effect.orDie),
         removeProfile: (input) => {
           const { profileId } = input as { profileId: string }
           return Effect.gen(function* () {
@@ -491,7 +491,7 @@ export default Plugin.define({
             if (!rt || !rt.profile.removable) {
               return yield* Effect.fail(new Error(`Profile "${id}" cannot be removed.`))
             }
-            removeProfileFromRegistry(registryPath, id)
+            yield* Effect.tryPromise({ try: () => removeProfileFromRegistry(registryPath, id), catch: (err) => err })
             runtimes.delete(id)
             yield* Effect.promise(() => rt.bridge.disposeAll())
             yield* ctx.provider.reload()

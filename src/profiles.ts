@@ -230,23 +230,50 @@ export function readAcpDefaults(registryPath: string): AcpDefaults {
   return readProfilesRegistry(registryPath).defaults ?? BUILTIN_ACP_DEFAULTS
 }
 
-const REGISTRY_LOCK_STALE_MS = 10_000
-const REGISTRY_LOCK_WAIT_MS = 3_000
-const REGISTRY_LOCK_RETRY_MS = 25
+const registryLockTimings = { staleMs: 10_000, waitMs: 3_000, retryMs: 25 }
 
-function sleepSync(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+/** Tests only: shorter lock timings. Returns the previous ones. */
+export function setRegistryLockTimingsForTests(
+  next: Partial<typeof registryLockTimings>,
+): typeof registryLockTimings {
+  const prev = { ...registryLockTimings }
+  Object.assign(registryLockTimings, next)
+  return prev
+}
+
+/** Pending registry mutations per file, so calls in this process run one after another. */
+const registryQueues = new Map<string, Promise<unknown>>()
+
+/**
+ * Runs `fn` after every earlier mutation of the same registry in this process, holding the
+ * registry's lock file (see withRegistryFileLock) for other processes.
+ */
+function withRegistryLock<T>(registryPath: string, fn: () => T): Promise<T> {
+  const key = path.resolve(registryPath)
+  const prev = registryQueues.get(key) ?? Promise.resolve()
+  const run = prev.then(() => withRegistryFileLock(registryPath, fn))
+  const tail = run.then(
+    () => {},
+    () => {},
+  )
+  registryQueues.set(key, tail)
+  void tail.then(() => {
+    if (registryQueues.get(key) === tail) registryQueues.delete(key)
+  })
+  return run
 }
 
 /**
  * Holds `${registryPath}.lock` (created exclusively, owner-only) around `fn`, so OpenCode
- * processes sharing the registry don't interleave their read-modify-writes. A lock left behind
- * by a crashed process is taken over once it is older than REGISTRY_LOCK_STALE_MS.
+ * processes sharing the registry don't interleave their read-modify-writes. Waits between
+ * attempts without blocking the event loop; gives up after waitMs. A lock left behind by a
+ * crashed process is taken over once it is older than staleMs.
  */
-function withRegistryFileLock<T>(registryPath: string, fn: () => T): T {
+async function withRegistryFileLock<T>(registryPath: string, fn: () => T): Promise<T> {
+  const { staleMs, waitMs, retryMs } = registryLockTimings
   const lockPath = `${registryPath}.lock`
-  fs.mkdirSync(path.dirname(registryPath), { recursive: true, mode: 0o700 })
-  const deadline = Date.now() + REGISTRY_LOCK_WAIT_MS
+  await fs.promises.mkdir(path.dirname(registryPath), { recursive: true, mode: 0o700 })
+  const deadline = Date.now() + waitMs
   let fd: number | undefined
   while (fd === undefined) {
     try {
@@ -254,7 +281,7 @@ function withRegistryFileLock<T>(registryPath: string, fn: () => T): T {
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err
       try {
-        if (Date.now() - fs.statSync(lockPath).mtimeMs > REGISTRY_LOCK_STALE_MS) {
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > staleMs) {
           fs.rmSync(lockPath, { force: true })
           continue
         }
@@ -264,13 +291,14 @@ function withRegistryFileLock<T>(registryPath: string, fn: () => T): T {
       if (Date.now() >= deadline) {
         throw new Error(`The profiles file ${registryPath} is busy (locked by another OpenCode process); try again.`)
       }
-      sleepSync(REGISTRY_LOCK_RETRY_MS)
+      await new Promise<void>((resolve) => setTimeout(resolve, retryMs))
     }
   }
   try {
     try {
       fs.writeFileSync(fd, String(process.pid))
     } catch {}
+    // The strict read, the change and the safe write run without an await in between.
     return fn()
   } finally {
     try {
@@ -312,14 +340,14 @@ function readRegistryObjectStrict(registryPath: string): Record<string, unknown>
 
 /**
  * The one way the registry is changed: a strict read, `mutate`, and the safe write, all under
- * the registry lock. The whole step is synchronous, so calls in one process never interleave;
- * the lock file covers other processes. `mutate` returns the next file object (unknown
- * top-level keys are kept by spreading the current one) or undefined to write nothing.
+ * the registry lock (queued per file in this process, a lock file across processes). `mutate`
+ * returns the next file object (unknown top-level keys are kept by spreading the current one)
+ * or no `next` to write nothing.
  */
 function mutateRegistry<T>(
   registryPath: string,
   mutate: (file: Record<string, unknown>) => { readonly next?: Record<string, unknown>; readonly result: T },
-): T {
+): Promise<T> {
   return withRegistryFileLock(registryPath, () => {
     const file = readRegistryObjectStrict(registryPath)
     const { next, result } = mutate(file)
@@ -330,11 +358,12 @@ function mutateRegistry<T>(
 
 /**
  * Validates and merges `patch` into the stored defaults. Everything else in the file is kept.
- * An empty patch writes nothing and returns the stored defaults.
+ * An empty patch writes nothing and returns the stored defaults. Invalid input throws
+ * synchronously; the write itself is asynchronous.
  */
-export function updateAcpDefaults(registryPath: string, patch: unknown): AcpDefaults {
+export function updateAcpDefaults(registryPath: string, patch: unknown): Promise<AcpDefaults> {
   const changes = validateAcpDefaultsPatch(patch)
-  if (Object.keys(changes).length === 0) return readAcpDefaults(registryPath)
+  if (Object.keys(changes).length === 0) return Promise.resolve(readAcpDefaults(registryPath))
   return mutateRegistry(registryPath, (file) => {
     const next: AcpDefaults = { ...normalizeAcpDefaults(file.defaults), ...changes }
     return { next: { ...file, defaults: next }, result: next }
@@ -348,10 +377,10 @@ export function updateAcpDefaults(registryPath: string, patch: unknown): AcpDefa
 export function rememberAcpChoice(
   registryPath: string,
   choice: { readonly codeModeEnabled?: boolean; readonly mode?: AcpDefaultMode },
-): AcpDefaults {
+): Promise<AcpDefaults> {
   const changes = validateAcpDefaultsPatch({ codeModeEnabled: choice.codeModeEnabled, mode: choice.mode })
   const current = readAcpDefaults(registryPath)
-  if (!current.rememberLast) return current
+  if (!current.rememberLast) return Promise.resolve(current)
   return mutateRegistry(registryPath, (file) => {
     const stored = normalizeAcpDefaults(file.defaults)
     if (!stored.rememberLast) return { result: stored }
@@ -466,7 +495,7 @@ export function addWslProfileToRegistry(
     readonly binaryPath?: string
   },
   existingIds?: ReadonlySet<string>,
-): AcpStoredProfile {
+): Promise<AcpStoredProfile> {
   const name = input.name.trim()
   if (!name) throw new Error("Profile name is required.")
   const distro = input.distro.trim()
@@ -499,7 +528,7 @@ function storedProfileIds(list: readonly unknown[]): string[] {
   return list.map(storedProfileId).filter((id) => id.length > 0)
 }
 
-export function removeProfileFromRegistry(registryPath: string, profileId: string): boolean {
+export function removeProfileFromRegistry(registryPath: string, profileId: string): Promise<boolean> {
   const id = profileId.trim().toLowerCase()
   if (!id || id === ACP_PROVIDER_ID) {
     throw new Error(`Cannot remove built-in profile "${ACP_PROVIDER_ID}".`)
