@@ -357,3 +357,46 @@ describe("speculative warming", () => {
     await bridge.disposeAll()
   })
 })
+
+test("relayed tool calls dispatch within a short window that later calls never extend", async () => {
+  let settle!: (value: any) => void
+  const prompt = new Promise<any>((resolve) => (settle = resolve))
+  const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    createProc: () =>
+      ({
+        isClosed: false,
+        initialize: async () => ({}),
+        authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-relay" }),
+        setModel: async () => {},
+        setMode: async () => {},
+        notifyCancel: () => {},
+        dispose: async () => {},
+        prompt: () => prompt,
+      }) as any,
+  })
+  const sid = "ses-flush"
+  bridge.updateContextSnapshot(sid, {
+    systemText: "",
+    agent: "build",
+    tools: { execute: { description: "Run JS", input: { type: "object", properties: {} } } },
+  })
+  const res = await bridge.createLanguageModel("gemini-4-neon").doStream({
+    prompt: [user("run")],
+    headers: { "x-opencode-session-id": sid },
+  } as any)
+  const call = () => (bridge as any).handleIncomingMcpCall(sid, "execute", {}, new AbortController().signal)
+  const t0 = performance.now()
+  void call()
+  void call()
+  // A third call keeps arriving shortly after: it must not push the first dispatch back.
+  setTimeout(() => void call(), 4)
+  const parts = await readAllParts(res.stream)
+  const elapsed = performance.now() - t0
+  expect(parts.filter((p) => p.type === "tool-call").length).toBeGreaterThanOrEqual(2)
+  expect(parts.at(-1).finishReason.unified).toBe("tool-calls")
+  expect(elapsed).toBeLessThan(45)
+  settle({ stopReason: "end_turn" })
+  await bridge.disposeAll()
+})
