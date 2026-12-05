@@ -6,6 +6,7 @@ import path from "node:path"
 import {
   BUILTIN_ACP_DEFAULTS,
   addWslProfileToRegistry,
+  createLatestCallGate,
   normalizeAcpDefaults,
   readAcpDefaults,
   readProfilesRegistry,
@@ -232,5 +233,163 @@ describe("defaults for new chats (session bridge)", () => {
     })
     bridge.updateContextSnapshot("ses-r", snapshot)
     expect(bridge.getState("ses-r")).toMatchObject({ codeModeEnabled: false, mode: "default" })
+  })
+})
+
+const mockProc = () =>
+  ({
+    isClosed: false,
+    initialize: async () => ({}),
+    authenticate: async () => ({}),
+    newSession: async () => ({ sessionId: "acp-x" }),
+    resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+    setModel: async () => {},
+    setMode: async () => {},
+    setConfigOption: async () => {},
+    closeSession: async () => {},
+    notifyCancel: () => {},
+    cancel: async () => {},
+    prompt: async () => ({ stopReason: "end_turn" }),
+    dispose: async () => {},
+  }) as any
+
+describe("unused chats follow the defaults until their settings are locked", () => {
+  test("a warmed, unused chat takes a later defaults change; the first real use locks it", async () => {
+    let defaults: { codeModeEnabled: boolean; mode: any } = { codeModeEnabled: true, mode: "auto" }
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: () => mockProc(),
+      readDefaults: () => defaults,
+      warmIdleTtlMs: 60_000,
+    })
+    await bridge.warmSession("ses-w")
+    expect(bridge.hasSession("ses-w")).toBe(true)
+    defaults = { codeModeEnabled: false, mode: "default" }
+    expect(bridge.getState("ses-w")).toMatchObject({ codeModeEnabled: false, mode: "default" })
+
+    // First real request: the thread starts with the current defaults and keeps them.
+    bridge.updateContextSnapshot("ses-w", snapshot)
+    expect((bridge as any).sessions.get("ses-w")).toMatchObject({
+      codeModeEnabled: false,
+      mode: "default",
+      settingsLocked: true,
+    })
+    defaults = { codeModeEnabled: true, mode: "plan" }
+    expect(bridge.getState("ses-w")).toMatchObject({ codeModeEnabled: false, mode: "default" })
+    await bridge.disposeAll()
+  })
+
+  test("an explicit pick locks the chat; setCodeMode compares with the current defaults", async () => {
+    let defaults: { codeModeEnabled: boolean; mode: any } = { codeModeEnabled: true, mode: "auto" }
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      readDefaults: () => defaults,
+    })
+    const resets: string[] = []
+    ;(bridge as any).resetSession = async (sid: string) => {
+      resets.push(sid)
+      return bridge.getState(sid)
+    }
+    ;(bridge as any).getOrCreateSession("ses-a") // created (e.g. by a warm) under the old defaults
+    defaults = { codeModeEnabled: false, mode: "auto" }
+    await bridge.setCodeMode("ses-a", false) // already the effective value: no reset
+    expect(resets).toEqual([])
+    defaults = { codeModeEnabled: true, mode: "plan" }
+    expect(bridge.getState("ses-a")).toMatchObject({ codeModeEnabled: false, mode: "auto" })
+
+    ;(bridge as any).getOrCreateSession("ses-b")
+    await bridge.setMode("ses-b", "accept-edits")
+    defaults = { codeModeEnabled: false, mode: "default" }
+    expect(bridge.getState("ses-b")).toMatchObject({ codeModeEnabled: true, mode: "accept-edits" })
+  })
+
+  test("one-off generation sessions never follow the defaults", () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      readDefaults: () => ({ codeModeEnabled: true, mode: "auto" }),
+    })
+    const temp = (bridge as any).getOrCreateSession("ses~agy-generate-1")
+    expect(temp).toMatchObject({ codeModeEnabled: false, mode: "plan", settingsLocked: true })
+    expect(bridge.getState("ses~agy-generate-1")).toMatchObject({ codeModeEnabled: false, mode: "plan" })
+  })
+
+  test("a mode name from Object.prototype is not a valid default", () => {
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      readDefaults: () => ({ codeModeEnabled: false, mode: "toString" }) as any,
+    })
+    expect(bridge.getState("ses-p")).toMatchObject({ codeModeEnabled: true, mode: "auto" })
+  })
+})
+
+describe("registry read-modify-write", () => {
+  test("an empty patch writes nothing; null and non-objects are rejected", () => {
+    expect(updateAcpDefaults(registryPath, {})).toEqual(BUILTIN_ACP_DEFAULTS)
+    expect(fs.existsSync(registryPath)).toBe(false)
+    expect(() => updateAcpDefaults(registryPath, null)).toThrow()
+    expect(() => updateAcpDefaults(registryPath, "mode")).toThrow()
+    expect(fs.existsSync(registryPath)).toBe(false)
+  })
+
+  test("adding or removing a profile never overwrites a corrupt registry", () => {
+    fs.writeFileSync(registryPath, "{ broken")
+    expect(() => addWslProfileToRegistry(registryPath, { name: "Work", distro: "Ubuntu" })).toThrow(/not valid JSON/)
+    expect(() => removeProfileFromRegistry(registryPath, "antigravity-acp-work")).toThrow(/not valid JSON/)
+    expect(fs.readFileSync(registryPath, "utf8")).toBe("{ broken")
+    fs.writeFileSync(registryPath, JSON.stringify({ version: 1, profiles: "nope" }))
+    expect(() => addWslProfileToRegistry(registryPath, { name: "Work", distro: "Ubuntu" })).toThrow(/profiles/)
+  })
+
+  test("profile changes keep unknown top-level keys, unknown profile fields and the defaults", () => {
+    fs.writeFileSync(
+      registryPath,
+      JSON.stringify({
+        version: 1,
+        future: { a: 1 },
+        defaults: { codeModeEnabled: false, mode: "plan", rememberLast: true },
+        profiles: [{ id: "antigravity-acp-old", name: "Old", runner: { type: "native" }, extra: "kept" }],
+      }),
+    )
+    const added = addWslProfileToRegistry(registryPath, { name: "Work", distro: "Ubuntu" })
+    expect(() => addWslProfileToRegistry(registryPath, { name: "Work", distro: "Ubuntu" })).toThrow(/already exists/)
+    let stored = JSON.parse(fs.readFileSync(registryPath, "utf8"))
+    expect(stored.future).toEqual({ a: 1 })
+    expect(stored.profiles[0].extra).toBe("kept")
+    expect(stored.profiles.map((p: any) => p.id)).toEqual(["antigravity-acp-old", added.id])
+    expect(removeProfileFromRegistry(registryPath, added.id)).toBe(true)
+    expect(removeProfileFromRegistry(registryPath, added.id)).toBe(false)
+    stored = JSON.parse(fs.readFileSync(registryPath, "utf8"))
+    expect(stored.future).toEqual({ a: 1 })
+    expect(stored.defaults).toEqual({ codeModeEnabled: false, mode: "plan", rememberLast: true })
+    expect(stored.profiles.map((p: any) => p.id)).toEqual(["antigravity-acp-old"])
+    expect(fs.readdirSync(dir)).toEqual(["antigravity-acp-profiles.json"])
+  })
+
+  test("a stale lock left by a crashed process is taken over; the lock is released after each write", () => {
+    const lockPath = `${registryPath}.lock`
+    fs.writeFileSync(lockPath, "99999")
+    const old = new Date(Date.now() - 60_000)
+    fs.utimesSync(lockPath, old, old)
+    updateAcpDefaults(registryPath, { mode: "plan" })
+    expect(fs.existsSync(lockPath)).toBe(false)
+    expect(readAcpDefaults(registryPath).mode).toBe("plan")
+  })
+
+  test("a lock held by another process makes the write wait, then fail without writing", () => {
+    const lockPath = `${registryPath}.lock`
+    fs.writeFileSync(lockPath, "12345")
+    expect(() => updateAcpDefaults(registryPath, { mode: "plan" })).toThrow(/busy/)
+    expect(fs.existsSync(registryPath)).toBe(false)
+    expect(fs.existsSync(lockPath)).toBe(true)
+  })
+
+  test("only the latest of overlapping picks of one setting passes the gate", () => {
+    const gate = createLatestCallGate<"mode" | "codeModeEnabled">()
+    const first = gate.begin("mode")
+    const tools = gate.begin("codeModeEnabled")
+    const second = gate.begin("mode")
+    expect(first()).toBe(false)
+    expect(second()).toBe(true)
+    expect(tools()).toBe(true)
   })
 })

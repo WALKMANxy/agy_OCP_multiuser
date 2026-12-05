@@ -59,9 +59,12 @@ const MODE_OPTIONS: ReadonlyArray<{
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
 ]
 
+/** The popover switch's short hint. */
+const OPENCODE_TOOLS_HINT = "Subagents, execute, MCP"
+
 const OPENCODE_TOOLS_EXPLANATION =
-  "The model also gets OpenCode's own tools, relayed over the plugin's local MCP relay: OpenCode subagents on any model, the question form, execute, and your MCP servers. " +
-  "Tools agy already has (files, shell, web) are not relayed; agy keeps using its own. " +
+  "The model also gets OpenCode's own tools, relayed over the plugin's local MCP relay: OpenCode subagents on any model, execute, OpenCode's web tools, and your MCP servers. " +
+  "File and shell tools are not relayed: agy keeps using its own. Questions work either way (agy's question form is shown through OpenCode). " +
   "The tool list is added to the context once per chat (about 2,000 tokens with the usual tools, then read from cache). " +
   "Switching it mid-chat makes agy rebuild the conversation (a fresh session with a text handoff, a full-price context rebuild), so pick it before you start."
 
@@ -923,6 +926,31 @@ export default Plugin.define({
 
     void refreshProfiles()
 
+    /**
+     * Defaults for new chats, fetched once at setup and refreshed after a settings change or a
+     * pick that may have been remembered. The fallback for a chat with no state yet (an unsaved
+     * new tab, or before its first fetch).
+     */
+    const [pluginDefaults, setPluginDefaults] = createSignal<AcpDefaultsInfo>({
+      codeModeEnabled: true,
+      mode: "auto",
+      rememberLast: false,
+    })
+    let defaultsRequest = 0
+    const refreshPluginDefaults = async (directory?: string): Promise<void> => {
+      if (ctx.signal.aborted) return
+      const mine = ++defaultsRequest
+      try {
+        const d = await getRpc().getDefaults({}, buildOpts(directory))
+        if (!ctx.signal.aborted && mine === defaultsRequest) setPluginDefaults(d)
+      } catch {}
+    }
+    const applyPluginDefaults = (d: AcpDefaultsInfo) => {
+      defaultsRequest++
+      setPluginDefaults(d)
+    }
+    void refreshPluginDefaults()
+
     const updateSessionState = (
       sessionID: string,
       profileId: string,
@@ -1415,10 +1443,23 @@ export default Plugin.define({
         const rememberLabelId = `${uid}-remember`
         const rememberHintId = `${uid}-remember-hint`
 
-        void getRpc()
-          .getDefaults({}, buildOpts(target?.directory))
-          .then((d) => setDefaults(d))
-          .catch((err) => setDefaultsError(fmtErr(err)))
+        const [defaultsLoading, setDefaultsLoading] = createSignal(false)
+        const loadDefaults = async () => {
+          if (defaultsLoading() || ctx.signal.aborted) return
+          setDefaultsError(null)
+          setDefaultsLoading(true)
+          try {
+            const d = await getRpc().getDefaults({}, buildOpts(target?.directory))
+            if (ctx.signal.aborted) return
+            setDefaults(d)
+            applyPluginDefaults(d)
+          } catch (err) {
+            if (!ctx.signal.aborted) setDefaultsError(fmtErr(err))
+          } finally {
+            setDefaultsLoading(false)
+          }
+        }
+        void loadDefaults()
 
         const saveDefault = async <K extends keyof AcpDefaultsInfo>(key: K, value: AcpDefaultsInfo[K]) => {
           const current = defaults()
@@ -1426,9 +1467,12 @@ export default Plugin.define({
           setDefaultsError(null)
           setSavingDefault(() => key)
           try {
-            setDefaults(await getRpc().setDefaults({ [key]: value }, buildOpts(target?.directory)))
+            const d = await getRpc().setDefaults({ [key]: value }, buildOpts(target?.directory))
+            if (ctx.signal.aborted) return
+            setDefaults(d)
+            applyPluginDefaults(d)
           } catch (err) {
-            setDefaultsError(fmtErr(err))
+            if (!ctx.signal.aborted) setDefaultsError(fmtErr(err))
           } finally {
             setSavingDefault(null)
           }
@@ -1519,6 +1563,16 @@ export default Plugin.define({
                   {(msg) => (
                     <div role="alert" class="agy-alert" data-tone="danger">
                       <span class="agy-alert-body">{msg()}</span>
+                      <Show when={!defaults()}>
+                        <ctx.ui.Button
+                          size="small"
+                          variant="neutral"
+                          busy={defaultsLoading()}
+                          onClick={() => void loadDefaults()}
+                        >
+                          Retry
+                        </ctx.ui.Button>
+                      </Show>
                     </div>
                   )}
                 </Show>
@@ -1704,8 +1758,10 @@ export default Plugin.define({
         onCleanup(() => clearInterval(id))
       })
 
-      const activeMode = (): AcpMode => state()?.mode ?? "auto"
-      const codeModeEnabled = () => state()?.codeModeEnabled ?? true
+      const activeMode = (): AcpMode => state()?.mode ?? pluginDefaults().mode
+      const codeModeEnabled = () => state()?.codeModeEnabled ?? pluginDefaults().codeModeEnabled
+      /** A saved chat whose first state hasn't arrived: its controls wait for it. */
+      const stateLoading = () => sessionID().length > 0 && state() === undefined
       const activeModeMeta = () => MODE_OPTIONS.find((m) => m.id === activeMode()) ?? MODE_OPTIONS[0]
 
       const cooldownSeconds = () => {
@@ -1761,7 +1817,7 @@ export default Plugin.define({
       }
 
       const selectMode = async (mode: AcpMode) => {
-        if (modeSaving() !== null || activeMode() === mode) return
+        if (modeSaving() !== null || stateLoading() || activeMode() === mode) return
         const sid = sessionID()
         const pid = profileId()
         const dir = directory()
@@ -1771,6 +1827,7 @@ export default Plugin.define({
         try {
           const next = await getRpc().setMode({ sessionID: sid, profileId: pid, mode }, buildOpts(dir))
           updateSessionState(sid, pid, next, gen)
+          if (pluginDefaults().rememberLast) void refreshPluginDefaults(dir)
         } catch (err) {
           setActionError(fmtErr(err))
         } finally {
@@ -1779,7 +1836,7 @@ export default Plugin.define({
       }
 
       const selectCodeMode = async (nextCodeMode: boolean) => {
-        if (codeModeSaving() || codeModeEnabled() === nextCodeMode) return
+        if (codeModeSaving() || stateLoading() || codeModeEnabled() === nextCodeMode) return
         const sid = sessionID()
         const pid = profileId()
         const dir = directory()
@@ -1792,11 +1849,12 @@ export default Plugin.define({
             buildOpts(dir),
           )
           updateSessionState(sid, pid, next, gen)
+          if (pluginDefaults().rememberLast) void refreshPluginDefaults(dir)
           ctx.toast.show({
             title: nextCodeMode ? "OpenCode tools on" : "OpenCode tools off",
             description: nextCodeMode
-              ? "OpenCode subagents, questions and MCP are relayed to agy. This chat continues in a fresh agy session with a text handoff of the conversation."
-              : "agy keeps only its own tools. This chat continues in a fresh agy session with a text handoff of the conversation.",
+              ? "OpenCode subagents, execute, web tools and MCP are relayed to agy. This chat continues in a fresh agy session with a text handoff of the conversation."
+              : "agy keeps only its own tools (questions still work). This chat continues in a fresh agy session with a text handoff of the conversation.",
             variant: "success",
           })
         } catch (err) {
@@ -1883,7 +1941,7 @@ export default Plugin.define({
                       class="agy-seg-btn"
                       aria-pressed={selected()}
                       aria-describedby={modeHintId}
-                      disabled={modeSaving() !== null}
+                      disabled={modeSaving() !== null || stateLoading()}
                       onClick={() => void selectMode(opt.id)}
                     >
                       <span>{opt.label}</span>
@@ -1916,12 +1974,13 @@ export default Plugin.define({
                     : "OpenCode tools"}
                 </span>
                 <span id={bridgeHintId} class="agy-hint">
-                  Subagents, questions, MCP
+                  {OPENCODE_TOOLS_HINT}
                 </span>
               </div>
               <AgySwitch
                 checked={codeModeEnabled()}
                 busy={codeModeSaving()}
+                disabled={stateLoading()}
                 labelledBy={bridgeHeadingId}
                 describedBy={bridgeHintId}
                 onToggle={() => void selectCodeMode(!codeModeEnabled())}
@@ -2049,7 +2108,7 @@ export default Plugin.define({
         untrack(() => warmAcpSession(sessionID, profileId, directory))
 
         const state = readState()
-        const activeMode: AcpMode = state?.mode ?? "auto"
+        const activeMode: AcpMode = state?.mode ?? pluginDefaults().mode
         const cooldownActive = Boolean(state?.cooldownUntil && state.cooldownUntil > Date.now())
 
         if (state?.starting) {

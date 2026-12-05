@@ -232,6 +232,12 @@ interface BridgeSession {
   codeModeFallbackReason?: string
   /** Bumped on every explicit Code Mode toggle; stale relay checks are ignored. */
   codeModeGeneration?: number
+  /**
+   * The thread's OpenCode tools / approval mode are its own: set explicitly, or fixed by the
+   * first real use (context snapshot or turn). Until then (e.g. a chat that was only warmed)
+   * they follow the current defaults for new chats.
+   */
+  settingsLocked?: boolean
   acpSessionId?: string
   proc?: AcpProcess
   lastModelId?: string
@@ -651,7 +657,7 @@ export class SessionBridgeManager {
     this.readDefaults = () => {
       try {
         const d = readDefaults?.()
-        if (d && typeof d.codeModeEnabled === "boolean" && MODE_RANK[d.mode] !== undefined) {
+        if (d && typeof d.codeModeEnabled === "boolean" && Object.hasOwn(MODE_RANK, d.mode)) {
           return { codeModeEnabled: d.codeModeEnabled, mode: d.mode }
         }
       } catch {}
@@ -1033,13 +1039,16 @@ export class SessionBridgeManager {
     return undefined
   }
 
-  private getOrCreateSession(sessionID: string): BridgeSession {
+  /**
+   * The thread's session state, created on first use. With `lock`, its settings stop following
+   * the defaults for new chats (see BridgeSession.settingsLocked).
+   */
+  private getOrCreateSession(sessionID: string, lock = false): BridgeSession {
     let s = this.sessions.get(sessionID)
     if (!s) {
       // A new thread takes the stored defaults; one-off generation sessions set their own.
-      const defaults = isEphemeralSession(sessionID)
-        ? { codeModeEnabled: false, mode: "plan" as AcpMode }
-        : this.readDefaults()
+      const ephemeral = isEphemeralSession(sessionID)
+      const defaults = ephemeral ? { codeModeEnabled: false, mode: "plan" as AcpMode } : this.readDefaults()
       s = {
         sessionID,
         cwd: this.defaultCwd,
@@ -1047,10 +1056,28 @@ export class SessionBridgeManager {
         codeModeEnabled: defaults.codeModeEnabled,
         lastError: null,
         startGeneration: 0,
+        settingsLocked: ephemeral,
       }
       this.sessions.set(sessionID, s)
+    } else {
+      this.followDefaults(s)
     }
+    if (lock) s.settingsLocked = true
     return s
+  }
+
+  /** An unlocked thread takes the current defaults for new chats. */
+  private followDefaults(s: BridgeSession): void {
+    if (s.settingsLocked) return
+    const d = this.readDefaults()
+    s.mode = d.mode
+    if (s.codeModeEnabled !== d.codeModeEnabled) {
+      s.codeModeEnabled = d.codeModeEnabled
+      s.codeModeFallbackReason = undefined
+      // A warm start begun under the old value is stale (it compares codeModeEnabled).
+      s.codeModeGeneration = (s.codeModeGeneration ?? 0) + 1
+      if (!d.codeModeEnabled) this.mcpRelay.revokeSession(s.sessionID)
+    }
   }
 
   updateContextSnapshot(
@@ -1061,7 +1088,8 @@ export class SessionBridgeManager {
       readonly tools: Record<string, { readonly description: string; readonly input: any }>
     },
   ): void {
-    const s = this.getOrCreateSession(sessionID)
+    // A real request on the thread: its settings are now its own.
+    const s = this.getOrCreateSession(sessionID, true)
     // The full tool map is kept (Code Mode may be switched on later); descriptors and their
     // signature exist only in Code Mode, built from what agy is actually offered.
     const relayed = relayedTools(input.tools, s.codeModeEnabled, this.profileId)
@@ -1265,11 +1293,12 @@ export class SessionBridgeManager {
   getState(sessionID: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
     // A thread with no state yet shows what it will start with: the stored defaults.
-    const fresh = s ? undefined : this.readDefaults()
+    // A thread not yet locked shows what it will start with: the current defaults.
+    const fresh = s?.settingsLocked ? undefined : this.readDefaults()
     return {
       sessionID,
-      mode: s?.mode ?? fresh!.mode,
-      codeModeEnabled: s?.codeModeEnabled ?? fresh!.codeModeEnabled,
+      mode: fresh?.mode ?? s!.mode,
+      codeModeEnabled: fresh?.codeModeEnabled ?? s!.codeModeEnabled,
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
@@ -1316,7 +1345,7 @@ export class SessionBridgeManager {
   }
 
   async setMode(sessionID: string, mode: AcpMode): Promise<SessionPublicState> {
-    const s = this.getOrCreateSession(sessionID)
+    const s = this.getOrCreateSession(sessionID, true)
     s.mode = mode
     const proc = s.proc
     const acpSessionId = s.acpSessionId
@@ -1333,7 +1362,8 @@ export class SessionBridgeManager {
   }
 
   async setCodeMode(sessionID: string, codeModeEnabled: boolean): Promise<SessionPublicState> {
-    const s = this.getOrCreateSession(sessionID)
+    // Compared against the effective value (current defaults if unlocked), then locked.
+    const s = this.getOrCreateSession(sessionID, true)
     // Setting the value it already has changes nothing: no reset, no rebuild.
     if (s.codeModeEnabled === codeModeEnabled) return this.getState(sessionID)
     s.codeModeEnabled = codeModeEnabled
@@ -3284,7 +3314,7 @@ export class SessionBridgeManager {
           return { ...res, stream: bridge.cleanupAfterStream(res.stream, () => bridge.deleteSession(tempId)) }
         }
 
-        const s = bridge.getOrCreateSession(sessionID)
+        const s = bridge.getOrCreateSession(sessionID, true)
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn

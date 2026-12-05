@@ -230,54 +230,135 @@ export function readAcpDefaults(registryPath: string): AcpDefaults {
   return readProfilesRegistry(registryPath).defaults ?? BUILTIN_ACP_DEFAULTS
 }
 
+const REGISTRY_LOCK_STALE_MS = 10_000
+const REGISTRY_LOCK_WAIT_MS = 3_000
+const REGISTRY_LOCK_RETRY_MS = 25
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
+}
+
 /**
- * Validates and merges `patch` into the stored defaults and writes them with the registry's safe
- * write. Everything else in the file is kept as it is. A registry that exists but can't be read
- * or parsed is never overwritten (the profiles in it would be lost): that throws instead.
+ * Holds `${registryPath}.lock` (created exclusively, owner-only) around `fn`, so OpenCode
+ * processes sharing the registry don't interleave their read-modify-writes. A lock left behind
+ * by a crashed process is taken over once it is older than REGISTRY_LOCK_STALE_MS.
  */
-export function updateAcpDefaults(registryPath: string, patch: unknown): AcpDefaults {
-  const changes = validateAcpDefaultsPatch(patch)
+function withRegistryFileLock<T>(registryPath: string, fn: () => T): T {
+  const lockPath = `${registryPath}.lock`
+  fs.mkdirSync(path.dirname(registryPath), { recursive: true, mode: 0o700 })
+  const deadline = Date.now() + REGISTRY_LOCK_WAIT_MS
+  let fd: number | undefined
+  while (fd === undefined) {
+    try {
+      fd = fs.openSync(lockPath, "wx", 0o600)
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err
+      try {
+        if (Date.now() - fs.statSync(lockPath).mtimeMs > REGISTRY_LOCK_STALE_MS) {
+          fs.rmSync(lockPath, { force: true })
+          continue
+        }
+      } catch {
+        continue // released meanwhile
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`The profiles file ${registryPath} is busy (locked by another OpenCode process); try again.`)
+      }
+      sleepSync(REGISTRY_LOCK_RETRY_MS)
+    }
+  }
+  try {
+    try {
+      fs.writeFileSync(fd, String(process.pid))
+    } catch {}
+    return fn()
+  } finally {
+    try {
+      fs.closeSync(fd)
+    } catch {}
+    try {
+      fs.rmSync(lockPath, { force: true })
+    } catch {}
+  }
+}
+
+/**
+ * Strict read for a mutation: a missing file is an empty registry; a file that can't be read or
+ * isn't a JSON object throws, so it is never overwritten (the profiles in it would be lost).
+ */
+function readRegistryObjectStrict(registryPath: string): Record<string, unknown> {
   let text: string | undefined
   try {
     text = fs.readFileSync(registryPath, "utf8")
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err
   }
-  let file: Record<string, unknown> = { version: 1, profiles: [] }
-  if (text !== undefined) {
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(text)
-    } catch {
-      throw new Error(`The profiles file ${registryPath} is not valid JSON; settings were not saved.`)
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      throw new Error(`The profiles file ${registryPath} is not a JSON object; settings were not saved.`)
-    }
-    file = parsed as Record<string, unknown>
+  if (text === undefined) return { version: 1, profiles: [] }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new Error(`The profiles file ${registryPath} is not valid JSON; nothing was saved.`)
   }
-  const next: AcpDefaults = { ...normalizeAcpDefaults(file.defaults), ...changes }
-  writePrivateJsonFile(registryPath, { ...file, defaults: next })
-  return next
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`The profiles file ${registryPath} is not a JSON object; nothing was saved.`)
+  }
+  const file = parsed as Record<string, unknown>
+  if (file.profiles !== undefined && !Array.isArray(file.profiles)) {
+    throw new Error(`The profiles file ${registryPath} has an invalid "profiles" entry; nothing was saved.`)
+  }
+  return file
 }
 
 /**
- * Records a pick made in the popover as the new default when "Remember my last choice" is on.
- * Returns the defaults now stored.
+ * The one way the registry is changed: a strict read, `mutate`, and the safe write, all under
+ * the registry lock. The whole step is synchronous, so calls in one process never interleave;
+ * the lock file covers other processes. `mutate` returns the next file object (unknown
+ * top-level keys are kept by spreading the current one) or undefined to write nothing.
+ */
+function mutateRegistry<T>(
+  registryPath: string,
+  mutate: (file: Record<string, unknown>) => { readonly next?: Record<string, unknown>; readonly result: T },
+): T {
+  return withRegistryFileLock(registryPath, () => {
+    const file = readRegistryObjectStrict(registryPath)
+    const { next, result } = mutate(file)
+    if (next) writePrivateJsonFile(registryPath, next)
+    return result
+  })
+}
+
+/**
+ * Validates and merges `patch` into the stored defaults. Everything else in the file is kept.
+ * An empty patch writes nothing and returns the stored defaults.
+ */
+export function updateAcpDefaults(registryPath: string, patch: unknown): AcpDefaults {
+  const changes = validateAcpDefaultsPatch(patch)
+  if (Object.keys(changes).length === 0) return readAcpDefaults(registryPath)
+  return mutateRegistry(registryPath, (file) => {
+    const next: AcpDefaults = { ...normalizeAcpDefaults(file.defaults), ...changes }
+    return { next: { ...file, defaults: next }, result: next }
+  })
+}
+
+/**
+ * Records a pick made in the popover as the new default when "Remember my last choice" is on
+ * (checked inside the same locked read-modify-write). Returns the defaults now stored.
  */
 export function rememberAcpChoice(
   registryPath: string,
   choice: { readonly codeModeEnabled?: boolean; readonly mode?: AcpDefaultMode },
 ): AcpDefaults {
+  const changes = validateAcpDefaultsPatch({ codeModeEnabled: choice.codeModeEnabled, mode: choice.mode })
   const current = readAcpDefaults(registryPath)
   if (!current.rememberLast) return current
-  const patch: { codeModeEnabled?: boolean; mode?: AcpDefaultMode } = {}
-  if (choice.codeModeEnabled !== undefined && choice.codeModeEnabled !== current.codeModeEnabled) {
-    patch.codeModeEnabled = choice.codeModeEnabled
-  }
-  if (choice.mode !== undefined && choice.mode !== current.mode) patch.mode = choice.mode
-  if (Object.keys(patch).length === 0) return current
-  return updateAcpDefaults(registryPath, patch)
+  return mutateRegistry(registryPath, (file) => {
+    const stored = normalizeAcpDefaults(file.defaults)
+    if (!stored.rememberLast) return { result: stored }
+    const next: AcpDefaults = { ...stored, ...changes }
+    if (next.codeModeEnabled === stored.codeModeEnabled && next.mode === stored.mode) return { result: stored }
+    return { next: { ...file, defaults: next }, result: next }
+  })
 }
 
 /**
@@ -391,27 +472,31 @@ export function addWslProfileToRegistry(
   const distro = input.distro.trim()
   if (!distro) throw new Error("WSL2 distribution name is required.")
   assertValidWslDistroName(distro)
-
-  const reg = readProfilesRegistry(registryPath)
-  const taken = new Set<string>(existingIds ?? [ACP_PROVIDER_ID, ...reg.profiles.map((p) => p.id)])
-  const id = (input.id?.trim() ? input.id.trim().toLowerCase() : slugifyProfileId(name))
-  const err = validateNewProfileId(id, taken)
-  if (err) throw new Error(err)
-
+  const id = input.id?.trim() ? input.id.trim().toLowerCase() : slugifyProfileId(name)
   const binaryPath = input.binaryPath?.trim() || undefined
-  const profile: AcpStoredProfile = {
-    id,
-    name,
-    runner: binaryPath ? { type: "wsl", distro, binaryPath } : { type: "wsl", distro },
-    createdAt: new Date().toISOString(),
-  }
 
-  writeProfilesRegistry(registryPath, {
-    version: 1,
-    profiles: [...reg.profiles, profile],
-    ...(reg.defaults ? { defaults: reg.defaults } : {}),
+  return mutateRegistry(registryPath, (file) => {
+    const list = Array.isArray(file.profiles) ? file.profiles : []
+    const taken = new Set<string>([ACP_PROVIDER_ID, ...(existingIds ?? []), ...storedProfileIds(list)])
+    const err = validateNewProfileId(id, taken)
+    if (err) throw new Error(err)
+    const profile: AcpStoredProfile = {
+      id,
+      name,
+      runner: binaryPath ? { type: "wsl", distro, binaryPath } : { type: "wsl", distro },
+      createdAt: new Date().toISOString(),
+    }
+    return { next: { ...file, version: 1, profiles: [...list, profile] }, result: profile }
   })
-  return profile
+}
+
+function storedProfileId(item: unknown): string {
+  const raw = item && typeof item === "object" ? (item as Record<string, unknown>).id : undefined
+  return typeof raw === "string" ? raw.trim().toLowerCase() : ""
+}
+
+function storedProfileIds(list: readonly unknown[]): string[] {
+  return list.map(storedProfileId).filter((id) => id.length > 0)
 }
 
 export function removeProfileFromRegistry(registryPath: string, profileId: string): boolean {
@@ -419,11 +504,12 @@ export function removeProfileFromRegistry(registryPath: string, profileId: strin
   if (!id || id === ACP_PROVIDER_ID) {
     throw new Error(`Cannot remove built-in profile "${ACP_PROVIDER_ID}".`)
   }
-  const reg = readProfilesRegistry(registryPath)
-  const next = reg.profiles.filter((p) => p.id !== id)
-  if (next.length === reg.profiles.length) return false
-  writeProfilesRegistry(registryPath, { version: 1, profiles: next, ...(reg.defaults ? { defaults: reg.defaults } : {}) })
-  return true
+  return mutateRegistry(registryPath, (file) => {
+    const list = Array.isArray(file.profiles) ? file.profiles : []
+    const next = list.filter((item) => storedProfileId(item) !== id)
+    if (next.length === list.length) return { result: false }
+    return { next: { ...file, profiles: next }, result: true }
+  })
 }
 
 /**
@@ -557,4 +643,20 @@ export function checkWslAgyBinary(
       },
     )
   })
+}
+
+/**
+ * Orders overlapping popover picks per setting: `begin(key)` marks a new call and returns a
+ * check that is true only while no later call for the same key has begun. Only the latest
+ * pick of each setting is remembered.
+ */
+export function createLatestCallGate<K extends string>() {
+  const seq = new Map<K, number>()
+  return {
+    begin(key: K): () => boolean {
+      const mine = (seq.get(key) ?? 0) + 1
+      seq.set(key, mine)
+      return () => seq.get(key) === mine
+    },
+  }
 }

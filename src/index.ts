@@ -17,6 +17,7 @@ import {
 import {
   addWslProfileToRegistry,
   checkWslAgyBinary,
+  createLatestCallGate,
   listWslDistros,
   readAcpDefaults,
   rememberAcpChoice,
@@ -348,9 +349,12 @@ export default Plugin.define({
         }),
       )
 
+      /** Overlapping picks of one setting: only the latest is remembered. */
+      const choiceGate = createLatestCallGate<"mode" | "codeModeEnabled">()
       /** "Remember my last choice": a pick in the popover becomes the next new chat's default. */
       const rememberChoice = (choice: Parameters<typeof rememberAcpChoice>[1]) => {
         try {
+          // Within the same locked read-modify-write, rememberLast is checked again.
           rememberAcpChoice(registryPath, choice)
         } catch (err) {
           console.warn(`[${ACP_PROVIDER_ID}] could not remember the last choice: ${err instanceof Error ? err.message : String(err)}`)
@@ -368,9 +372,11 @@ export default Plugin.define({
             profileId?: string
             mode: "auto" | "accept-edits" | "default" | "plan"
           }
+          const isLatest = choiceGate.begin("mode")
           return Effect.promise(async () => {
             const state = await resolveRuntime(profileId).bridge.setMode(sessionID, mode)
-            rememberChoice({ mode })
+            // Only the latest pick, and only when the thread confirms it.
+            if (isLatest() && state.mode === mode) rememberChoice({ mode })
             return state
           })
         },
@@ -380,9 +386,10 @@ export default Plugin.define({
             profileId?: string
             codeModeEnabled: boolean
           }
+          const isLatest = choiceGate.begin("codeModeEnabled")
           return Effect.promise(async () => {
             const state = await resolveRuntime(profileId).bridge.setCodeMode(sessionID, codeModeEnabled)
-            rememberChoice({ codeModeEnabled })
+            if (isLatest() && state.codeModeEnabled === codeModeEnabled) rememberChoice({ codeModeEnabled })
             return state
           })
         },
@@ -474,7 +481,8 @@ export default Plugin.define({
           }).pipe(Effect.orDie)
         },
         getDefaults: () => Effect.sync(() => readAcpDefaults(registryPath)),
-        setDefaults: (input) => Effect.try(() => updateAcpDefaults(registryPath, input ?? {})).pipe(Effect.orDie),
+        // Validation rejects null, non-objects and unknown keys; an empty patch writes nothing.
+        setDefaults: (input) => Effect.try(() => updateAcpDefaults(registryPath, input)).pipe(Effect.orDie),
         removeProfile: (input) => {
           const { profileId } = input as { profileId: string }
           return Effect.gen(function* () {
