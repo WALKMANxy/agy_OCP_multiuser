@@ -19,29 +19,64 @@ export interface AcpSessionState {
 }
 
 /**
- * Dedupes the GUI's warm requests per session: a warm counts as done while the session is
- * starting, warmed or connected, and is requested again only after it failed or the
- * process went away.
+ * Dedupes the GUI's warm requests per session.
+ * - One request at a time: renders while a warm RPC is in flight send nothing.
+ * - A session that is starting or connected needs no warm. A warmed one is trusted for a
+ *   lease (the server releases unused warm processes, and the pill does not poll), after
+ *   which one cheap request refreshes it.
+ * - A warm that failed or came back unsettled (cooldown, error) is retried after a backoff
+ *   that starts at a minute and doubles to fifteen.
  */
-export function createWarmGate() {
-  const requested = new Set<string>()
+export function createWarmGate(options?: {
+  readonly now?: () => number
+  readonly leaseMs?: number
+  readonly backoffMs?: number
+  readonly maxBackoffMs?: number
+}) {
+  const now = options?.now ?? (() => Date.now())
+  const leaseMs = options?.leaseMs ?? 5 * 60_000
+  const baseBackoff = options?.backoffMs ?? 60_000
+  const maxBackoff = options?.maxBackoffMs ?? 15 * 60_000
+  const inFlight = new Set<string>()
+  const lease = new Map<string, number>()
+  const backoff = new Map<string, { until: number; ms: number }>()
   const settled = (s: AcpSessionState | undefined) => !!s && (s.starting || s.warmed || s.connected)
+  const block = (key: string) => {
+    const ms = Math.min((backoff.get(key)?.ms ?? baseBackoff / 2) * 2, maxBackoff)
+    backoff.set(key, { until: now() + ms, ms })
+    lease.delete(key)
+  }
   return {
-    /** True when a warm request should be sent now (and records it). */
+    /** True when a warm request should be sent now (and marks it in flight). */
     shouldRequest(key: string, current: AcpSessionState | undefined): boolean {
-      if (requested.has(key) && settled(current)) return false
-      requested.add(key)
+      if (inFlight.has(key)) return false
+      if (current?.starting || current?.connected) return false
+      const t = now()
+      if (current?.warmed && (lease.get(key) ?? 0) > t) return false
+      if ((backoff.get(key)?.until ?? 0) > t) return false
+      inFlight.add(key)
       return true
     },
-    /** A warm reply or state update: forget the request unless the warm holds. */
-    update(key: string, next: AcpSessionState): void {
-      if (!settled(next)) requested.delete(key)
+    /** The warm RPC's reply. */
+    reply(key: string, next: AcpSessionState): void {
+      inFlight.delete(key)
+      if (!settled(next)) return block(key)
+      backoff.delete(key)
+      lease.set(key, now() + leaseMs)
     },
+    /** The warm RPC failed. */
     fail(key: string): void {
-      requested.delete(key)
+      inFlight.delete(key)
+      block(key)
+    },
+    /** A state update from elsewhere: a warm that went away is no longer trusted. */
+    update(key: string, next: AcpSessionState): void {
+      if (!settled(next)) lease.delete(key)
     },
     clear(): void {
-      requested.clear()
+      inFlight.clear()
+      lease.clear()
+      backoff.clear()
     },
   }
 }

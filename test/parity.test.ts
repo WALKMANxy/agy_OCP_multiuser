@@ -371,7 +371,7 @@ test("an idle mounted pill stops requesting warms once the process is warm", asy
     if (gate.shouldRequest(sid, state)) {
       requests++
       state = await bridge.warmSession(sid)
-      gate.update(sid, state)
+      gate.reply(sid, state)
     }
     await new Promise((r) => setTimeout(r, 5))
     state = bridge.getState(sid)
@@ -387,6 +387,55 @@ test("an idle mounted pill stops requesting warms once the process is warm", asy
   gate.update(sid, state)
   expect(gate.shouldRequest(sid, state)).toBe(true)
   await bridge.disposeAll()
+})
+
+describe("warm gate", () => {
+  const st = (over: Partial<Record<"starting" | "warmed" | "connected", boolean>>) =>
+    ({ starting: false, warmed: false, connected: false, ...over }) as any
+
+  test("renders while a warm RPC is in flight send one request", () => {
+    const gate = createWarmGate()
+    let requests = 0
+    for (let i = 0; i < 10; i++) if (gate.shouldRequest("k", undefined)) requests++
+    expect(requests).toBe(1)
+    gate.reply("k", st({ warmed: true }))
+    expect(gate.shouldRequest("k", st({ warmed: true }))).toBe(false)
+  })
+
+  test("unsettled replies and failures back off, doubling", () => {
+    let t = 0
+    const gate = createWarmGate({ now: () => t })
+    const idle = st({})
+    expect(gate.shouldRequest("k", idle)).toBe(true)
+    gate.reply("k", idle) // e.g. cooldown: neither starting, warmed nor connected
+    for (let i = 0; i < 5; i++) expect(gate.shouldRequest("k", idle)).toBe(false)
+    t += 61_000
+    expect(gate.shouldRequest("k", idle)).toBe(true)
+    gate.fail("k")
+    t += 61_000
+    expect(gate.shouldRequest("k", idle)).toBe(false)
+    t += 60_000
+    expect(gate.shouldRequest("k", idle)).toBe(true)
+    // Success clears the backoff.
+    gate.reply("k", st({ warmed: true }))
+    expect(gate.shouldRequest("k", st({ warmed: true }))).toBe(false)
+  })
+
+  test("a warmed state is trusted for a lease, then refreshed once", () => {
+    let t = 0
+    const gate = createWarmGate({ now: () => t })
+    expect(gate.shouldRequest("k", undefined)).toBe(true)
+    gate.reply("k", st({ warmed: true }))
+    t += 4 * 60_000
+    expect(gate.shouldRequest("k", st({ warmed: true }))).toBe(false)
+    t += 2 * 60_000
+    expect(gate.shouldRequest("k", st({ warmed: true }))).toBe(true)
+    expect(gate.shouldRequest("k", st({ warmed: true }))).toBe(false)
+    // Starting or connected sessions never need one.
+    gate.reply("k", st({ connected: true }))
+    t += 60 * 60_000
+    expect(gate.shouldRequest("k", st({ connected: true }))).toBe(false)
+  })
 })
 
 describe("descriptor routing identity", () => {

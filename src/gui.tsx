@@ -869,7 +869,7 @@ export default Plugin.define({
       loaded.add(key)
       failedAt.delete(key)
       setState(next)
-      if (prev?.starting) warmGate.update(key, next)
+      warmGate.update(key, next)
       if (!next.starting) startingPollAttempts.delete(key)
       if (next.starting && !ctx.signal.aborted) {
         untrack(() => scheduleStartingPoll(sessionID, profileId, undefined))
@@ -990,8 +990,8 @@ export default Plugin.define({
       void getRpc()
         .warmSession({ sessionID, profileId }, buildOpts(directory))
         .then((next: AcpSessionState) => {
+          warmGate.reply(key, next)
           if (ctx.signal.aborted) return
-          warmGate.update(key, next)
           updateSessionState(sessionID, profileId, next, gen)
         })
         .catch(() => {
