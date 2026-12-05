@@ -348,7 +348,7 @@ function mutateRegistry<T>(
   registryPath: string,
   mutate: (file: Record<string, unknown>) => { readonly next?: Record<string, unknown>; readonly result: T },
 ): Promise<T> {
-  return withRegistryFileLock(registryPath, () => {
+  return withRegistryLock(registryPath, () => {
     const file = readRegistryObjectStrict(registryPath)
     const { next, result } = mutate(file)
     if (next) writePrivateJsonFile(registryPath, next)
