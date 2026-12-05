@@ -660,3 +660,16 @@ test("an unidentified question bypasses open native tools alone; other relayed c
   settle({ stopReason: "end_turn" })
   await bridge.disposeAll()
 })
+
+test("a reordered tool map (or schema keys) leaves the descriptor signature unchanged", async () => {
+  const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, { discoverModels: async () => [] })
+  const sid = "ses-order"
+  const a = { description: "A", input: { type: "object", properties: { x: { type: "string" } } } }
+  const b = { description: "B", input: { properties: { y: { type: "number" } }, type: "object" } }
+  bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: { a, b } })
+  const first = (bridge as any).sessions.get(sid).contextSnapshot.toolSignature
+  const bReordered = { description: "B", input: { type: "object", properties: { y: { type: "number" } } } }
+  bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: { b: bReordered, a } })
+  expect((bridge as any).sessions.get(sid).contextSnapshot.toolSignature).toBe(first)
+  await bridge.disposeAll()
+})

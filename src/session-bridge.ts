@@ -470,13 +470,30 @@ function relayedTools(
 ): Pick<SessionContextSnapshot, "mcpDescriptors" | "mcpSafeToOriginal" | "toolSignature"> {
   if (!codeModeEnabled) return { mcpDescriptors: [], mcpSafeToOriginal: new Map(), toolSignature: "" }
   const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(tools, false, profileId)
+  // Canonical: sorted by name, schema keys sorted, so a reordered tool map is no change.
   let toolSignature: string
   try {
-    toolSignature = JSON.stringify(mcpDescriptors.map((d) => [d.name, d.description, d.inputSchema ?? null]))
+    toolSignature = canonicalJson(
+      [...mcpDescriptors]
+        .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+        .map((d) => [d.name, d.description, d.inputSchema ?? null]),
+    )
   } catch {
-    toolSignature = mcpDescriptors.map((d) => `${d.name}\0${d.description}\0${typeof d.inputSchema}`).join("\0")
+    toolSignature = mcpDescriptors
+      .map((d) => `${d.name}\0${d.description}\0${typeof d.inputSchema}`)
+      .sort()
+      .join("\0")
   }
   return { mcpDescriptors, mcpSafeToOriginal, toolSignature }
+}
+
+/** JSON with object keys sorted at every level. */
+function canonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, (v as Record<string, unknown>)[k]]))
+      : v,
+  )
 }
 
 function buildDescriptors(
