@@ -124,59 +124,39 @@ async function turn(bridge: SessionBridgeManager, model: string, sessionID: stri
 
 const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] })
 /** How OpenCode replays an assistant turn made with another model id: no provider metadata. */
+const ownAssistant = (text: string) => ({
+  role: "assistant",
+  content: [{ type: "text", text }],
+  providerOptions: { "antigravity-acp": { acp: true } },
+})
 const bareAssistant = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] })
 
-describe("same-profile model switch", () => {
-  test("applies set_model in place and treats the earlier turns as the profile's own", async () => {
-    const agy = makeFakeAgy()
+describe("handoff provenance", () => {
+  // OpenCode's request messages carry no provider id, and a reply replayed for another model
+  // id arrives without provider metadata, so it cannot be told apart from a foreign reply:
+  // it is handed off.
+  test("an unmarked reply hands off even when its text equals one of agy's", async () => {
+    const agy = makeFakeAgy({ reply: () => "OK" })
     const { ctx } = makeMockCtx()
     const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
       discoverModels: async () => [],
       createProc: agy.createProc,
     })
-    const sid = "ses-switch"
+    const sid = "ses-ok"
     await bridge.setCodeMode(sid, false)
-    const first = await turn(bridge, "gemini-4-hydrogen", sid, [user("remember the word plum")])
-    expect(first.text).toBe("reply 1")
-
-    await turn(bridge, "gemini-4-neon", sid, [
-      user("remember the word plum"),
-      bareAssistant("reply 1"),
-      user("what was the word?"),
-    ])
-    expect(agy.count("newSession")).toBe(1)
-    expect(agy.count("closeSession")).toBe(0)
-    expect(agy.spawns()).toBe(1)
-    expect(agy.calls.filter((c) => c.method === "setModel").map((c) => c.args)).toEqual([
-      ["acp-1", "gemini-4-hydrogen-high"],
-      ["acp-1", "gemini-4-neon-high"],
-    ])
-    const second = agy.prompts[1].map((b: any) => b.text ?? "").join("\n")
-    expect(second).not.toContain(TEXT_ONLY_HANDOFF_HEADER)
-    expect(second).toBe("what was the word?")
-    await bridge.disposeAll()
-  })
-
-  test("a genuinely foreign reply still hands off", async () => {
-    const agy = makeFakeAgy()
-    const { ctx } = makeMockCtx()
-    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
-      discoverModels: async () => [],
-      createProc: agy.createProc,
-    })
-    const sid = "ses-foreign"
-    await bridge.setCodeMode(sid, false)
-    await turn(bridge, "gemini-4-hydrogen", sid, [user("hi")])
-    await turn(bridge, "gemini-4-neon", sid, [
-      user("hi"),
-      bareAssistant("reply 1"),
-      user("next"),
-      bareAssistant("an answer from another provider"),
-      user("back to agy"),
-    ])
-    const handoff = agy.prompts[1].map((b: any) => b.text ?? "").join("\n")
-    expect(handoff).toContain(TEXT_ONLY_HANDOFF_HEADER)
-    expect(handoff).toContain("an answer from another provider")
+    await turn(bridge, "gemini-4-hydrogen", sid, [user("say ok")])
+    for (const foreign of ["OK", "  O K  "]) {
+      await turn(bridge, "gemini-4-hydrogen", sid, [
+        user("say ok"),
+        { role: "assistant", content: [{ type: "text", text: "OK" }], providerOptions: { "antigravity-acp": { acp: true } } },
+        user("ask the other model"),
+        bareAssistant(foreign),
+        user("back"),
+      ])
+      const sent = agy.prompts.at(-1)!.map((b: any) => b.text ?? "").join(" ")
+      expect(sent).toContain(TEXT_ONLY_HANDOFF_HEADER)
+      expect(sent).toContain("ask the other model")
+    }
     await bridge.disposeAll()
   })
 })
@@ -226,7 +206,7 @@ describe("Code Mode toggle keeps the agy conversation", () => {
     expect((bridge as any).mcpRelay.tokens.get(sid)).toBeUndefined()
     expect(bridge.getState(sid).acpSessionId).toBe("acp-1")
 
-    await turn(bridge, "gemini-4-neon", sid, [user("remember plum"), bareAssistant("reply 1"), user("word?")])
+    await turn(bridge, "gemini-4-neon", sid, [user("remember plum"), ownAssistant("reply 1"), user("word?")])
     const resumes = agy.calls.filter((c) => c.method === "resumeSession")
     expect(resumes).toHaveLength(1)
     expect(resumes[0].args[0].sessionId).toBe("acp-1")
@@ -239,9 +219,9 @@ describe("Code Mode toggle keeps the agy conversation", () => {
     await bridge.setCodeMode(sid, true)
     await turn(bridge, "gemini-4-neon", sid, [
       user("remember plum"),
-      bareAssistant("reply 1"),
+      ownAssistant("reply 1"),
       user("word?"),
-      bareAssistant("reply 2"),
+      ownAssistant("reply 2"),
       user("again"),
     ])
     const last = agy.calls.filter((c) => c.method === "resumeSession").at(-1)!.args[0]
@@ -261,7 +241,7 @@ describe("Code Mode toggle keeps the agy conversation", () => {
     bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools })
     await turn(bridge, "gemini-4-neon", sid, [user("remember plum")])
     await bridge.setCodeMode(sid, false)
-    await turn(bridge, "gemini-4-neon", sid, [user("remember plum"), bareAssistant("reply 1"), user("word?")])
+    await turn(bridge, "gemini-4-neon", sid, [user("remember plum"), ownAssistant("reply 1"), user("word?")])
     expect(agy.count("newSession")).toBe(2)
     expect(bridge.getState(sid).acpSessionId).toBe("acp-2")
     const handoff = agy.prompts[1].map((b: any) => b.text ?? "").join("\n")

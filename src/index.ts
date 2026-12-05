@@ -282,7 +282,7 @@ export default Plugin.define({
             sanitizeForAcpModel(input.messages as any[])
             // Marks an unanswered foreign checkpoint inside this request's own prompt, so
             // doStream decides the handoff for exactly this request.
-            annotateForeignCheckpoint(input.messages as any[], input.model.providerID, input.sessionID)
+            annotateForeignCheckpoint(input.messages as any[], input.model.providerID)
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -313,9 +313,9 @@ export default Plugin.define({
           // compacted. Otherwise the checkpoint would hide turns it never saw, so leave it
           // unmarked: the next turn then treats it as foreign and hands off.
           const seenByAgy =
-            !hasUnseenNonAcpAssistantHistory(messages as any, providerId, input.sessionID) &&
-            !findUnansweredForeignCheckpoint(messages, providerId, input.sessionID) &&
-            lastTurnIsOwnReply(messages, providerId, input.sessionID)
+            !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
+            !findUnansweredForeignCheckpoint(messages, providerId) &&
+            lastTurnIsOwnReply(messages, providerId)
           input.result = {
             summary: buildCompactionSummary(messages),
             ...(seenByAgy ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId } } } : {}),
