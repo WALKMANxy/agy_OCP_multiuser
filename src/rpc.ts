@@ -9,11 +9,41 @@ export interface AcpSessionState {
   readonly starting: boolean
   readonly acpSessionId: string | null
   readonly connected: boolean
+  /** The process is warm (started, authenticated) and waits for the first turn's conversation. */
+  readonly warmed: boolean
   readonly busy: boolean
   readonly modelCount: number
   readonly relayedToolCount: number
   readonly lastError: string | null
   readonly cooldownUntil: number | null
+}
+
+/**
+ * Dedupes the GUI's warm requests per session: a warm counts as done while the session is
+ * starting, warmed or connected, and is requested again only after it failed or the
+ * process went away.
+ */
+export function createWarmGate() {
+  const requested = new Set<string>()
+  const settled = (s: AcpSessionState | undefined) => !!s && (s.starting || s.warmed || s.connected)
+  return {
+    /** True when a warm request should be sent now (and records it). */
+    shouldRequest(key: string, current: AcpSessionState | undefined): boolean {
+      if (requested.has(key) && settled(current)) return false
+      requested.add(key)
+      return true
+    },
+    /** A warm reply or state update: forget the request unless the warm holds. */
+    update(key: string, next: AcpSessionState): void {
+      if (!settled(next)) requested.delete(key)
+    },
+    fail(key: string): void {
+      requested.delete(key)
+    },
+    clear(): void {
+      requested.clear()
+    },
+  }
 }
 
 export interface AcpProfileInfo {
@@ -46,6 +76,7 @@ const stateSchema = {
     starting: { type: "boolean" },
     acpSessionId: { anyOf: [{ type: "string" }, { type: "null" }] },
     connected: { type: "boolean" },
+    warmed: { type: "boolean" },
     busy: { type: "boolean" },
     modelCount: { type: "number" },
     relayedToolCount: { type: "number" },
@@ -59,6 +90,7 @@ const stateSchema = {
     "starting",
     "acpSessionId",
     "connected",
+    "warmed",
     "busy",
     "modelCount",
     "relayedToolCount",

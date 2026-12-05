@@ -152,6 +152,7 @@ export interface SessionPublicState {
   readonly starting: boolean
   readonly acpSessionId: string | null
   readonly connected: boolean
+  readonly warmed: boolean
   readonly busy: boolean
   readonly modelCount: number
   readonly relayedToolCount: number
@@ -1233,6 +1234,7 @@ export class SessionBridgeManager {
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),
+      warmed: Boolean(s?.proc && !s.proc.isClosed && !s.acpSessionId && !s.startLock),
       busy: Boolean(s?.activeTurn),
       modelCount: this.catalog.length,
       relayedToolCount: s?.contextSnapshot?.mcpDescriptors.length ?? 0,

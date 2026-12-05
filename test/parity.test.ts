@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { TEXT_ONLY_HANDOFF_HEADER, buildTextOnlyHandoffPromptBlocks } from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { createWarmGate } from "../src/rpc.js"
 
 let previousPreamble: string | undefined
 beforeEach(() => {
@@ -352,5 +353,38 @@ test("setting Code Mode to the value it already has does nothing", async () => {
   await bridge.setCodeMode(sid, false)
   expect(bridge.getState(sid).acpSessionId).toBeNull()
   expect(agy.count("dispose")).toBe(1)
+  await bridge.disposeAll()
+})
+
+test("an idle mounted pill stops requesting warms once the process is warm", async () => {
+  const agy = makeFakeAgy()
+  const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    createProc: agy.createProc,
+  })
+  const sid = "ses-pill"
+  const gate = createWarmGate()
+  let requests = 0
+  let state: any
+  // The pill re-renders (and asks to warm) many times while it sits idle.
+  for (let i = 0; i < 30; i++) {
+    if (gate.shouldRequest(sid, state)) {
+      requests++
+      state = await bridge.warmSession(sid)
+      gate.update(sid, state)
+    }
+    await new Promise((r) => setTimeout(r, 5))
+    state = bridge.getState(sid)
+    gate.update(sid, state)
+  }
+  expect(requests).toBe(1)
+  expect(state.warmed).toBe(true)
+  expect(state.connected).toBe(false)
+  expect(agy.spawns()).toBe(1)
+  // A warm that goes away (released, crashed) is requested again.
+  ;(bridge as any).sessions.get(sid).proc = undefined
+  state = bridge.getState(sid)
+  gate.update(sid, state)
+  expect(gate.shouldRequest(sid, state)).toBe(true)
   await bridge.disposeAll()
 })

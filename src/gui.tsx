@@ -24,6 +24,7 @@ import {
 } from "@opencode/plugin/gui"
 import {
   AcpRpc,
+  createWarmGate,
   type AcpMode,
   type AcpProfileInfo,
   type AcpQuotaBucket,
@@ -805,7 +806,7 @@ export default Plugin.define({
     const loaded = new Set<string>()
     const inFlight = new Set<string>()
     const failedAt = new Map<string, number>()
-    const warmedSessions = new Set<string>()
+    const warmGate = createWarmGate()
     const startingPollTimers = new Map<string, ReturnType<typeof setTimeout>>()
     const startingPollAttempts = new Map<string, number>()
     const requestGen = new Map<string, number>()
@@ -868,9 +869,7 @@ export default Plugin.define({
       loaded.add(key)
       failedAt.delete(key)
       setState(next)
-      if (prev?.starting && !next.starting && !next.connected) {
-        warmedSessions.delete(key)
-      }
+      if (prev?.starting) warmGate.update(key, next)
       if (!next.starting) startingPollAttempts.delete(key)
       if (next.starting && !ctx.signal.aborted) {
         untrack(() => scheduleStartingPoll(sessionID, profileId, undefined))
@@ -986,24 +985,17 @@ export default Plugin.define({
     const warmAcpSession = (sessionID: string, profileId: string, directory?: string) => {
       if (!sessionID || ctx.signal.aborted) return
       const key = stateKey(sessionID, profileId)
-      if (warmedSessions.has(key)) {
-        const cur = untrack(() => getSessionSignal(key)[0]())
-        if (cur?.connected || cur?.starting) return
-        warmedSessions.delete(key)
-      }
-      warmedSessions.add(key)
+      if (!warmGate.shouldRequest(key, untrack(() => getSessionSignal(key)[0]()))) return
       const gen = nextGen(key)
       void getRpc()
         .warmSession({ sessionID, profileId }, buildOpts(directory))
         .then((next: AcpSessionState) => {
           if (ctx.signal.aborted) return
-          if (!next.starting && !next.connected) {
-            warmedSessions.delete(key)
-          }
+          warmGate.update(key, next)
           updateSessionState(sessionID, profileId, next, gen)
         })
         .catch(() => {
-          warmedSessions.delete(key)
+          warmGate.fail(key)
         })
     }
 
@@ -2010,7 +2002,7 @@ export default Plugin.define({
       loaded.clear()
       inFlight.clear()
       failedAt.clear()
-      warmedSessions.clear()
+      warmGate.clear()
       requestGen.clear()
       appliedGen.clear()
       fetchStatePromises.clear()
