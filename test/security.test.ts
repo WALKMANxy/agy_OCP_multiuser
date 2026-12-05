@@ -37,12 +37,16 @@ const userText = (text: string) => [{ role: "user", content: [{ type: "text", te
 /** A bridge over a fake agy process; `overrides` replace fake proc methods. */
 export function makeBridge(overrides: Record<string, any> = {}) {
   const store = new Map<string, unknown>()
+  const hooks: { beforeSet?: (key: string) => Promise<void> } = {}
   const calls: { prompts: any[][]; setMode: string[]; disposed: number } = { prompts: [], setMode: [], disposed: 0 }
   const ctx = {
     location: { directory: "/tmp/acp-test-dir" },
     storage: {
       get: (k: string) => Effect.succeed(store.get(k)),
-      set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+      set: (k: string, v: unknown) =>
+        hooks.beforeSet
+          ? Effect.promise(() => hooks.beforeSet!(k).then(() => void store.set(k, v)))
+          : Effect.sync(() => void store.set(k, v)),
       remove: (k: string) => Effect.sync(() => void store.delete(k)),
     },
     session: { get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }), update: () => Effect.void },
@@ -84,7 +88,7 @@ export function makeBridge(overrides: Record<string, any> = {}) {
       return proc
     },
   })
-  return { bridge, store, calls }
+  return { bridge, store, calls, hooks }
 }
 
 export async function runTurn(bridge: SessionBridgeManager, sessionID: string, prompt: any[] = userText("hi")) {
@@ -680,6 +684,60 @@ describe("races across awaits", () => {
     }
     await bridge.softResetForHandoff("ses-soft2")
     expect(n).toBeGreaterThanOrEqual(2)
+    await bridge.disposeAll()
+  })
+})
+
+describe("pre-prompt mode window", () => {
+  const waitFor = async (cond: () => boolean) => {
+    for (let i = 0; i < 100 && !cond(); i++) await new Promise((r) => setTimeout(r, 2))
+    expect(cond()).toBe(true)
+  }
+
+  test("a switch to Plan while the turn applies Auto is applied (or refused) before prompting", async () => {
+    let releaseAuto: (() => void) | undefined
+    let holdAuto = false
+    const { bridge, calls } = makeBridge({
+      setMode: (_sid: string, mode: string) => {
+        calls.setMode.push(mode)
+        if (mode === "plan") return Promise.reject(new Error("plan refused"))
+        if (mode === "auto" && holdAuto) return new Promise<void>((r) => (releaseAuto = r))
+        return Promise.resolve()
+      },
+    })
+    await runTurn(bridge, "ses-win")
+    ;(bridge as any).sessions.get("ses-win").lastModeApplied = undefined
+    holdAuto = true
+    const turn = runTurn(bridge, "ses-win")
+    await waitFor(() => !!releaseAuto)
+    await bridge.setMode("ses-win", "plan")
+    holdAuto = false
+    releaseAuto!()
+    const parts = await turn
+    expect(calls.prompts.length).toBe(1)
+    expect(textOf(parts)).toContain("Plan (read-only)")
+    await bridge.disposeAll()
+  })
+
+  test("a failed switch to Plan during the deferred storage write still refuses the turn", async () => {
+    let releaseSet: (() => void) | undefined
+    const { bridge, calls, hooks } = makeBridge({
+      setMode: (_sid: string, mode: string) => {
+        calls.setMode.push(mode)
+        return mode === "plan" ? Promise.reject(new Error("plan refused")) : Promise.resolve()
+      },
+    })
+    await runTurn(bridge, "ses-store")
+    ;(bridge as any).sessions.get("ses-store").pendingFreshHandoff = true
+    hooks.beforeSet = () => new Promise<void>((r) => (releaseSet = r))
+    const turn = runTurn(bridge, "ses-store")
+    await waitFor(() => !!releaseSet)
+    hooks.beforeSet = undefined
+    await bridge.setMode("ses-store", "plan")
+    releaseSet!()
+    const parts = await turn
+    expect(calls.prompts.length).toBe(1)
+    expect(textOf(parts)).toContain("Plan (read-only)")
     await bridge.disposeAll()
   })
 })

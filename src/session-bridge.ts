@@ -89,6 +89,9 @@ const MODE_LABELS: Record<AcpMode, string> = {
   plan: "Plan (read-only)",
 }
 
+/** Bound on set_mode retries before a prompt when the target keeps changing. */
+const MAX_MODE_SYNC_ATTEMPTS = 3
+
 /** How restrictive a mode is: a higher rank lets agy do less without asking. */
 const MODE_RANK: Record<AcpMode, number> = { auto: 0, "accept-edits": 1, default: 2, plan: 3 }
 
@@ -1193,6 +1196,9 @@ export class SessionBridgeManager {
   ): Promise<void> {
     const mode = s.mode
     const sameSession = () => s.acpSessionId === acpSessionId && (s.proc === undefined || s.proc === proc)
+    // While the switch is in flight agy's mode is unknown: a turn starting meanwhile must not
+    // trust the previous value (it applies the mode itself and fails closed if needed).
+    if (sameSession()) s.lastModeApplied = undefined
     try {
       await proc.setMode(acpSessionId, mode)
       if (sameSession()) s.lastModeApplied = s.mode === mode ? mode : undefined
@@ -3388,20 +3394,6 @@ export class SessionBridgeManager {
           }
         }
 
-        // The mode agy runs in must match the session's before prompting. A switch that failed
-        // or raced earlier (setMode RPC, warm session) leaves lastModeApplied unset: retry, and
-        // refuse the turn if agy might otherwise run more permissively than requested.
-        if (s.lastModeApplied !== s.mode) {
-          try {
-            await bridge.applySessionMode(proc, s, acpSessionId, s.lastModeApplied, true)
-          } catch (err) {
-            if (err instanceof ModeNotAppliedError) return modeFailure(err)
-            throw err
-          }
-          // A reset landing during set_mode disposed `proc`: never prompt it.
-          if (isStaleInstall()) throw new StaleAcpStartError()
-        }
-
         // T3-Code-style create_with_handoff: plain-text-only history when
         // switching back after normal-model turns, else raw thin prompt.
         // Zero outer system prompt, zero tool schemas, zero tool/reasoning replay.
@@ -3421,6 +3413,33 @@ export class SessionBridgeManager {
           // on its first real turn.
           await bridge.runStorageSet(sessionID, acpSessionId)
         }
+
+        // The mode agy runs in must match the session's before prompting. A switch that failed
+        // or raced (setMode RPC, warm session) leaves lastModeApplied unset: retry, also when
+        // the target changes while set_mode is in flight, and refuse the turn if agy might run
+        // more permissively than requested.
+        for (let attempt = 0; s.lastModeApplied !== s.mode; attempt++) {
+          if (attempt >= MAX_MODE_SYNC_ATTEMPTS) {
+            if (MODE_RANK[s.mode] > MODE_RANK[s.lastModeApplied ?? "auto"]) {
+              return modeFailure(new ModeNotAppliedError(s.mode, new Error("the mode kept changing while it was being applied")))
+            }
+            break
+          }
+          const target = s.mode
+          try {
+            await bridge.applySessionMode(proc, s, acpSessionId, s.lastModeApplied, true)
+          } catch (err) {
+            if (err instanceof ModeNotAppliedError) return modeFailure(err)
+            throw err
+          }
+          // A reset landing during set_mode disposed `proc`: never prompt it.
+          if (isStaleInstall()) throw new StaleAcpStartError()
+          // Same target and still not applied: a tolerated failure (agy is at least as
+          // restrictive as requested). The next turn retries.
+          if (s.mode === target && s.lastModeApplied !== target) break
+        }
+        // Final check, with no await between it and proc.prompt (the stream starts synchronously).
+        if (isStaleInstall()) throw new StaleAcpStartError()
         options.abortSignal?.throwIfAborted()
         const attachments = bridge.attachmentOptions(sessionID, ensured.proc)
         const promptBlocks =
