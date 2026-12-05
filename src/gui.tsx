@@ -25,6 +25,7 @@ import {
 import {
   AcpRpc,
   createWarmGate,
+  type AcpDefaultsInfo,
   type AcpMode,
   type AcpProfileInfo,
   type AcpQuotaBucket,
@@ -57,6 +58,18 @@ const MODE_OPTIONS: ReadonlyArray<{
   { id: "default", label: "Ask", detail: "Prompts before file edits and shell commands." },
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
 ]
+
+const OPENCODE_TOOLS_EXPLANATION =
+  "The model also gets OpenCode's own tools, relayed over the plugin's local MCP relay: OpenCode subagents on any model, the question form, execute, and your MCP servers. " +
+  "Tools agy already has (files, shell, web) are not relayed; agy keeps using its own. " +
+  "The tool list is added to the context once per chat (about 2,000 tokens with the usual tools, then read from cache). " +
+  "Switching it mid-chat makes agy rebuild the conversation (a fresh session with a text handoff, a full-price context rebuild), so pick it before you start."
+
+const DEFAULT_MODE_NOTE = "Ask and Accept edits stop unattended subagents at a permission prompt."
+
+const REMEMBER_LAST_EXPLANATION =
+  "When on, what you pick in the chat popover (OpenCode tools, approval mode) becomes the default for the next new chat. " +
+  "When off, new chats always use the defaults above."
 
 function fmtErr(e: unknown): string {
   if (e instanceof Error) return e.message
@@ -364,59 +377,110 @@ const css = `
   cursor: default;
 }
 
-.agy-bridge-seg {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 3px;
-  padding: 3px;
-  border-radius: 7px;
-  background: var(--v2-background-bg-base, #161616);
-  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
-}
-
-.agy-bridge-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 5px;
-  min-block-size: 28px;
-  padding: 4px 8px;
-  border: 0;
-  border-radius: 5px;
-  background: transparent;
-  color: var(--v2-text-text-muted, #aeaeae);
-  font-family: inherit;
-  font-size: 12.5px;
-  font-weight: 500;
-  line-height: 16px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background-color 100ms ease, color 100ms ease;
-}
-.agy-bridge-btn:hover:not(:disabled, [aria-pressed="true"]) {
-  background: var(--v2-overlay-simple-overlay-hover, rgba(255, 255, 255, 0.06));
-  color: var(--v2-text-text-base, #fafafa);
-}
-.agy-bridge-btn[aria-pressed="true"] {
-  background: var(--v2-background-bg-layer-02, #2e2e2e);
-  color: var(--v2-text-text-base, #fafafa);
-  box-shadow: var(--v2-elevation-elements, inset 0 0 0 0.5px rgba(255, 255, 255, 0.14));
-  font-weight: 540;
-}
-.agy-bridge-btn:focus-visible {
-  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
-  outline-offset: 1px;
-}
-.agy-bridge-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
 .agy-hint {
   margin: 0;
   font-size: 11.5px;
   line-height: 15px;
   color: var(--v2-text-text-muted, #9a9a9a);
+}
+
+.agy-switch-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.agy-switch-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.agy-switch-label {
+  font-size: 12.5px;
+  font-weight: 520;
+  line-height: 16px;
+  color: var(--v2-text-text-base, #fafafa);
+}
+
+.agy-switch-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.agy-switch {
+  position: relative;
+  flex-shrink: 0;
+  inline-size: 30px;
+  block-size: 18px;
+  padding: 0;
+  border-radius: 9px;
+  border: 0.5px solid var(--v2-border-border-strong, rgba(255, 255, 255, 0.2));
+  background: var(--v2-background-bg-layer-02, #2e2e2e);
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+.agy-switch[aria-checked="true"] {
+  background: var(--v2-state-bg-success-strong, #16a34a);
+  border-color: transparent;
+}
+.agy-switch-thumb {
+  position: absolute;
+  inset-block-start: 2px;
+  inset-inline-start: 2px;
+  inline-size: 13px;
+  block-size: 13px;
+  border-radius: 50%;
+  background: var(--v2-text-text-base, #fafafa);
+  transition: transform 120ms ease;
+}
+.agy-switch[aria-checked="true"] .agy-switch-thumb {
+  transform: translateX(12px);
+}
+.agy-switch:focus-visible {
+  outline: 2px solid var(--v2-border-border-focus, #3b82f6);
+  outline-offset: 1px;
+}
+.agy-switch:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.agy-mode-grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.agy-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-block-start: 10px;
+  border-block-start: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+}
+
+.agy-settings-title {
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.agy-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 11px;
+  border-radius: 7px;
+  background: var(--v2-background-bg-base, #161616);
+  border: 0.5px solid var(--v2-border-border-muted, rgba(255, 255, 255, 0.08));
+}
+
+.agy-settings-group-head {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .agy-actions {
@@ -757,6 +821,15 @@ interface AcpRpcClient {
     input: { readonly profileId: string },
     options?: RpcCallOptions,
   ): Promise<RemoveProfileOutput>
+  getDefaults(input: Record<string, never>, options?: RpcCallOptions): Promise<AcpDefaultsInfo>
+  setDefaults(
+    input: {
+      readonly codeModeEnabled?: boolean
+      readonly mode?: AcpMode
+      readonly rememberLast?: boolean
+    },
+    options?: RpcCallOptions,
+  ): Promise<AcpDefaultsInfo>
   readonly events?: {
     on(
       name: "usageChanged",
@@ -1294,6 +1367,36 @@ export default Plugin.define({
       })
     }
 
+    /** An on/off switch (role="switch"); a loader shows beside it while saving. */
+    function AgySwitch(props: {
+      readonly checked: boolean
+      readonly busy?: boolean
+      readonly disabled?: boolean
+      readonly labelledBy: string
+      readonly describedBy?: string
+      readonly onToggle: () => void
+    }) {
+      return (
+        <span class="agy-switch-wrap">
+          <Show when={props.busy}>
+            <ctx.ui.Loader size="small" />
+          </Show>
+          <button
+            type="button"
+            role="switch"
+            class="agy-switch"
+            aria-checked={props.checked}
+            aria-labelledby={props.labelledBy}
+            aria-describedby={props.describedBy}
+            disabled={props.busy || props.disabled}
+            onClick={() => props.onToggle()}
+          >
+            <span class="agy-switch-thumb" aria-hidden="true" />
+          </button>
+        </span>
+      )
+    }
+
     const openManageProfilesDialog = () => {
       const target = currentSessionTarget()
       void refreshProfiles(target?.directory)
@@ -1301,6 +1404,35 @@ export default Plugin.define({
       openDialog((handle) => {
         const [removingId, setRemovingId] = createSignal<string | null>(null)
         const [error, setError] = createSignal<string | null>(null)
+        const [defaults, setDefaults] = createSignal<AcpDefaultsInfo | undefined>(undefined)
+        const [defaultsError, setDefaultsError] = createSignal<string | null>(null)
+        const [savingDefault, setSavingDefault] = createSignal<keyof AcpDefaultsInfo | null>(null)
+        const uid = createUniqueId()
+        const toolsLabelId = `${uid}-tools`
+        const toolsHintId = `${uid}-tools-hint`
+        const modeLabelId = `${uid}-mode`
+        const modeHintId = `${uid}-mode-hint`
+        const rememberLabelId = `${uid}-remember`
+        const rememberHintId = `${uid}-remember-hint`
+
+        void getRpc()
+          .getDefaults({}, buildOpts(target?.directory))
+          .then((d) => setDefaults(d))
+          .catch((err) => setDefaultsError(fmtErr(err)))
+
+        const saveDefault = async <K extends keyof AcpDefaultsInfo>(key: K, value: AcpDefaultsInfo[K]) => {
+          const current = defaults()
+          if (savingDefault() !== null || !current || current[key] === value) return
+          setDefaultsError(null)
+          setSavingDefault(() => key)
+          try {
+            setDefaults(await getRpc().setDefaults({ [key]: value }, buildOpts(target?.directory)))
+          } catch (err) {
+            setDefaultsError(fmtErr(err))
+          } finally {
+            setSavingDefault(null)
+          }
+        }
 
         const handleRemove = async (profile: AcpProfileInfo) => {
           if (removingId()) return
@@ -1379,6 +1511,102 @@ export default Plugin.define({
                     </div>
                   )}
                 </For>
+              </div>
+
+              <div class="agy-settings">
+                <span class="agy-settings-title">Settings</span>
+                <Show when={defaultsError()}>
+                  {(msg) => (
+                    <div role="alert" class="agy-alert" data-tone="danger">
+                      <span class="agy-alert-body">{msg()}</span>
+                    </div>
+                  )}
+                </Show>
+                <Show
+                  when={defaults()}
+                  fallback={
+                    <Show when={!defaultsError()}>
+                      <ctx.ui.Loader size="small" />
+                    </Show>
+                  }
+                >
+                  {(d) => (
+                    <>
+                      <div class="agy-settings-group">
+                        <div class="agy-settings-group-head">
+                          <span class="agy-sec-title">Defaults for new chats</span>
+                          <span class="agy-hint">All profiles. Existing chats keep their own settings.</span>
+                        </div>
+                        <div class="agy-switch-row">
+                          <div class="agy-switch-text">
+                            <span id={toolsLabelId} class="agy-switch-label">
+                              OpenCode tools
+                            </span>
+                            <span id={toolsHintId} class="agy-hint">
+                              {OPENCODE_TOOLS_EXPLANATION}
+                            </span>
+                          </div>
+                          <AgySwitch
+                            checked={d().codeModeEnabled}
+                            busy={savingDefault() === "codeModeEnabled"}
+                            disabled={savingDefault() !== null}
+                            labelledBy={toolsLabelId}
+                            describedBy={toolsHintId}
+                            onToggle={() => void saveDefault("codeModeEnabled", !d().codeModeEnabled)}
+                          />
+                        </div>
+                        <div class="agy-sec">
+                          <span id={modeLabelId} class="agy-switch-label">
+                            Approval mode
+                          </span>
+                          <div role="group" aria-labelledby={modeLabelId} class="agy-mode-grid agy-mode-grid-4">
+                            <For each={MODE_OPTIONS}>
+                              {(opt) => (
+                                <button
+                                  type="button"
+                                  class="agy-seg-btn"
+                                  aria-pressed={d().mode === opt.id}
+                                  aria-describedby={modeHintId}
+                                  title={opt.detail}
+                                  disabled={savingDefault() !== null}
+                                  onClick={() => void saveDefault("mode", opt.id)}
+                                >
+                                  <span>{opt.label}</span>
+                                  <Show when={d().mode === opt.id}>
+                                    <span class="agy-check-icon" aria-hidden="true">
+                                      <ctx.ui.Icon name="check-small" size="small" />
+                                    </span>
+                                  </Show>
+                                </button>
+                              )}
+                            </For>
+                          </div>
+                          <p id={modeHintId} class="agy-hint">
+                            {DEFAULT_MODE_NOTE}
+                          </p>
+                        </div>
+                      </div>
+                      <div class="agy-switch-row">
+                        <div class="agy-switch-text">
+                          <span id={rememberLabelId} class="agy-switch-label">
+                            Remember my last choice
+                          </span>
+                          <span id={rememberHintId} class="agy-hint">
+                            {REMEMBER_LAST_EXPLANATION}
+                          </span>
+                        </div>
+                        <AgySwitch
+                          checked={d().rememberLast}
+                          busy={savingDefault() === "rememberLast"}
+                          disabled={savingDefault() !== null}
+                          labelledBy={rememberLabelId}
+                          describedBy={rememberHintId}
+                          onToggle={() => void saveDefault("rememberLast", !d().rememberLast)}
+                        />
+                      </div>
+                    </>
+                  )}
+                </Show>
               </div>
 
               <div class="agy-dialog-footer">
@@ -1525,11 +1753,11 @@ export default Plugin.define({
 
       const bridgeBadgeText = () => {
         const st = state()
-        if (!st) return "Code Mode"
+        if (!st) return "OpenCode tools"
         if (st.codeModeEnabled) {
-          return st.relayedToolCount > 0 ? `Code Mode (${st.relayedToolCount})` : "Code Mode"
+          return st.relayedToolCount > 0 ? `OpenCode tools (${st.relayedToolCount})` : "OpenCode tools"
         }
-        return "Pure ACP"
+        return "OpenCode tools off"
       }
 
       const selectMode = async (mode: AcpMode) => {
@@ -1565,10 +1793,10 @@ export default Plugin.define({
           )
           updateSessionState(sid, pid, next, gen)
           ctx.toast.show({
-            title: "ACP mode updated",
+            title: nextCodeMode ? "OpenCode tools on" : "OpenCode tools off",
             description: nextCodeMode
-              ? "Code Mode MCP attached (single 'oc' server, switching reconnects with a plain-text handoff of conversation context)"
-              : "Pure ACP — 100% native agy acp, zero bridged MCPs (switching reconnects with a plain-text handoff of conversation context)",
+              ? "OpenCode subagents, questions and MCP are relayed to agy. This chat continues in a fresh agy session with a text handoff of the conversation."
+              : "agy keeps only its own tools. This chat continues in a fresh agy session with a text handoff of the conversation.",
             variant: "success",
           })
         } catch (err) {
@@ -1680,45 +1908,25 @@ export default Plugin.define({
           </div>
 
           <div class="agy-sec">
-            <div class="agy-sec-head">
-              <span id={bridgeHeadingId} class="agy-sec-title">
-                ACP mode
-              </span>
-              <span class="agy-sec-badge">{bridgeBadgeText()}</span>
+            <div class="agy-switch-row">
+              <div class="agy-switch-text">
+                <span id={bridgeHeadingId} class="agy-switch-label">
+                  {codeModeEnabled() && (state()?.relayedToolCount ?? 0) > 0
+                    ? `OpenCode tools (${state()!.relayedToolCount})`
+                    : "OpenCode tools"}
+                </span>
+                <span id={bridgeHintId} class="agy-hint">
+                  Subagents, questions, MCP
+                </span>
+              </div>
+              <AgySwitch
+                checked={codeModeEnabled()}
+                busy={codeModeSaving()}
+                labelledBy={bridgeHeadingId}
+                describedBy={bridgeHintId}
+                onToggle={() => void selectCodeMode(!codeModeEnabled())}
+              />
             </div>
-            <div role="group" aria-labelledby={bridgeHeadingId} class="agy-bridge-seg">
-              <button
-                type="button"
-                class="agy-bridge-btn"
-                aria-pressed={!codeModeEnabled()}
-                aria-describedby={bridgeHintId}
-                disabled={codeModeSaving()}
-                onClick={() => void selectCodeMode(false)}
-              >
-                <Show when={codeModeSaving() && codeModeEnabled()}>
-                  <ctx.ui.Loader size="small" />
-                </Show>
-                <span>Pure ACP</span>
-              </button>
-              <button
-                type="button"
-                class="agy-bridge-btn"
-                aria-pressed={codeModeEnabled()}
-                aria-describedby={bridgeHintId}
-                disabled={codeModeSaving()}
-                onClick={() => void selectCodeMode(true)}
-              >
-                <Show when={codeModeSaving() && !codeModeEnabled()}>
-                  <ctx.ui.Loader size="small" />
-                </Show>
-                <span>+ Code Mode</span>
-              </button>
-            </div>
-            <p id={bridgeHintId} class="agy-hint">
-              {codeModeEnabled()
-                ? "Code Mode default: attaches only the single 'oc' Code Mode MCP server (zero prompt injection; switching reconnects with a plain-text handoff of conversation context)."
-                : "Pure ACP opt-out: mcpServers [], zero bridged MCPs, 100% native agy acp (switching reconnects with a plain-text handoff of conversation context)."}
-            </p>
           </div>
 
           <div class="agy-sec">

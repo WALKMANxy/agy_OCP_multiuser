@@ -92,6 +92,26 @@ export interface AcpProfileInfo {
   readonly modelCount: number
 }
 
+/** Settings for new chats (one set for all profiles); see AcpDefaults in profiles.ts. */
+export interface AcpDefaultsInfo {
+  readonly codeModeEnabled: boolean
+  readonly mode: AcpMode
+  readonly rememberLast: boolean
+}
+
+const modeEnum = ["auto", "accept-edits", "default", "plan"] as const
+
+const defaultsSchema = {
+  type: "object",
+  properties: {
+    codeModeEnabled: { type: "boolean" },
+    mode: { type: "string", enum: modeEnum },
+    rememberLast: { type: "boolean" },
+  },
+  required: ["codeModeEnabled", "mode", "rememberLast"],
+  additionalProperties: false,
+} as const
+
 const sessionIdSchema = {
   type: "object",
   properties: {
@@ -349,6 +369,26 @@ export const AcpRpc = Rpc.define({
         required: ["profile", "profiles", "agyInstalled", "agyPath", "warning"],
         additionalProperties: false,
       },
+    },
+    getDefaults: {
+      input: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      output: defaultsSchema,
+    },
+    setDefaults: {
+      input: {
+        type: "object",
+        properties: {
+          codeModeEnabled: { type: "boolean" },
+          mode: { type: "string", enum: modeEnum },
+          rememberLast: { type: "boolean" },
+        },
+        additionalProperties: false,
+      },
+      output: defaultsSchema,
     },
     removeProfile: {
       input: {

@@ -608,7 +608,8 @@ export class SessionBridgeManager {
   /** Foreign compaction checkpoints already handed off successfully, per OpenCode session. */
   private readonly handledCheckpoints = new Map<string, Set<string>>()
   private readonly runner: AcpRunnerConfig
-  private readonly defaultCodeMode: boolean
+  /** Defaults for a new thread (OpenCode tools, approval mode); built-in fallback: on, auto. */
+  private readonly readDefaults: () => { readonly codeModeEnabled: boolean; readonly mode: AcpMode }
   private readonly storageKeyPrefix: string
   private readonly preambleStorageKeyPrefix: string
   private readonly cooldownStorageKey: string
@@ -632,6 +633,8 @@ export class SessionBridgeManager {
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
       }
+      /** Stored defaults for new threads (the Manage window's settings). */
+      readonly readDefaults?: () => { readonly codeModeEnabled: boolean; readonly mode: AcpMode }
     },
   ) {
     this.wslInterop = {
@@ -639,11 +642,21 @@ export class SessionBridgeManager {
     }
     this.profileId = options?.profileId || ACP_PROVIDER_ID
     this.runner = options?.runner ?? { type: "native" }
-    // Code Mode (OpenCode tools, including real OpenCode subagents) is on for every runner.
-    // WSL profiles reach the loopback relay through a stdio bridge (Windows PowerShell via
-    // WSL interop); if interop is unavailable the session falls back to Pure ACP with a
-    // reason (see ensureWslRelayReachable).
-    this.defaultCodeMode = true
+    // Code Mode ("OpenCode tools", including real OpenCode subagents) is on by default for
+    // every runner; the stored defaults can turn it off for new threads. WSL profiles reach
+    // the loopback relay through a stdio bridge (Windows PowerShell via WSL interop); if
+    // interop is unavailable the session falls back to Pure ACP with a reason (see
+    // ensureWslRelayReachable).
+    const readDefaults = options?.readDefaults
+    this.readDefaults = () => {
+      try {
+        const d = readDefaults?.()
+        if (d && typeof d.codeModeEnabled === "boolean" && MODE_RANK[d.mode] !== undefined) {
+          return { codeModeEnabled: d.codeModeEnabled, mode: d.mode }
+        }
+      } catch {}
+      return { codeModeEnabled: true, mode: "auto" }
+    }
     this.storageKeyPrefix = `${this.profileId}:session:`
     this.preambleStorageKeyPrefix = `${this.profileId}:preamble:`
     this.cooldownStorageKey = `${this.profileId}:cooldown`
@@ -798,7 +811,7 @@ export class SessionBridgeManager {
   /** Switches a session to Pure ACP after a failed relay check, keeping the reason visible. */
   private applyCodeModeFallback(s: BridgeSession, reason: string): void {
     s.codeModeEnabled = false
-    s.codeModeFallbackReason = `Code Mode is off for this session: ${redactSecrets(reason)}.`
+    s.codeModeFallbackReason = `OpenCode tools are off for this session: ${redactSecrets(reason)}.`
     if (s.contextSnapshot) {
       s.contextSnapshot = { ...s.contextSnapshot, ...relayedTools(s.contextSnapshot.tools, false, this.profileId) }
     }
@@ -1023,11 +1036,15 @@ export class SessionBridgeManager {
   private getOrCreateSession(sessionID: string): BridgeSession {
     let s = this.sessions.get(sessionID)
     if (!s) {
+      // A new thread takes the stored defaults; one-off generation sessions set their own.
+      const defaults = isEphemeralSession(sessionID)
+        ? { codeModeEnabled: false, mode: "plan" as AcpMode }
+        : this.readDefaults()
       s = {
         sessionID,
         cwd: this.defaultCwd,
-        mode: "auto",
-        codeModeEnabled: this.defaultCodeMode,
+        mode: defaults.mode,
+        codeModeEnabled: defaults.codeModeEnabled,
         lastError: null,
         startGeneration: 0,
       }
@@ -1247,10 +1264,12 @@ export class SessionBridgeManager {
 
   getState(sessionID: string): SessionPublicState {
     const s = this.sessions.get(sessionID)
+    // A thread with no state yet shows what it will start with: the stored defaults.
+    const fresh = s ? undefined : this.readDefaults()
     return {
       sessionID,
-      mode: s?.mode ?? "auto",
-      codeModeEnabled: s?.codeModeEnabled ?? true,
+      mode: s?.mode ?? fresh!.mode,
+      codeModeEnabled: s?.codeModeEnabled ?? fresh!.codeModeEnabled,
       starting: Boolean(s?.startLock),
       acpSessionId: s?.acpSessionId ?? null,
       connected: Boolean(s?.proc && !s.proc.isClosed && s.acpSessionId),

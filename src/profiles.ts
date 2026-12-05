@@ -31,9 +31,69 @@ export interface AcpProfileConfig {
   readonly removable: boolean
 }
 
+export type AcpDefaultMode = "auto" | "accept-edits" | "default" | "plan"
+
+/**
+ * Settings for new chats, one set per plugin (all profiles). They apply only to a thread with
+ * no per-thread state yet; existing threads keep their own settings.
+ */
+export interface AcpDefaults {
+  /** "OpenCode tools": relay OpenCode's own tools (subagents, question, execute, MCP) to agy. */
+  readonly codeModeEnabled: boolean
+  /** Approval mode. */
+  readonly mode: AcpDefaultMode
+  /** When on, a pick in the popover becomes the default for the next new chat. */
+  readonly rememberLast: boolean
+}
+
+export const BUILTIN_ACP_DEFAULTS: AcpDefaults = Object.freeze({
+  codeModeEnabled: true,
+  mode: "auto",
+  rememberLast: false,
+})
+
+const ACP_DEFAULT_MODES: ReadonlySet<string> = new Set(["auto", "accept-edits", "default", "plan"])
+
+export function isAcpDefaultMode(value: unknown): value is AcpDefaultMode {
+  return typeof value === "string" && ACP_DEFAULT_MODES.has(value)
+}
+
+/** Lenient read: each invalid or missing field falls back to its built-in value. */
+export function normalizeAcpDefaults(raw: unknown): AcpDefaults {
+  const r = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {}
+  return {
+    codeModeEnabled:
+      typeof r.codeModeEnabled === "boolean" ? r.codeModeEnabled : BUILTIN_ACP_DEFAULTS.codeModeEnabled,
+    mode: isAcpDefaultMode(r.mode) ? r.mode : BUILTIN_ACP_DEFAULTS.mode,
+    rememberLast: typeof r.rememberLast === "boolean" ? r.rememberLast : BUILTIN_ACP_DEFAULTS.rememberLast,
+  }
+}
+
+/** Strict check of a change request: only known keys, each with a valid value. */
+export function validateAcpDefaultsPatch(patch: unknown): Partial<AcpDefaults> {
+  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+    throw new Error("Defaults must be an object.")
+  }
+  const out: { codeModeEnabled?: boolean; mode?: AcpDefaultMode; rememberLast?: boolean } = {}
+  for (const [key, value] of Object.entries(patch as Record<string, unknown>)) {
+    if (value === undefined) continue
+    if (key === "codeModeEnabled" || key === "rememberLast") {
+      if (typeof value !== "boolean") throw new Error(`Default "${key}" must be true or false.`)
+      out[key] = value
+    } else if (key === "mode") {
+      if (!isAcpDefaultMode(value)) throw new Error(`Default approval mode must be auto, accept-edits, default or plan.`)
+      out.mode = value
+    } else {
+      throw new Error(`Unknown default "${key}".`)
+    }
+  }
+  return out
+}
+
 export interface AcpProfilesFile {
   readonly version: 1
   readonly profiles: readonly AcpStoredProfile[]
+  readonly defaults?: AcpDefaults
 }
 
 const SLUG_RE = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/
@@ -137,7 +197,7 @@ function normalizeRunner(raw: unknown): AcpRunnerConfig | null {
 export function readProfilesRegistry(registryPath: string): AcpProfilesFile {
   try {
     const raw = fs.readFileSync(registryPath, "utf8")
-    const parsed = JSON.parse(raw) as { readonly profiles?: unknown }
+    const parsed = JSON.parse(raw) as { readonly profiles?: unknown; readonly defaults?: unknown }
     const list = Array.isArray(parsed?.profiles) ? parsed.profiles : []
     const profiles: AcpStoredProfile[] = []
     const seen = new Set<string>([ACP_PROVIDER_ID])
@@ -156,10 +216,68 @@ export function readProfilesRegistry(registryPath: string): AcpProfilesFile {
         createdAt: typeof obj.createdAt === "string" ? obj.createdAt : undefined,
       })
     }
-    return { version: 1, profiles }
+    const hasDefaults = parsed?.defaults !== undefined && parsed?.defaults !== null
+    return hasDefaults
+      ? { version: 1, profiles, defaults: normalizeAcpDefaults(parsed.defaults) }
+      : { version: 1, profiles }
   } catch {
     return { version: 1, profiles: [] }
   }
+}
+
+/** The stored defaults for new chats; the built-in ones when the file or the object is missing. */
+export function readAcpDefaults(registryPath: string): AcpDefaults {
+  return readProfilesRegistry(registryPath).defaults ?? BUILTIN_ACP_DEFAULTS
+}
+
+/**
+ * Validates and merges `patch` into the stored defaults and writes them with the registry's safe
+ * write. Everything else in the file is kept as it is. A registry that exists but can't be read
+ * or parsed is never overwritten (the profiles in it would be lost): that throws instead.
+ */
+export function updateAcpDefaults(registryPath: string, patch: unknown): AcpDefaults {
+  const changes = validateAcpDefaultsPatch(patch)
+  let text: string | undefined
+  try {
+    text = fs.readFileSync(registryPath, "utf8")
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err
+  }
+  let file: Record<string, unknown> = { version: 1, profiles: [] }
+  if (text !== undefined) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(text)
+    } catch {
+      throw new Error(`The profiles file ${registryPath} is not valid JSON; settings were not saved.`)
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`The profiles file ${registryPath} is not a JSON object; settings were not saved.`)
+    }
+    file = parsed as Record<string, unknown>
+  }
+  const next: AcpDefaults = { ...normalizeAcpDefaults(file.defaults), ...changes }
+  writePrivateJsonFile(registryPath, { ...file, defaults: next })
+  return next
+}
+
+/**
+ * Records a pick made in the popover as the new default when "Remember my last choice" is on.
+ * Returns the defaults now stored.
+ */
+export function rememberAcpChoice(
+  registryPath: string,
+  choice: { readonly codeModeEnabled?: boolean; readonly mode?: AcpDefaultMode },
+): AcpDefaults {
+  const current = readAcpDefaults(registryPath)
+  if (!current.rememberLast) return current
+  const patch: { codeModeEnabled?: boolean; mode?: AcpDefaultMode } = {}
+  if (choice.codeModeEnabled !== undefined && choice.codeModeEnabled !== current.codeModeEnabled) {
+    patch.codeModeEnabled = choice.codeModeEnabled
+  }
+  if (choice.mode !== undefined && choice.mode !== current.mode) patch.mode = choice.mode
+  if (Object.keys(patch).length === 0) return current
+  return updateAcpDefaults(registryPath, patch)
 }
 
 /**
@@ -167,6 +285,10 @@ export function readProfilesRegistry(registryPath: string): AcpProfilesFile {
  * mode 0600 (directory 0700 when created, POSIX), then rename over the target.
  */
 export function writeProfilesRegistry(registryPath: string, data: AcpProfilesFile): void {
+  writePrivateJsonFile(registryPath, data)
+}
+
+function writePrivateJsonFile(registryPath: string, data: unknown): void {
   const dir = path.dirname(registryPath)
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
   const tmpPath = `${registryPath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`
@@ -287,6 +409,7 @@ export function addWslProfileToRegistry(
   writeProfilesRegistry(registryPath, {
     version: 1,
     profiles: [...reg.profiles, profile],
+    ...(reg.defaults ? { defaults: reg.defaults } : {}),
   })
   return profile
 }
@@ -299,7 +422,7 @@ export function removeProfileFromRegistry(registryPath: string, profileId: strin
   const reg = readProfilesRegistry(registryPath)
   const next = reg.profiles.filter((p) => p.id !== id)
   if (next.length === reg.profiles.length) return false
-  writeProfilesRegistry(registryPath, { version: 1, profiles: next })
+  writeProfilesRegistry(registryPath, { version: 1, profiles: next, ...(reg.defaults ? { defaults: reg.defaults } : {}) })
   return true
 }
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Settings** in Manage Antigravity Profiles: defaults for new chats (OpenCode tools, default on; approval mode, default Auto) and "Remember my last choice" (default off), one set for all profiles, stored as `defaults` in `antigravity-acp-profiles.json`. Only new chats use them; existing chats keep their own settings. New `getDefaults` / `setDefaults` RPCs with validated input.
+
+### Changed
+- "Code Mode / Pure ACP" is now called **OpenCode tools** in the UI: one switch in the popover ("Subagents, questions, MCP"), with the relayed tool count.
+
 ## 0.2.0 (2026-12-05)
 
 ### Added
