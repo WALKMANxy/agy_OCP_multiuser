@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { createAgyUsageFetcher, parseAgyUsageOutput } from "../src/usage.js"
+import { createAgyUsageFetcher, createUsagePushFilter, parseAgyUsageOutput } from "../src/usage.js"
 
 const REAL_AGY_USAGE_JSON = JSON.stringify({
   conversation_id: "",
@@ -122,12 +122,14 @@ describe("createAgyUsageFetcher", () => {
     expect(calls).toBe(3)
   })
 
-  test("does not cache non-zero exit errors", async () => {
+  test("does not cache errors as success; backs off unforced retries", async () => {
     let calls = 0
+    let clock = 10_000
     const getUsage = createAgyUsageFetcher({
+      now: () => clock,
       runner: async () => {
         calls += 1
-        if (calls === 1) return { stdout: "", stderr: "agy failed", code: 1 }
+        if (calls <= 2) return { stdout: "", stderr: "agy failed", code: 1 }
         return { stdout: REAL_AGY_USAGE_JSON, stderr: "", code: 0 }
       },
     })
@@ -136,9 +138,32 @@ describe("createAgyUsageFetcher", () => {
     expect(errRes.error).toBe("agy failed")
     expect(errRes.groups).toHaveLength(0)
 
-    const okRes = await getUsage(false)
+    // Within the first minute an unforced refresh (busy -> idle) does not respawn agy.
+    clock += 30_000
+    expect((await getUsage(false)).error).toBe("agy failed")
+    expect(calls).toBe(1)
+
+    // After it, one retry; it fails again and the wait doubles.
+    clock += 31_000
+    expect((await getUsage(false)).error).toBe("agy failed")
+    expect(calls).toBe(2)
+    clock += 90_000
+    await getUsage(false)
+    expect(calls).toBe(2)
+
+    // An explicit refresh always runs, and success clears the backoff.
+    const okRes = await getUsage(true)
     expect(okRes.error).toBeNull()
     expect(okRes.groups).toHaveLength(2)
-    expect(calls).toBe(2)
+    expect(calls).toBe(3)
   })
+})
+
+test("quota pushes skip errors and unchanged snapshots", () => {
+  const shouldPush = createUsagePushFilter()
+  const snap = (used: number) => ({ fetchedAt: used, groups: [{ name: "g", description: "", buckets: [{ used } as any] }], error: null })
+  expect(shouldPush(snap(1))).toBe(true)
+  expect(shouldPush(snap(1))).toBe(false)
+  expect(shouldPush({ fetchedAt: 2, groups: [], error: "boom" })).toBe(false)
+  expect(shouldPush(snap(2))).toBe(true)
 })

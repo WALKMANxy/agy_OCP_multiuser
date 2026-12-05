@@ -5,6 +5,9 @@ import { redactSecrets } from "./redact.js"
 import type { AcpQuotaBucket, AcpQuotaGroup, AcpUsageSummary } from "./rpc.js"
 
 const USAGE_CACHE_TTL_MS = 60_000
+/** After a failed `agy /usage`, unforced refreshes wait 1 min, doubling up to 15 min. */
+const USAGE_ERROR_BACKOFF_MS = 60_000
+const USAGE_ERROR_BACKOFF_MAX_MS = 15 * 60_000
 const USAGE_TIMEOUT_MS = 15_000
 
 const WINDOW_ORDER: Record<string, number> = {
@@ -145,30 +148,41 @@ export function createAgyUsageFetcher(options?: {
 
   let cached: AcpUsageSummary | null = null
   let inFlight: Promise<AcpUsageSummary> | null = null
+  // Failed fetches: unforced callers (the busy -> idle refresh, GUI mounts) get the last
+  // failure back instead of spawning agy again until the backoff ends.
+  let failure: { summary: AcpUsageSummary; until: number; count: number } | null = null
 
   return async function getUsage(force = false): Promise<AcpUsageSummary> {
     if (!force && cached && !cached.error && now() - cached.fetchedAt < ttlMs) {
       return cached
     }
+    if (!force && failure && now() < failure.until) {
+      return failure.summary
+    }
     if (inFlight) {
       return inFlight
     }
 
+    const fail = (error: string): AcpUsageSummary => {
+      const summary = { fetchedAt: now(), groups: [], error }
+      const count = (failure?.count ?? 0) + 1
+      const backoff = Math.min(USAGE_ERROR_BACKOFF_MS * 2 ** (count - 1), USAGE_ERROR_BACKOFF_MAX_MS)
+      failure = { summary, until: now() + backoff, count }
+      return summary
+    }
     const p = (async (): Promise<AcpUsageSummary> => {
       try {
         const { stdout, stderr, code } = await runner(cwd)
         if (code !== 0) {
-          const msg = redactSecrets(stderr.trim() || stdout.trim() || `agy /usage exited with code ${code}`)
-          return { fetchedAt: now(), groups: [], error: msg }
+          return fail(redactSecrets(stderr.trim() || stdout.trim() || `agy /usage exited with code ${code}`))
         }
         const summary = parseAgyUsageOutput(stdout, now())
-        if (!summary.error) {
-          cached = summary
-        }
+        if (summary.error) return fail(summary.error)
+        cached = summary
+        failure = null
         return summary
       } catch (err) {
-        const msg = redactSecrets(err instanceof Error ? err.message : String(err))
-        return { fetchedAt: now(), groups: [], error: msg }
+        return fail(redactSecrets(err instanceof Error ? err.message : String(err)))
       } finally {
         inFlight = null
       }
@@ -176,5 +190,20 @@ export function createAgyUsageFetcher(options?: {
 
     inFlight = p
     return p
+  }
+}
+
+/**
+ * True when a quota snapshot should be pushed: not an error, and its numbers differ from
+ * the last one pushed (a cached snapshot returned again is not news).
+ */
+export function createUsagePushFilter(): (usage: AcpUsageSummary) => boolean {
+  let last: string | undefined
+  return (usage) => {
+    if (usage.error) return false
+    const sig = JSON.stringify(usage.groups)
+    if (sig === last) return false
+    last = sig
+    return true
   }
 }

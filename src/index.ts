@@ -24,7 +24,7 @@ import {
 } from "./profiles.js"
 import { AcpRpc, type AcpProfileInfo, type AcpUsageSummary } from "./rpc.js"
 import { SessionBridgeManager } from "./session-bridge.js"
-import { createAgyUsageFetcher } from "./usage.js"
+import { createAgyUsageFetcher, createUsagePushFilter } from "./usage.js"
 
 const PACKAGE_ID = "aisdk:antigravity-acp"
 
@@ -126,6 +126,7 @@ export default Plugin.define({
         // After each finished turn (busy -> idle), refresh quota through the 60s cache and push
         // it to the GUI, so the pill's circle follows usage without polling.
         const lastBusy = new Map<string, boolean>()
+        const shouldPush = createUsagePushFilter()
         const onStateChanged = (sessionID: string) => {
           let busy = false
           try {
@@ -137,7 +138,7 @@ export default Plugin.define({
           if (!wasBusy || busy) return
           void getUsage(false)
             .then((usage) => {
-              if (!usage.error) emitUsageChanged?.(profile.id, usage)
+              if (shouldPush(usage)) emitUsageChanged?.(profile.id, usage)
             })
             .catch(() => {})
         }
