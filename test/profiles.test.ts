@@ -29,7 +29,7 @@ describe("multi-profile registry and WSL2 runner", () => {
 
   test("windowsPathToWslPath converts drive and UNC WSL paths", () => {
     expect(windowsPathToWslPath("D:\\coding\\project")).toBe("/mnt/d/coding/project")
-    expect(windowsPathToWslPath("C:/Users/artor/Documents")).toBe("/mnt/c/Users/artor/Documents")
+    expect(windowsPathToWslPath("C:/Users/alice/Documents")).toBe("/mnt/c/Users/alice/Documents")
     expect(windowsPathToWslPath("\\\\wsl$\\Ubuntu\\home\\user\\repo")).toBe("/home/user/repo")
     expect(windowsPathToWslPath("\\\\wsl.localhost\\Ubuntu\\tmp")).toBe("/tmp")
     expect(windowsPathToWslPath("/home/user/repo")).toBe("/home/user/repo")

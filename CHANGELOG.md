@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-05)
 
 ### Added
 - **Settings** in Manage Antigravity Profiles: defaults for new chats (OpenCode tools, default on; approval mode, default Auto) and "Remember my last choice" (default off), one set for all profiles, stored as `defaults` in `antigravity-acp-profiles.json`. Only new chats use them; existing chats keep their own settings. New `getDefaults` / `setDefaults` RPCs with validated input.
