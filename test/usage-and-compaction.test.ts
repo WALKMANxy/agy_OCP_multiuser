@@ -96,7 +96,7 @@ describe("turn usage", () => {
     expect(usage.raw.contextUsed).toBe(11_114)
   })
 
-  test("multi-round turn reports the summed spend; context size rides separately", async () => {
+  test("multi-round turn reports agy's context size, split in its cached:uncached ratio", async () => {
     const usage = await finishUsage(60_000, {
       inputTokens: 10_000,
       cachedReadTokens: 290_000,
@@ -105,13 +105,23 @@ describe("turn usage", () => {
       thoughtTokens: 1_000,
       totalTokens: 309_000,
     })
-    expect(usage.inputTokens.total).toBe(305_000)
-    expect(usage.inputTokens.noCache).toBe(10_000)
-    expect(usage.inputTokens.cacheRead).toBe(290_000)
-    expect(usage.inputTokens.cacheWrite).toBe(5_000)
+    // The summed 305k input would read as a context five times too large: OpenCode gets
+    // the 60k context, scaled from agy's counters (integers summing to it).
+    const { total, noCache, cacheRead, cacheWrite } = usage.inputTokens
+    expect(total).toBe(60_000)
+    expect(cacheRead).toBe(57_049)
+    expect(cacheWrite).toBe(983)
+    expect(noCache).toBe(1_968)
+    expect(noCache + cacheRead + cacheWrite).toBe(60_000)
     expect(usage.outputTokens.total).toBe(4_000)
     expect(usage.outputTokens.text).toBe(3_000)
-    expect(usage.raw.contextUsed).toBe(60_000)
+    // The raw per-turn counters stay for reference.
+    expect(usage.raw).toMatchObject({
+      inputTokens: 10_000,
+      cachedReadTokens: 290_000,
+      cachedWriteTokens: 5_000,
+      contextUsed: 60_000,
+    })
   })
 
   test("a payload whose total only adds up with cache inside input is read that way", async () => {

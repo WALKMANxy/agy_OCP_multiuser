@@ -411,6 +411,19 @@ function buildUsage(
     total = contextUsed
     noCache = contextUsed
   }
+  // OpenCode reads inputTokens.total as the context size (context % and its compaction
+  // trigger); the subscription is not billed through it. A multi-round turn's counters sum
+  // every model call, so when they exceed agy's reported context, the context size is
+  // reported instead, split in agy's cached:uncached ratio. The raw counters stay in `raw`.
+  let outCacheRead = cacheRead
+  let outCacheWrite = cacheWrite
+  if (total !== undefined && contextUsed !== undefined && total > contextUsed) {
+    const scale = contextUsed / total
+    outCacheRead = cacheRead === undefined ? undefined : Math.floor(cacheRead * scale)
+    outCacheWrite = cacheWrite === undefined ? undefined : Math.floor(cacheWrite * scale)
+    total = contextUsed
+    noCache = contextUsed - (outCacheRead ?? 0) - (outCacheWrite ?? 0)
+  }
   const text =
     rawOutput !== undefined ? Math.max(0, rawOutput - (reasoning ?? 0)) : undefined
   const rawJson: Record<string, number> = {}
@@ -420,7 +433,7 @@ function buildUsage(
   // agy's usage_update `used` is the context size, not spend: kept beside the counters.
   if (contextUsed !== undefined) rawJson.contextUsed = contextUsed
   return {
-    inputTokens: { total, noCache, cacheRead, cacheWrite },
+    inputTokens: { total, noCache, cacheRead: outCacheRead, cacheWrite: outCacheWrite },
     outputTokens: { total: rawOutput, text, reasoning },
     ...(Object.keys(rawJson).length ? { raw: rawJson } : {}),
   }
