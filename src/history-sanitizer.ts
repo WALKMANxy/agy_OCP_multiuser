@@ -2,6 +2,7 @@ import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
 } from "@ai-sdk/provider"
+import { createHash } from "node:crypto"
 import type { AcpContentBlock } from "./acp-client.js"
 
 /** Provider ID of the built-in (native) Antigravity profile. */
@@ -14,6 +15,54 @@ export const ACP_PROVIDER_ID = "antigravity-acp"
  */
 function hasProviderKey(holder: any, providerId: string): boolean {
   return !!holder && typeof holder === "object" && providerId in holder
+}
+
+/**
+ * Replies this process streamed for a profile, per OpenCode session. OpenCode drops a
+ * message's provider metadata once the selected model id changes, so after a same-profile
+ * model switch (e.g. Hydrogen -> Neon) the earlier replies arrive unmarked. They are still
+ * this profile's own turns: agy's session holds them, so they must not trigger a handoff.
+ */
+const ownReplies = new Map<string, Set<string>>()
+const OWN_REPLY_LIMIT = 2_000
+
+function textFingerprint(text: string): string | undefined {
+  const flat = text.replace(/\s+/g, "")
+  return flat ? `t:${createHash("sha1").update(flat).digest("base64")}` : undefined
+}
+
+export function recordOwnReply(providerId: string, sessionID: string, text: string, toolCallIds: readonly string[]): void {
+  const key = `${providerId}\0${sessionID}`
+  let set = ownReplies.get(key)
+  if (!set) ownReplies.set(key, (set = new Set()))
+  const add = (fp: string | undefined) => {
+    if (!fp) return
+    set!.delete(fp)
+    set!.add(fp)
+  }
+  add(textFingerprint(text))
+  for (const id of toolCallIds) add(`c:${id}`)
+  for (const fp of set) {
+    if (set.size <= OWN_REPLY_LIMIT) break
+    set.delete(fp)
+  }
+}
+
+export function forgetOwnReplies(providerId: string, sessionID: string): void {
+  ownReplies.delete(`${providerId}\0${sessionID}`)
+}
+
+function isRecordedOwnReply(msg: any, providerId: string, sessionID: string | undefined): boolean {
+  if (sessionID === undefined || msg?.role !== "assistant" || !Array.isArray(msg.content)) return false
+  const set = ownReplies.get(`${providerId}\0${sessionID}`)
+  if (!set) return false
+  let text = ""
+  for (const part of msg.content) {
+    if (part?.type === "text" && typeof part.text === "string") text += part.text
+    else if (part?.type === "tool-call" && typeof part.toolCallId === "string" && set.has(`c:${part.toolCallId}`)) return true
+  }
+  const fp = textFingerprint(text)
+  return fp !== undefined && set.has(fp)
 }
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
@@ -285,8 +334,13 @@ function formatToolResultOutput(output: LanguageModelV3ToolResultOutput): {
   }
 }
 
-function hasAcpMarker(msg: LanguageModelV3Prompt[number], providerId: string = ACP_PROVIDER_ID): boolean {
+function hasAcpMarker(
+  msg: LanguageModelV3Prompt[number],
+  providerId: string = ACP_PROVIDER_ID,
+  sessionID?: string,
+): boolean {
   if (msg.role !== "assistant") return false
+  if (isRecordedOwnReply(msg, providerId, sessionID)) return true
   if (hasProviderKey((msg as any).providerOptions, providerId)) return true
   if (hasProviderKey((msg as any).providerMetadata, providerId)) return true
   return (msg.content as any[]).some((part) => {
@@ -625,6 +679,7 @@ export function isLocalStatusMessage(msg: LanguageModelV3Prompt[number]): boolea
 export function hasUnseenNonAcpAssistantHistory(
   prompt: LanguageModelV3Prompt,
   providerId: string = ACP_PROVIDER_ID,
+  sessionID?: string,
 ): boolean {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) return false
@@ -632,7 +687,7 @@ export function hasUnseenNonAcpAssistantHistory(
   for (let i = nonSystem.length - 1; i >= 0; i--) {
     const msg = nonSystem[i] as any
     if (isLocalStatusMessage(msg)) continue
-    if (hasAcpMarker(nonSystem[i], providerId)) {
+    if (hasAcpMarker(nonSystem[i], providerId, sessionID)) {
       lastAcpIdx = i
       break
     }
@@ -642,7 +697,7 @@ export function hasUnseenNonAcpAssistantHistory(
     if (isLocalStatusMessage(msg as any)) continue
     if (msg.role !== "assistant" || !Array.isArray(msg.content)) continue
     if (msg.content.length === 0) continue
-    if (!hasAcpMarker(msg, providerId)) return true
+    if (!hasAcpMarker(msg, providerId, sessionID)) return true
   }
   return false
 }
@@ -694,8 +749,8 @@ export function stripCheckpointAnnotations(text: string): string {
  * travels with this request's prompt into doStream, which hands off for it (the decision
  * is per request, never shared across requests). Returns the annotated checkpoint's ID.
  */
-export function annotateForeignCheckpoint(messages: any[], providerId: string): string | undefined {
-  const id = findUnansweredForeignCheckpoint(messages, providerId)
+export function annotateForeignCheckpoint(messages: any[], providerId: string, sessionID?: string): string | undefined {
+  const id = findUnansweredForeignCheckpoint(messages, providerId, sessionID)
   if (!id) return undefined
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
@@ -713,12 +768,12 @@ export function annotateForeignCheckpoint(messages: any[], providerId: string): 
  * True when the most recent conversation message (ignoring local status replies) is an
  * answer from this profile, i.e. no user turn is waiting that agy has not received yet.
  */
-export function lastTurnIsOwnReply(messages: readonly any[], providerId: string): boolean {
+export function lastTurnIsOwnReply(messages: readonly any[], providerId: string, sessionID?: string): boolean {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isLocalStatusMessage(msg)) continue
-    return msg.role === "assistant" && hasAcpMarker(msg, providerId)
+    return msg.role === "assistant" && hasAcpMarker(msg, providerId, sessionID)
   }
   return false
 }
@@ -742,7 +797,11 @@ export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): 
  * latest checkpoint when another model or profile produced it and this profile has not
  * answered since (no assistant turn marked with `providerId` after it), else undefined.
  */
-export function findUnansweredForeignCheckpoint(messages: readonly any[], providerId: string): string | undefined {
+export function findUnansweredForeignCheckpoint(
+  messages: readonly any[],
+  providerId: string,
+  sessionID?: string,
+): string | undefined {
   let idx = -1
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
@@ -757,7 +816,7 @@ export function findUnansweredForeignCheckpoint(messages: readonly any[], provid
   for (let i = idx + 1; i < messages.length; i++) {
     // A local status reply (cooldown, missing CLI) is not an answer from agy.
     if (isLocalStatusMessage(messages[i])) continue
-    if (hasAcpMarker(messages[i], providerId)) return undefined
+    if (hasAcpMarker(messages[i], providerId, sessionID)) return undefined
   }
   return String(checkpoint?.id ?? `checkpoint-${plainMessageText(checkpoint).length}`)
 }

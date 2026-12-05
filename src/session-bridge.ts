@@ -34,7 +34,9 @@ import {
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
+  forgetOwnReplies,
   hasUnseenNonAcpAssistantHistory,
+  recordOwnReply,
   isSyntheticRestartAfterError,
   buildCompactionSummary,
   deriveTitleFromPrompt,
@@ -207,6 +209,10 @@ interface ActiveTurn {
   abortedOnApiError?: boolean
   promptResult?: AcpPromptResult
   promptError?: Error
+  /** OpenCode session whose replies this turn streams (recorded as the profile's own). */
+  ownSessionID?: string
+  ownText?: string
+  ownCallIds?: string[]
 }
 
 interface BridgeSession {
@@ -1353,6 +1359,7 @@ export class SessionBridgeManager {
 
   async deleteSession(sessionID: string): Promise<void> {
     this.handledCheckpoints.delete(sessionID)
+    forgetOwnReplies(this.profileId, sessionID)
     try {
       await this.resetSession(sessionID)
     } finally {
@@ -2508,6 +2515,15 @@ export class SessionBridgeManager {
   }
 
   private emitPart(turn: ActiveTurn, part: LanguageModelV3StreamPart): void {
+    if (turn.ownSessionID !== undefined) {
+      if (part.type === "text-delta") turn.ownText = (turn.ownText ?? "") + part.delta
+      else if (part.type === "tool-call") (turn.ownCallIds ??= []).push(part.toolCallId)
+      else if (part.type === "finish") {
+        recordOwnReply(this.profileId, turn.ownSessionID, turn.ownText ?? "", turn.ownCallIds ?? [])
+        turn.ownText = undefined
+        turn.ownCallIds = undefined
+      }
+    }
     if (turn.controller) {
       try {
         turn.controller.enqueue(part)
@@ -3305,7 +3321,7 @@ export class SessionBridgeManager {
         // plain-text-only handoff (no tool/reasoning replay).
         const handoffCheckpoint = bridge.checkpointNeedingHandoff(sessionID, options.prompt)
         const needsHandoff =
-          handoffCheckpoint !== undefined || hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId)
+          handoffCheckpoint !== undefined || hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId, sessionID)
         const lockFailure = (err: ConversationLockError) => {
           const text = err.busy ? BUSY_TEXT : LOCK_UNAVAILABLE_TEXT
           s.lastError = text
@@ -3457,6 +3473,7 @@ export class SessionBridgeManager {
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
+          ownSessionID: sessionID,
         }
         s.lastContextUsed = undefined
         s.activeTurn = turn
