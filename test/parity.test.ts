@@ -204,7 +204,10 @@ describe("Code Mode toggle keeps the agy conversation", () => {
     await bridge.setCodeMode(sid, false)
     // The old configuration's token is dead before agy is reconfigured.
     expect((bridge as any).mcpRelay.tokens.get(sid)).toBeUndefined()
-    expect(bridge.getState(sid).acpSessionId).toBe("acp-1")
+    // Detached at once (closed, process kept); the stored id stays for the resume.
+    expect(bridge.getState(sid).acpSessionId).toBeNull()
+    expect(agy.calls.filter((c) => c.method === "closeSession").map((c) => c.args[0])).toEqual(["acp-1"])
+    expect(agy.count("dispose")).toBe(0)
 
     await turn(bridge, "gemini-4-neon", sid, [user("remember plum"), ownAssistant("reply 1"), user("word?")])
     const resumes = agy.calls.filter((c) => c.method === "resumeSession")
@@ -276,10 +279,11 @@ test("a start that sees Code Mode toggled away and back retries with a live toke
   const s = (bridge as any).getOrCreateSession(sid)
   const start = (bridge as any).ensureAcpSession(s)
   await new Promise((r) => setTimeout(r, 20))
-  await bridge.setCodeMode(sid, false)
-  await bridge.setCodeMode(sid, true)
+  // Both toggles land while the start is parked (each detach waits for that start).
+  const toggles = [bridge.setCodeMode(sid, false), bridge.setCodeMode(sid, true)]
   release()
   await start
+  await Promise.all(toggles)
   expect(spawned).toBe(2)
   const servers = agy.calls.filter((c) => c.method === "newSession").at(-1)!.args[0].mcpServers
   const auth = servers[0].headers.find((h: any) => h.name === "Authorization").value
@@ -430,4 +434,219 @@ describe("tool fingerprints", () => {
     expect(after.tools.bash.description).toBe("b")
     await bridge.disposeAll()
   })
+})
+
+describe("attachment lease", () => {
+  const tools = { mytool: { description: "r", input: { type: "object" } } }
+  const listWith = async (bridge: any, sid: string, token: string) =>
+    (
+      await fetch(bridge.mcpRelay.urlForSession(sid), {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      })
+    ).status
+
+  test("an idle off->on toggle reattaches with a new token; the old one stays rejected", async () => {
+    const agy = makeFakeAgy()
+    const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: agy.createProc,
+    })
+    const sid = "ses-offon"
+    bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools })
+    await turn(bridge, "gemini-4-neon", sid, [user("one")])
+    const oldToken = (bridge as any).mcpRelay.tokens.get(sid)
+    expect(await listWith(bridge, sid, oldToken)).toBe(200)
+    await bridge.setCodeMode(sid, false)
+    await bridge.setCodeMode(sid, true)
+    expect(await listWith(bridge, sid, oldToken)).toBe(401)
+    await turn(bridge, "gemini-4-neon", sid, [user("one"), ownAssistant("reply 1"), user("two")])
+    const resume = agy.calls.filter((c) => c.method === "resumeSession").at(-1)!.args[0]
+    expect(resume.sessionId).toBe("acp-1")
+    const bearer = resume.mcpServers[0].headers[0].value
+    expect(bearer).not.toBe(`Bearer ${oldToken}`)
+    expect(await listWith(bridge, sid, bearer.slice(7))).toBe(200)
+    expect(await listWith(bridge, sid, oldToken)).toBe(401)
+    // The prompt went to the reattached session, after that resume.
+    const order = agy.calls.map((c) => c.method)
+    expect(order.lastIndexOf("prompt")).toBeGreaterThan(order.lastIndexOf("resumeSession"))
+    await bridge.disposeAll()
+  })
+
+  for (const rpc of ["setModel", "setMode"] as const) {
+    test(`a toggle while ${rpc} is pending never prompts the old attachment`, async () => {
+      const agy = makeFakeAgy()
+      let armed = false
+      let releaseRpc: (() => void) | undefined
+      let reached!: () => void
+      const reachedP = new Promise<void>((r) => (reached = r))
+      const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, {
+        discoverModels: async () => [],
+        createProc: (o: any) => {
+          const proc = agy.createProc(o)
+          const orig = proc[rpc]
+          proc[rpc] = async (...args: any[]) => {
+            if (armed) {
+              armed = false
+              reached()
+              await new Promise<void>((r) => (releaseRpc = r))
+            }
+            return orig(...args)
+          }
+          return proc
+        },
+      })
+      const sid = `ses-lease-${rpc}`
+      bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools })
+      await turn(bridge, "gemini-4-neon", sid, [user("one")])
+      const s = (bridge as any).sessions.get(sid)
+      if (rpc === "setModel") s.lastModelId = undefined
+      else s.lastModeApplied = undefined
+      armed = true
+      const pending = turn(bridge, "gemini-4-neon", sid, [user("one"), ownAssistant("reply 1"), user("two")]).catch(
+        () => undefined,
+      )
+      await reachedP
+      await bridge.setCodeMode(sid, false)
+      const toggledAt = agy.calls.length
+      releaseRpc!()
+      await pending
+      for (let i = toggledAt; i < agy.calls.length; i++) {
+        if (agy.calls[i].method !== "prompt") continue
+        const attach = agy.calls
+          .slice(0, i)
+          .reverse()
+          .find((c) => c.method === "resumeSession" || c.method === "newSession")
+        expect(attach!.args[0].mcpServers).toEqual([])
+      }
+      // The old attachment got exactly one prompt: the first turn's.
+      expect(agy.calls.slice(0, toggledAt).filter((c) => c.method === "prompt")).toHaveLength(1)
+      await bridge.disposeAll()
+    })
+  }
+})
+
+describe("fresh replacement keeps its handoff pending", () => {
+  const prior = [user("remember plum"), ownAssistant("reply 1"), user("word?")]
+
+  test("a resume answering with another id is a fresh session and hands off", async () => {
+    const agy = makeFakeAgy()
+    const { ctx, store } = makeMockCtx({ "antigravity-acp:session:ses-wrongid": "acp-stored" })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: (o: any) => {
+        const proc = agy.createProc(o)
+        proc.resumeSession = async () => ({ sessionId: "acp-other" })
+        return proc
+      },
+    })
+    await bridge.setCodeMode("ses-wrongid", false)
+    await turn(bridge, "gemini-4-neon", "ses-wrongid", prior)
+    expect(agy.calls.filter((c) => c.method === "closeSession").map((c) => c.args[0])).toContain("acp-other")
+    expect(bridge.getState("ses-wrongid").acpSessionId).toBe("acp-1")
+    expect(agy.prompts[0].map((b: any) => b.text ?? "").join(" ")).toContain(TEXT_ONLY_HANDOFF_HEADER)
+    // Delivered: the replacement is now the stored conversation.
+    await new Promise((r) => setTimeout(r, 0))
+    expect(store.get("antigravity-acp:session:ses-wrongid")).toBe("acp-1")
+    await bridge.disposeAll()
+  })
+
+  test("a failed Plan apply on the replacement keeps the handoff for the retry", async () => {
+    const agy = makeFakeAgy({ resumeFails: true })
+    let refuse = true
+    const { ctx, store } = makeMockCtx({ "antigravity-acp:session:ses-plan": "acp-stored" })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: (o: any) => {
+        const proc = agy.createProc(o)
+        const setMode = proc.setMode
+        proc.setMode = async (sid: string, mode: string) => {
+          if (mode === "plan" && refuse) throw new Error("plan refused")
+          return setMode(sid, mode)
+        }
+        return proc
+      },
+    })
+    const sid = "ses-plan"
+    await bridge.setCodeMode(sid, false)
+    await bridge.setMode(sid, "plan")
+    const refused = await turn(bridge, "gemini-4-neon", sid, prior)
+    expect(refused.text).toContain("Plan (read-only)")
+    expect(agy.prompts).toHaveLength(0)
+    // The mapping still names the old conversation; the handoff is still owed.
+    expect(store.get("antigravity-acp:session:ses-plan")).toBe("acp-stored")
+    refuse = false
+    await turn(bridge, "gemini-4-neon", sid, prior)
+    expect(agy.prompts).toHaveLength(1)
+    const sent = agy.prompts[0].map((b: any) => b.text ?? "").join(" ")
+    expect(sent).toContain(TEXT_ONLY_HANDOFF_HEADER)
+    expect(sent).toContain("reply 1")
+    await bridge.disposeAll()
+  })
+})
+
+test("a tool-set change revokes the idle attachment's token and reattaches the same id", async () => {
+  const agy = makeFakeAgy()
+  const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    createProc: agy.createProc,
+  })
+  const sid = "ses-catalog"
+  const t = (d: string) => ({ mytool: { description: d, input: { type: "object" } } })
+  bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: t("a") })
+  await turn(bridge, "gemini-4-neon", sid, [user("one")])
+  const oldToken = (bridge as any).mcpRelay.tokens.get(sid)
+  bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: t("b") })
+  expect((bridge as any).mcpRelay.tokens.get(sid)).toBeUndefined()
+  await turn(bridge, "gemini-4-neon", sid, [user("one"), ownAssistant("reply 1"), user("two")])
+  const order = agy.calls.map((c) => c.method)
+  // Closed before the resume, and the new token was minted for the resume.
+  expect(order.lastIndexOf("closeSession")).toBeLessThan(order.lastIndexOf("resumeSession"))
+  const resume = agy.calls.filter((c) => c.method === "resumeSession").at(-1)!.args[0]
+  expect(resume.sessionId).toBe("acp-1")
+  expect(resume.mcpServers[0].headers[0].value).toBe(`Bearer ${(bridge as any).mcpRelay.tokens.get(sid)}`)
+  expect((bridge as any).mcpRelay.tokens.get(sid)).not.toBe(oldToken)
+  expect(agy.prompts[1].map((b: any) => b.text).join(" ")).toBe("two")
+  await bridge.disposeAll()
+})
+
+test("a reset landing during the reattach resume is not overridden", async () => {
+  const agy = makeFakeAgy()
+  let holdResume: (() => void) | undefined
+  let reached!: () => void
+  const reachedP = new Promise<void>((r) => (reached = r))
+  let armed = false
+  const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    createProc: (o: any) => {
+      const proc = agy.createProc(o)
+      const resume = proc.resumeSession
+      proc.resumeSession = async (p: any) => {
+        if (armed) {
+          armed = false
+          reached()
+          await new Promise<void>((r) => (holdResume = r))
+        }
+        return resume(p)
+      }
+      return proc
+    },
+  })
+  const sid = "ses-reset-race"
+  bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: { a: { description: "", input: {} } } })
+  await turn(bridge, "gemini-4-neon", sid, [user("one")])
+  await bridge.setCodeMode(sid, false)
+  armed = true
+  const pending = turn(bridge, "gemini-4-neon", sid, [user("one"), ownAssistant("reply 1"), user("two")]).catch(() => undefined)
+  await reachedP
+  const reset = bridge.resetSession(sid)
+  holdResume!()
+  await reset
+  await pending
+  // The reset's teardown stands: no token outlives it unless a later start minted one for a
+  // session that is actually installed.
+  const s = (bridge as any).sessions.get(sid)
+  if (!s.acpSessionId) expect((bridge as any).mcpRelay.tokens.get(sid)).toBeUndefined()
+  await bridge.disposeAll()
 })

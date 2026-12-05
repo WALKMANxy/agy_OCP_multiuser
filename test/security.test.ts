@@ -732,8 +732,9 @@ describe("pre-prompt mode window", () => {
     await bridge.disposeAll()
   })
 
-  test("a failed switch to Plan during the deferred storage write still refuses the turn", async () => {
-    let releaseSet: (() => void) | undefined
+  test("a deferred mapping write opens no window before the mode check", async () => {
+    // The replacement id is stored only when its handoff prompt is dispatched, after the
+    // mode check, so there is no awaited write between the check and the prompt.
     const { bridge, calls, hooks } = makeBridge({
       setMode: (_sid: string, mode: string) => {
         calls.setMode.push(mode)
@@ -741,16 +742,17 @@ describe("pre-prompt mode window", () => {
       },
     })
     await runTurn(bridge, "ses-store")
-    ;(bridge as any).sessions.get("ses-store").pendingFreshHandoff = true
-    hooks.beforeSet = () => new Promise<void>((r) => (releaseSet = r))
-    const turn = runTurn(bridge, "ses-store")
-    await waitFor(() => !!releaseSet)
-    hooks.beforeSet = undefined
+    const s = (bridge as any).sessions.get("ses-store")
+    s.pendingFreshHandoff = true
+    const sets: string[] = []
+    hooks.beforeSet = async (k) => void sets.push(k)
     await bridge.setMode("ses-store", "plan")
-    releaseSet!()
-    const parts = await turn
+    const parts = await runTurn(bridge, "ses-store")
     expect(calls.prompts.length).toBe(1)
     expect(textOf(parts)).toContain("Plan (read-only)")
+    // Refused: the mapping is untouched and the handoff is still pending.
+    expect(sets.filter((k) => k.includes(":session:"))).toEqual([])
+    expect(s.pendingFreshHandoff).toBe(true)
     await bridge.disposeAll()
   })
 
