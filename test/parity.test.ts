@@ -388,3 +388,30 @@ test("an idle mounted pill stops requesting warms once the process is warm", asy
   expect(gate.shouldRequest(sid, state)).toBe(true)
   await bridge.disposeAll()
 })
+
+describe("descriptor routing identity", () => {
+  const snap = (bridge: any, sid: string) => bridge.sessions.get(sid).contextSnapshot
+  const tool = (d: string) => ({ description: d, input: { type: "object" } })
+
+  test("colliding names get the same MCP names in any order", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, { discoverModels: async () => [] })
+    // "a.b" and "a:b" both sanitize to "a_b".
+    bridge.updateContextSnapshot("s1", { systemText: "", agent: "build", tools: { "a.b": tool("dot"), "a:b": tool("colon") } })
+    bridge.updateContextSnapshot("s2", { systemText: "", agent: "build", tools: { "a:b": tool("colon"), "a.b": tool("dot") } })
+    expect([...snap(bridge, "s1").mcpSafeToOriginal]).toEqual([...snap(bridge, "s2").mcpSafeToOriginal].sort())
+    expect(snap(bridge, "s1").toolSignature).toBe(snap(bridge, "s2").toolSignature)
+    await bridge.disposeAll()
+  })
+
+  test("replacing a colliding tool changes the signature even when the advertised names match", async () => {
+    const bridge = new SessionBridgeManager(makeMockCtx().ctx, "/tmp/acp-test-dir", undefined, { discoverModels: async () => [] })
+    bridge.updateContextSnapshot("s", { systemText: "", agent: "build", tools: { "a.b": tool("same") } })
+    const before = snap(bridge, "s")
+    bridge.updateContextSnapshot("s", { systemText: "", agent: "build", tools: { "a:b": tool("same") } })
+    const after = snap(bridge, "s")
+    expect(after.mcpDescriptors.map((d: any) => d.name)).toEqual(before.mcpDescriptors.map((d: any) => d.name))
+    expect(after.toolSignature).not.toBe(before.toolSignature)
+    expect(after.mcpSafeToOriginal.get("a_b")).toBe("a:b")
+    await bridge.disposeAll()
+  })
+})

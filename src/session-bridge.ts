@@ -465,17 +465,18 @@ function relayedTools(
 ): Pick<SessionContextSnapshot, "mcpDescriptors" | "mcpSafeToOriginal" | "toolSignature"> {
   if (!codeModeEnabled) return { mcpDescriptors: [], mcpSafeToOriginal: new Map(), toolSignature: "" }
   const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(tools, false, profileId)
-  // Canonical: sorted by name, schema keys sorted, so a reordered tool map is no change.
+  // Canonical: sorted by name, schema keys sorted, so a reordered tool map is no change. The
+  // advertised -> original name mapping is part of it: it decides where a call is routed.
   let toolSignature: string
   try {
     toolSignature = canonicalJson(
       [...mcpDescriptors]
         .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
-        .map((d) => [d.name, d.description, d.inputSchema ?? null]),
+        .map((d) => [d.name, mcpSafeToOriginal.get(d.name) ?? d.name, d.description, d.inputSchema ?? null]),
     )
   } catch {
     toolSignature = mcpDescriptors
-      .map((d) => `${d.name}\0${d.description}\0${typeof d.inputSchema}`)
+      .map((d) => `${d.name}\0${mcpSafeToOriginal.get(d.name)}\0${d.description}\0${typeof d.inputSchema}`)
       .sort()
       .join("\0")
   }
@@ -500,7 +501,9 @@ function buildDescriptors(
   const mcpSafeToOriginal = new Map<string, string>()
   const mcpDescriptors: McpToolDescriptor[] = []
 
-  for (const [toolName, info] of Object.entries(tools)) {
+  // Sorted, so names that sanitize alike get the same suffixes whatever the map's order.
+  const entries = Object.entries(tools).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+  for (const [toolName, info] of entries) {
     if (toolName === ACP_PROVIDER_ID || toolName === profileId) continue
     if (!includeNativeShadowed && NATIVE_SHADOWED_TOOLS.has(toolName)) continue
     const safeName = sanitizeMcpToolName(toolName, used)
