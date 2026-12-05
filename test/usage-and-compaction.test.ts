@@ -167,3 +167,20 @@ describe("agy auto-compaction threshold", () => {
     }
   })
 })
+
+describe("context-size fallback", () => {
+  test("cache-only usage with zero cache reads falls back to the context size", async () => {
+    const usage = await finishUsage(5_000, { cachedReadTokens: 0, outputTokens: 10 })
+    expect(usage.inputTokens).toEqual({ total: 5_000, noCache: 5_000, cacheRead: 0, cacheWrite: undefined })
+    expect(usage.raw).toMatchObject({ cachedReadTokens: 0, contextUsed: 5_000 })
+  })
+
+  test("cache-only usage keeps the split within the context", async () => {
+    const within = await finishUsage(5_000, { cachedReadTokens: 3_000, cachedWriteTokens: 500 })
+    expect(within.inputTokens).toEqual({ total: 5_000, noCache: 1_500, cacheRead: 3_000, cacheWrite: 500 })
+    // Summed cache reads beyond the context are bounded by it; raw keeps them.
+    const beyond = await finishUsage(5_000, { cachedReadTokens: 40_000, cachedWriteTokens: 500 })
+    expect(beyond.inputTokens).toEqual({ total: 5_000, noCache: 0, cacheRead: 5_000, cacheWrite: 0 })
+    expect(beyond.raw.cachedReadTokens).toBe(40_000)
+  })
+})

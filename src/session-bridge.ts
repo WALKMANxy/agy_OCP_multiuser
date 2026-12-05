@@ -398,10 +398,10 @@ function buildUsage(
   } else if (rawTotal !== undefined && rawOutput !== undefined) {
     total = Math.max(0, rawTotal - rawOutput)
     noCache = Math.max(0, total - cached)
-  } else if (contextUsed !== undefined && cacheRead === undefined && cacheWrite === undefined) {
-    // No prompt counters at all: the context size is the only input figure there is.
+  } else if (contextUsed !== undefined) {
+    // Input cannot be derived from the prompt counters (missing, or cache counters only):
+    // the context size is the only input figure there is.
     total = contextUsed
-    noCache = contextUsed
   }
   // OpenCode reads inputTokens.total as the context size (context % and its compaction
   // trigger); the subscription is not billed through it. A multi-round turn's counters sum
@@ -409,7 +409,12 @@ function buildUsage(
   // reported instead, split in agy's cached:uncached ratio. The raw counters stay in `raw`.
   let outCacheRead = cacheRead
   let outCacheWrite = cacheWrite
-  if (total !== undefined && contextUsed !== undefined && total > contextUsed) {
+  if (rawInput === undefined && (rawTotal === undefined || rawOutput === undefined) && total !== undefined) {
+    // Context-size fallback: any cache counters shown are bounded by that context.
+    outCacheRead = cacheRead === undefined ? undefined : Math.min(cacheRead, total)
+    outCacheWrite = cacheWrite === undefined ? undefined : Math.min(cacheWrite, total - (outCacheRead ?? 0))
+    noCache = total - (outCacheRead ?? 0) - (outCacheWrite ?? 0)
+  } else if (total !== undefined && contextUsed !== undefined && total > contextUsed) {
     const scale = contextUsed / total
     outCacheRead = cacheRead === undefined ? undefined : Math.floor(cacheRead * scale)
     outCacheWrite = cacheWrite === undefined ? undefined : Math.floor(cacheWrite * scale)
