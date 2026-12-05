@@ -2110,6 +2110,7 @@ export class SessionBridgeManager {
       }
     }
     if (resources.length === 0) resources.push(title)
+    const approvalId = randomUUID()
 
     try {
       await Effect.runPromise(
@@ -2118,6 +2119,11 @@ export class SessionBridgeManager {
           agent: (s.contextSnapshot?.agent ?? "build") as any,
           action: `antigravity.${params.toolCall?.kind ?? toolName}`,
           resources,
+          // "Always" saves these (OpenCode saves nothing without save patterns).
+          save: resources.filter(Boolean),
+          // Its own source: OpenCode rejects every pending request sharing a source when one
+          // is rejected.
+          source: { type: "tool", messageID: `antigravity-approval-${approvalId}`, id: approvalId },
           metadata: {
             tool: toolName,
             title,

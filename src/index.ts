@@ -11,6 +11,8 @@ import {
   lastTurnIsOwnReply,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
+  ANTIGRAVITY_APPROVAL_ACTIONS,
+  insertDefaultAsk,
 } from "./history-sanitizer.js"
 import {
   addWslProfileToRegistry,
@@ -258,6 +260,20 @@ export default Plugin.define({
       // Thin ACP: zero outer-harness prompt injection. Snapshot the live tool
       // catalog for the Code Mode MCP relay (default on native), then always clear
       // outer system instructions.
+      // agy's approval requests use antigravity.* actions. OpenCode's agents start from a
+      // catch-all `* -> allow`, so they would never prompt: insert `antigravity.* -> ask` right
+      // after that catch-all (agent and user rules after it still win; deny-all agents untouched).
+      yield* ctx.agent
+        .transform((editor) => {
+          for (const agent of editor.list()) {
+            editor.update(agent.id, (a) => {
+              insertDefaultAsk(a.permissions as any, ANTIGRAVITY_APPROVAL_ACTIONS)
+            })
+          }
+        })
+        .pipe(Effect.catch(() => Effect.void))
+      yield* Effect.forkScoped(ctx.agent.reload().pipe(Effect.catch(() => Effect.void)))
+
       yield* ctx.session.hook("context", (input) =>
         Effect.sync(() => {
           const rt = runtimes.get(input.model.providerID)
