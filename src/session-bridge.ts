@@ -1978,6 +1978,8 @@ export class SessionBridgeManager {
           // Lost a concurrent-start race after the entry check (defense in
           // depth — the join loop above normally prevents this): dispose our
           // just-created proc and adopt the winner instead of orphaning it.
+          // The relay token is per session and shared with the winner: not revoked here
+          // (the disposed loser can no longer use it).
           disposedByBridge = true
           this.activeProcs.delete(proc)
           await proc.dispose()
@@ -2034,6 +2036,9 @@ export class SessionBridgeManager {
           s.acpSessionId = undefined
           s.acpToolsSignature = undefined
         }
+        // The failed start may have handed agy this session's relay token. Revoke it unless
+        // another live proc (or a newer start, which mints its own after a reset) uses it.
+        if (!s.proc && s.startGeneration === startGeneration) this.mcpRelay.revokeSession(s.sessionID)
         await proc.dispose()
         throw err
       }
@@ -2654,6 +2659,8 @@ export class SessionBridgeManager {
           const sid = s.acpSessionId
           s.proc = undefined
           s.acpSessionId = undefined
+          // Killed intentionally, so handleProcExit skips cleanup: revoke here.
+          this.mcpRelay.revokeSession(s.sessionID)
           s.lastModelId = undefined
           s.lastModeApplied = undefined
           s.settlingPrompt = undefined
@@ -3242,6 +3249,8 @@ export class SessionBridgeManager {
               bridge.activeProcs.delete(settlingProc)
               s.proc = undefined
               s.acpSessionId = undefined
+              // Revoke before the replacement starts (it mints a fresh token).
+              bridge.mcpRelay.revokeSession(sessionID)
               // Drop cached model/mode targets so the replacement proc below
               // is (re)configured instead of inheriting the wedged state.
               s.lastModelId = undefined
@@ -3500,6 +3509,7 @@ export class SessionBridgeManager {
                   if (s.proc === proc) {
                     s.proc = undefined
                     s.acpSessionId = undefined
+                    bridge.mcpRelay.revokeSession(sessionID)
                   }
                   s.lastModelId = undefined
                   s.lastModeApplied = undefined

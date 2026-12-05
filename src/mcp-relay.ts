@@ -184,6 +184,8 @@ export class McpRelayServer {
 
   async stop(): Promise<void> {
     this.generation++
+    // No token outlives the relay: sessions get fresh ones if it starts again.
+    this.tokens.clear()
     const server = this.server
     this.started = false
     this.port = 0

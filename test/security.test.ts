@@ -51,9 +51,10 @@ export function makeBridge(overrides: Record<string, any> = {}) {
   let n = 0
   const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
     discoverModels: async () => [],
-    createProc: () => {
+    createProc: (opts: any) => {
       const proc: any = {
         isClosed: false,
+        opts,
         initialize: async () => {
           proc.promptCapabilities = { image: true, embeddedContext: true }
           return {}
@@ -564,5 +565,79 @@ describe("mode state across awaits and downgrades", () => {
     await runTurn(bridge, "ses-cheap")
     expect(calls.setMode).toEqual(["auto"])
     await bridge.disposeAll()
+  })
+})
+
+describe("relay token revocation on intentional teardown", () => {
+  const spy = (bridge: SessionBridgeManager) => {
+    const revoked: string[] = []
+    const relay = (bridge as any).mcpRelay
+    const orig = relay.revokeSession.bind(relay)
+    relay.revokeSession = (id: string) => {
+      revoked.push(id)
+      orig(id)
+    }
+    return revoked
+  }
+
+  test("a 403 from the prompt (global breaker kill) revokes the token", async () => {
+    let first = true
+    const { bridge } = makeBridge({
+      killImmediate: () => {},
+      prompt: async () => {
+        if (first) {
+          first = false
+          return { stopReason: "end_turn" }
+        }
+        throw new Error("API error (attempt 1) (code 403) PERMISSION_DENIED")
+      },
+    })
+    await runTurn(bridge, "ses-403")
+    const revoked = spy(bridge)
+    await runTurn(bridge, "ses-403")
+    expect(revoked).toContain("ses-403")
+    await bridge.disposeAll()
+  })
+
+  test("a PERMISSION_DENIED message chunk (global breaker kill) revokes the token", async () => {
+    let revoked: string[] = []
+    const { bridge } = makeBridge({
+      killImmediate: () => {},
+      notifyCancel: () => {},
+      prompt: async function (this: any, sid: string) {
+        revoked = spy(bridge)
+        this.opts.onUpdate(sid, {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "API error (attempt 1): PERMISSION_DENIED" },
+        })
+        return { stopReason: "end_turn" }
+      },
+    })
+    await runTurn(bridge, "ses-chunk")
+    expect(revoked).toContain("ses-chunk")
+    await bridge.disposeAll()
+  })
+
+  test("a failed session start revokes the token it handed out", async () => {
+    const { bridge } = makeBridge({
+      newSession: async () => {
+        throw new Error("session/new failed")
+      },
+    })
+    const revoked = spy(bridge)
+    await runTurn(bridge, "ses-start").catch(() => {})
+    expect(revoked).toContain("ses-start")
+    await bridge.disposeAll()
+  })
+
+  test("stopping the relay drops every token", async () => {
+    const relay = new McpRelayServer({ getTools: () => [], callTool: async () => ({ content: [] }) })
+    await relay.start()
+    const first = relay.authHeaders("s1")[0].value
+    await relay.stop()
+    expect((relay as any).tokens.size).toBe(0)
+    await relay.start()
+    expect(relay.authHeaders("s1")[0].value).not.toBe(first)
+    await relay.stop()
   })
 })
