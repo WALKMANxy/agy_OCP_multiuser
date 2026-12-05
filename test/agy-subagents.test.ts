@@ -206,19 +206,20 @@ describe("agy's own subagents", () => {
       await trailing.promise
       expect(events[1].items).toEqual(snapshot.items)
 
+      // A completion with no output is only agy's launch acknowledgement: still running.
       update(invoke("call_a", "Lister", "completed"))
       update(invoke("call_b", "Reader", "cancelled"))
-      expect(events).toHaveLength(3)
-      expect(events[2].items).toEqual([])
-      expect(bridge.getActivity("ses-sub")).toEqual({ items: [] })
+      expect(bridge.getActivity("ses-sub").items.map((i) => i.id)).toEqual(["call_a"])
+      // The turn's end is the only end agy shows for a launched subagent; nothing runs after it.
       prompt.resolve({ stopReason: "end_turn" })
       expect(progressLines(await parts)).toEqual([
         expect.stringContaining("Lister (research) started"),
         expect.stringContaining("Reader (research) started"),
-        expect.stringMatching(/Lister \(research\) completed in .+ · 1200 tools$/),
         expect.stringMatching(/Reader \(research\) cancelled in .+ · 1 tool$/),
+        expect.stringMatching(/✓ Subagent Lister \(research\) finished within .+ · 1200 tools$/),
       ])
-      expect(events).toHaveLength(3)
+      expect(events.at(-1)?.items).toEqual([])
+      expect(bridge.getActivity("ses-sub")).toEqual({ items: [] })
     } finally {
       prompt.resolve({ stopReason: "cancelled" })
       await bridge.disposeAll()
@@ -226,7 +227,7 @@ describe("agy's own subagents", () => {
   })
 
   test.each([
-    ["turn ends", "ended"],
+    ["turn ends", "finished"],
     ["turn cancels", "cancelled"],
     ["prompt fails", "failed"],
     ["process exits", "failed"],
@@ -261,8 +262,8 @@ describe("agy's own subagents", () => {
       if (ending === "delete") await bridge.deleteSession("ses-sub")
       if (ending === "dispose") await bridge.disposeAll()
       expect(progressLines(await parts).slice(2)).toEqual([
-        expect.stringContaining(`✗ Subagent Lister (research) ${status}`),
-        expect.stringContaining(`✗ Subagent Reader (research) ${status}`),
+        expect.stringContaining(`${status === "finished" ? "✓" : "✗"} Subagent Lister (research) ${status} within `),
+        expect.stringContaining(`${status === "finished" ? "✓" : "✗"} Subagent Reader (research) ${status} within `),
       ])
       extendTurn()
       expect(bridge.getActivity("ses-sub")).toEqual({ items: [] })

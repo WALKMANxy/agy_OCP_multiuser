@@ -2819,8 +2819,18 @@ export class SessionBridgeManager {
     this.publishActivity(s, turn)
   }
 
-  private emitSubagentFinish(turn: ActiveTurn, item: AcpActivityItem, status: string, summary = ""): void {
+  /**
+   * `atTurnEnd`: the subagent's own end isn't visible (see launchedOnly), so the time is an
+   * upper bound ("finished within 27s").
+   */
+  private emitSubagentFinish(turn: ActiveTurn, item: AcpActivityItem, status: string, summary = "", atTurnEnd = false): void {
     const elapsed = formatActivityElapsed(Date.now() - item.startedAt)
+    if (atTurnEnd) {
+      const tools = item.toolCount ? ` · ${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""
+      const ok = status === "completed"
+      this.emitProgress(turn, `${ok ? "✓" : "✗"} Subagent ${item.label} ${ok ? "finished" : status} within ${elapsed}${tools}`)
+      return
+    }
     const tools = item.toolCount ? ` · ${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""
     this.emitProgress(turn, `${status === "completed" ? "✓" : "✗"} Subagent ${item.label} ${status} in ${elapsed}${tools}${summary ? `: ${summary}` : ""}`)
   }
@@ -2833,7 +2843,7 @@ export class SessionBridgeManager {
     turn.subagentInnerSeen = undefined
     turn.finishedSubagents = undefined
     if (!subagents?.size) return
-    for (const item of subagents.values()) this.emitSubagentFinish(turn, item, status)
+    for (const item of subagents.values()) this.emitSubagentFinish(turn, item, status, "", true)
     this.publishActivity(s, turn)
   }
 
@@ -3108,12 +3118,16 @@ export class SessionBridgeManager {
       if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
         turn.activeNativeTools.delete(callId)
         const subagent = turn.subagents?.get(callId)
-        if (subagent) {
+        const subagentResult = subagent ? subagentSummary(update) : ""
+        // agy answers invoke_subagent at launch, with no output, while the subagent keeps working
+        // out of sight: it stays running until it reports or the turn ends (endSubagentActivity).
+        const launchedOnly = status === "completed" && !subagentResult
+        if (subagent && !launchedOnly) {
           turn.subagents?.delete(callId)
           ;(turn.finishedSubagents ??= new Set()).add(callId)
           const left = turn.unmatchedSubagents?.indexOf(callId) ?? -1
           if (left >= 0) turn.unmatchedSubagents?.splice(left, 1)
-          this.emitSubagentFinish(turn, subagent, status === "error" ? "failed" : status, subagentSummary(update))
+          this.emitSubagentFinish(turn, subagent, status === "error" ? "failed" : status, subagentResult)
           this.publishActivity(s, turn)
         }
         const isError = status !== "completed"
@@ -3797,7 +3811,7 @@ export class SessionBridgeManager {
           pending
             .then((res) => {
               if (turn.abortedOnApiError || bridge.disposed) return
-              bridge.endSubagentActivity(s, turn, res?.stopReason === "cancelled" ? "cancelled" : "ended")
+              bridge.endSubagentActivity(s, turn, res?.stopReason === "cancelled" ? "cancelled" : "completed")
               turn.promptSettled = true
               turn.promptResult = res
               // Only a turn that really ran counts (a cancelled one retries the handoff).
