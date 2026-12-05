@@ -745,6 +745,17 @@ export class SessionBridgeManager {
   /** Runs the WSL relay check for a session about to start, falling back to Pure ACP. */
   private async prepareCodeMode(s: BridgeSession): Promise<void> {
     if (this.runner.type !== "wsl" || !s.codeModeEnabled) return
+    // Already attached with this exact relay configuration: the turn reuses it as is, so
+    // the probe only runs on attach, relay or tool changes (and after failures, which
+    // detach the session).
+    if (
+      s.proc &&
+      !s.proc.isClosed &&
+      s.acpSessionId &&
+      s.acpToolsSignature === acpToolsSignatureFor(s, this.relayEndpoint())
+    ) {
+      return
+    }
     const generation = s.codeModeGeneration ?? 0
     const relay = await this.ensureWslRelayReachable()
     // A toggle made while the check was running wins over its (now stale) result.

@@ -136,6 +136,21 @@ describe("Code Mode on WSL profiles", () => {
     await bridge.disposeAll()
   })
 
+  test("an attached session's turns skip the interop probe even after its cache expires", async () => {
+    const { bridge, checks } = makeWslBridge({ ok: true })
+    await turn(bridge, "ses-wsl-hot", "one")
+    expect(checks).toEqual(["Ubuntu"])
+    ;(bridge as any).wslRelayCheck.at = 0
+    await turn(bridge, "ses-wsl-hot", "two")
+    expect(checks).toEqual(["Ubuntu"])
+    // Re-attaching (the process went away) probes again.
+    const s = (bridge as any).sessions.get("ses-wsl-hot")
+    s.proc = undefined
+    await turn(bridge, "ses-wsl-hot", "three")
+    expect(checks).toEqual(["Ubuntu", "Ubuntu"])
+    await bridge.disposeAll()
+  })
+
   test("falls back to Pure ACP, keeping the reason visible, when interop is unavailable", async () => {
     const { bridge, newSessionParams } = makeWslBridge({ ok: false })
     const parts = await turn(bridge, "ses-wsl-blocked")
