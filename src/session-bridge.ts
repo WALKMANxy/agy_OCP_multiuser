@@ -288,6 +288,9 @@ const MODEL_CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  */
 const MAX_IDLE_WARMED_SESSIONS = 2
 
+/** How long a warmed process may wait for its first turn before it is released. */
+const WARM_IDLE_TTL_MS = 10 * 60_000
+
 export type QuotaBucket = "claude-gpt" | "gemini" | "other"
 
 type CooldownBucket = QuotaBucket | "global"
@@ -525,6 +528,7 @@ export class SessionBridgeManager {
    */
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
+  private readonly warmIdleTtlMs: number
   private readonly profileId: string
   private readonly wslInterop: {
     readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -557,6 +561,8 @@ export class SessionBridgeManager {
       /** Injectable proc factory for tests; defaults to real `AcpProcess`. */
       readonly createProc?: (options: AcpProcessOptions) => AcpProcess
       readonly readPreamble?: typeof readAcpPreamble
+      /** How long a warmed, unused process is kept (tests shorten it). */
+      readonly warmIdleTtlMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -609,6 +615,7 @@ export class SessionBridgeManager {
         }
       : (opts) => new AcpProcess({ ...opts, runner: opts.runner ?? this.runner })
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
+    this.warmIdleTtlMs = options?.warmIdleTtlMs ?? WARM_IDLE_TTL_MS
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
       this.catalog = slot.catalog
@@ -1009,16 +1016,13 @@ export class SessionBridgeManager {
 
   /**
    * Pre-warm `agy acp` in the background so the first real turn doesn't pay
-   * a cold spawn. With a real session ID the session's own `ensureAcpSession`
-   * runs (deduplicated via `s.startLock`); with an empty ID (unsaved new tab)
-   * on non-Linux platforms a spare initialized + authenticated proc is parked
-   * for the first real `ses_...` session to claim. Never throws — the foreground turn surfaces
-   * and retries any failure itself.
-   *
-   * Note: a warm may create the ACP session before `contextSnapshot` exists,
-   * so `agy acp` caches an empty `tools/list`. The first real turn detects
-   * the signature mismatch in `ensureAcpSession` and refreshes the session
-   * on the same proc (no extra spawn) with the correct tools.
+   * a cold spawn. Only the process is warmed (spawn, initialize, authenticate):
+   * the conversation is created or resumed by the first real turn, once its
+   * tool snapshot is known, so no throwaway session is opened. With a real
+   * session ID the process is installed on that session (deduplicated via
+   * `s.startLock`); with an empty ID (unsaved new tab) on non-Linux platforms a
+   * spare is parked for the first real `ses_...` session to claim. Never
+   * throws — the foreground turn surfaces and retries any failure itself.
    */
   async warmSession(sessionID?: string): Promise<SessionPublicState> {
     if (this.disposed) return this.getState(sessionID ?? "")
@@ -1034,9 +1038,11 @@ export class SessionBridgeManager {
         // down (the foreground turn re-warms on demand) instead of eagerly
         // reinstalling behind the reset. markFreshHandoff arms the text-handoff
         // restore in case resume fails and the fresh session owns no history.
-        void this.prepareCodeMode(s)
-          .then(() => this.ensureAcpSession(s, { retryOnStale: false, markFreshHandoff: true }))
-          .then(() => this.trackWarmedIdle(sessionID))
+        void this.ensureAcpSession(s, { retryOnStale: false, processOnly: true })
+          .then(() => {
+            this.expireUnusedWarm(s)
+            return this.trackWarmedIdle(sessionID)
+          })
           .catch(() => {})
       }
       return this.getState(sessionID)
@@ -1092,6 +1098,14 @@ export class SessionBridgeManager {
         if (this.disposed) throw new PluginDisposedError()
         if (proc.isClosed) throw new Error("warmed agy acp closed before use")
         this.warmSpare = { proc, cwd: this.defaultCwd, holder }
+        // An unclaimed spare is released after a while instead of idling for the runtime's life.
+        const timer = setTimeout(() => {
+          if (this.disposed || holder.owner || this.warmSpare?.proc !== proc) return
+          this.warmSpare = undefined
+          this.activeProcs.delete(proc)
+          void proc.dispose().catch(() => {})
+        }, this.warmIdleTtlMs)
+        timer.unref?.()
       } catch {
         this.activeProcs.delete(proc)
         try {
@@ -1112,7 +1126,7 @@ export class SessionBridgeManager {
     // Only genuinely idle warmed sessions count: an in-flight start, a live
     // turn, a foreground reservation, a dead proc, or a torn-down session
     // means there's nothing to bound.
-    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock || !s.acpSessionId) return
+    if (!s || (s.foregroundCount ?? 0) > 0 || !s.proc || s.proc.isClosed || s.activeTurn || s.startLock) return
     this.untrackWarmedIdle(sessionID)
     this.warmedIdleSessions.push(sessionID)
     while (this.warmedIdleSessions.length > MAX_IDLE_WARMED_SESSIONS) {
@@ -1133,25 +1147,41 @@ export class SessionBridgeManager {
       const victim = this.sessions.get(victimID)
       if (!victim || victim.activeTurn || victim.startLock || (victim.foregroundCount && victim.foregroundCount > 0)) break
       this.untrackWarmedIdle(victimID)
+      await this.disposeIdleProc(victim)
+    }
+  }
+
+  /**
+   * Disposes ONLY an idle session's in-memory proc and clears s.proc. It must NOT call
+   * resetSession / runStorageRemove, which would erase the persisted acpSessionId needed
+   * for a later resume.
+   */
+  private async disposeIdleProc(s: BridgeSession): Promise<void> {
+    const proc = s.proc
+    if (!proc) return
+    this.intentionallyDisposed.add(proc)
+    this.activeProcs.delete(proc)
+    s.proc = undefined
+    // Nothing uses the session's relay token once its proc is gone; a resume mints a new one.
+    this.mcpRelay.revokeSession(s.sessionID)
+    if (!proc.isClosed) {
       try {
-        // LRU eviction disposes ONLY the in-memory proc and clears s.proc —
-        // it must NOT call resetSession / runStorageRemove, which would erase
-        // the persisted acpSessionId needed for a later resume.
-        const proc = victim.proc
-        if (proc) {
-          this.intentionallyDisposed.add(proc)
-          this.activeProcs.delete(proc)
-          if (victim.proc === proc) victim.proc = undefined
-          // Nothing uses the session's relay token once its proc is gone; a resume mints a new one.
-          this.mcpRelay.revokeSession(victimID)
-          if (!proc.isClosed) {
-            try {
-              await proc.dispose()
-            } catch {}
-          }
-        }
+        await proc.dispose()
       } catch {}
     }
+  }
+
+  /** A warmed process no turn has used within WARM_IDLE_TTL_MS is released. */
+  private expireUnusedWarm(s: BridgeSession): void {
+    const proc = s.proc
+    if (!proc) return
+    const timer = setTimeout(() => {
+      if (this.disposed || s.proc !== proc || s.acpSessionId || s.activeTurn || s.startLock) return
+      if ((s.foregroundCount ?? 0) > 0) return
+      this.untrackWarmedIdle(s.sessionID)
+      void this.disposeIdleProc(s)
+    }, this.warmIdleTtlMs)
+    timer.unref?.()
   }
 
   private untrackWarmedIdle(sessionID: string): void {
@@ -1731,7 +1761,14 @@ export class SessionBridgeManager {
 
   private async ensureAcpSession(
     s: BridgeSession,
-    opts?: { readonly retryOnStale?: boolean; readonly markFreshHandoff?: boolean },
+    opts?: {
+      readonly retryOnStale?: boolean
+      /**
+       * Warm only: spawn, initialize and authenticate, and install the process without a
+       * conversation. The first real turn creates or resumes it with the right tools.
+       */
+      readonly processOnly?: boolean
+    },
   ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
     if (this.disposed) throw new PluginDisposedError()
     // Join in-flight work instead of fanning out: every waiter that survives a
@@ -1896,7 +1933,7 @@ export class SessionBridgeManager {
       const codeModeEnabled = s.codeModeEnabled
       let relayUrl = ""
       let relayEndpointUsed = ""
-      if (codeModeEnabled) {
+      if (codeModeEnabled && !opts?.processOnly) {
         await this.startRelayForSession()
         if (this.disposed) throw new PluginDisposedError()
         // URL and recorded endpoint are taken together (no await in between).
@@ -1986,6 +2023,16 @@ export class SessionBridgeManager {
         // Unbounded waits above (initialize/authenticate, possibly gated for a
         // long time): re-check before touching storage or the ACP session.
         throwIfStale()
+        if (opts?.processOnly) {
+          if (s.proc && s.proc !== proc && !s.proc.isClosed) {
+            disposedByBridge = true
+            this.activeProcs.delete(proc)
+            await proc.dispose()
+          } else {
+            s.proc = proc
+          }
+          return
+        }
         // Code Mode by default: attaches only the single 'oc' Code Mode MCP server.
         // Pure ACP opt-out uses zero bridged MCPs, 100% native agy acp.
         const mcpServers = codeModeEnabled ? this.relayMcpServers(s.sessionID, relayUrl) : []
@@ -2041,19 +2088,7 @@ export class SessionBridgeManager {
           freshSession || deliveredPreambleId !== s.acpSessionId ? s.acpSessionId : undefined
         s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
         s.lastError = null
-        // A warm-driven fresh *replacement* (a stored id existed but resume
-        // failed) owns no server-side history: arm the text-handoff restore
-        // consumed by the first real turn. Persisting is deferred until that
-        // first turn consumes `pendingFreshHandoff` (see doStream): a bridge
-        // restart before turn 1 then still resumes the prior id, fails resume,
-        // and re-arms the handoff instead of silently adopting an empty fresh
-        // session with the flag lost. Brand-new warms (no prior stored id)
-        // persist immediately so LRU eviction keeps a resumable id.
-        if (freshSession && opts?.markFreshHandoff && storedId) {
-          s.pendingFreshHandoff = true
-        } else {
-          await this.runStorageSet(s.sessionID, s.acpSessionId)
-        }
+        await this.runStorageSet(s.sessionID, s.acpSessionId)
 
         if (res?.models?.availableModels?.length || res?.configOptions?.length) {
           const live = normalizeCatalog(buildModelCatalog(res))
@@ -2110,6 +2145,11 @@ export class SessionBridgeManager {
         return this.ensureAcpSession(s, opts)
       }
       throw err
+    }
+    if (opts?.processOnly) {
+      if (this.disposed || !s.proc) throw new PluginDisposedError()
+      this.notifyChanged(s.sessionID)
+      return { proc: s.proc, acpSessionId: s.acpSessionId ?? "", freshSession: false }
     }
     // Adopted a concurrent winner that installed while we were in flight
     // (defense-in-depth; the join loop above normally prevents this).

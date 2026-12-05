@@ -306,3 +306,54 @@ test("a start that sees Code Mode toggled away and back retries with a live toke
   expect(auth).toBe(`Bearer ${(bridge as any).mcpRelay.tokens.get(sid)}`)
   await bridge.disposeAll()
 })
+
+describe("speculative warming", () => {
+  const waitFor = async (cond: () => boolean, ms = 3000) => {
+    const t0 = Date.now()
+    while (!cond()) {
+      if (Date.now() - t0 > ms) throw new Error("timed out")
+      await new Promise((r) => setTimeout(r, 5))
+    }
+  }
+
+  test("a session warm starts and authenticates the process only", async () => {
+    const agy = makeFakeAgy()
+    const { ctx } = makeMockCtx({ "antigravity-acp:session:ses-warm": "acp-old" })
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: agy.createProc,
+    })
+    await bridge.warmSession("ses-warm")
+    await waitFor(() => !!(bridge as any).sessions.get("ses-warm")?.proc && !bridge.getState("ses-warm").starting)
+    expect(agy.calls.map((c) => c.method)).toEqual(["initialize", "authenticate"])
+    // The first turn resumes the stored conversation on the warm process, with its tools.
+    bridge.updateContextSnapshot("ses-warm", { systemText: "", agent: "build", tools: { t: { description: "", input: {} } } })
+    await turn(bridge, "gemini-4-neon", "ses-warm", [user("hi")])
+    expect(agy.spawns()).toBe(1)
+    expect(agy.count("newSession")).toBe(0)
+    const resume = agy.calls.find((c) => c.method === "resumeSession")!.args[0]
+    expect(resume.sessionId).toBe("acp-old")
+    expect(resume.mcpServers).toHaveLength(1)
+    await bridge.disposeAll()
+  })
+
+  test("an unused warm process and an unclaimed spare are released after the idle time", async () => {
+    const agy = makeFakeAgy()
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
+      discoverModels: async () => [],
+      createProc: agy.createProc,
+      warmIdleTtlMs: 30,
+    })
+    await bridge.warmSession("ses-idle")
+    await waitFor(() => !!(bridge as any).sessions.get("ses-idle")?.proc)
+    await waitFor(() => !(bridge as any).sessions.get("ses-idle")?.proc)
+    if (process.platform !== "linux") {
+      await bridge.warmSession("")
+      await waitFor(() => !!(bridge as any).warmSpare)
+      await waitFor(() => !(bridge as any).warmSpare)
+    }
+    expect(agy.count("dispose")).toBe(process.platform !== "linux" ? 2 : 1)
+    await bridge.disposeAll()
+  })
+})

@@ -100,6 +100,12 @@ async function readAllParts(stream: ReadableStream<any>) {
   return parts
 }
 
+/** A warm installed its process (warming opens no conversation). */
+function isWarm(bridge: any, sessionID: string): boolean {
+  const s = bridge.sessions.get(sessionID)
+  return !!s?.proc && !s.proc.isClosed && !s.startLock
+}
+
 async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
   const t0 = Date.now()
   while (!cond()) {
@@ -1469,7 +1475,8 @@ describe("History sanitizer & cross-model context handoff", () => {
     expect(st.sessionID).toBe("ses-warm-1")
     await waitFor(() => (bridge as any).getOrCreateSession("ses-warm-1").proc !== undefined)
     expect(factoryCalls.length).toBe(1)
-    expect(bridge.getState("ses-warm-1").connected).toBe(true)
+    // Only the process is warm: no conversation exists before the first turn.
+    expect(bridge.getState("ses-warm-1").acpSessionId).toBeNull()
 
     // First real turn must reuse the warmed session — no second spawn.
     const lm = bridge.createLanguageModel("gemini-4-neon")
@@ -1485,7 +1492,7 @@ describe("History sanitizer & cross-model context handoff", () => {
     await bridge.disposeAll()
   })
 
-  test("warmed empty tools/list refreshes on first real turn with same proc", async () => {
+  test("a warm opens no conversation; the first turn creates one with its tools on the warm proc", async () => {
     const newSessionCalls: any[] = []
     const resumeCalls: any[] = []
     let procInstance: any
@@ -1531,13 +1538,10 @@ describe("History sanitizer & cross-model context handoff", () => {
       createProc: () => makeFakeProc(),
     })
 
-    // Warm creates the ACP session before contextSnapshot exists (empty tools).
+    // The warm runs before contextSnapshot exists: it must not open a conversation then.
     await bridge.warmSession("ses-tools-refresh")
-    await waitFor(() => (bridge as any).getOrCreateSession("ses-tools-refresh").proc !== undefined)
-    expect(newSessionCalls).toHaveLength(1)
-    expect(newSessionCalls[0].mcpServers).toHaveLength(1)
-    const warmedId = (bridge as any).getOrCreateSession("ses-tools-refresh").acpSessionId
-    expect(warmedId).toBe("acp-sess-1")
+    await waitFor(() => isWarm(bridge, "ses-tools-refresh"))
+    expect(newSessionCalls).toHaveLength(0)
 
     // First real turn populates the snapshot (context hook) with a real tool.
     // updateContextSnapshot runs before doStream in the real plugin (index.ts).
@@ -1555,15 +1559,11 @@ describe("History sanitizer & cross-model context handoff", () => {
     const parts = await readAllParts(res.stream)
     expect(parts.some((p) => p.type === "error")).toBe(false)
     expect(parts.find((p) => p.type === "finish")?.finishReason?.unified).toBe("stop")
-    // Same proc and same conversation: resumed with the new tool set, no second session.
+    // One conversation, created by the turn with the real tool set.
     expect(newSessionCalls).toHaveLength(1)
-    expect(resumeCalls).toHaveLength(1)
-    expect(resumeCalls[0].sessionId).toBe(warmedId)
-    expect(resumeCalls[0].mcpServers).toHaveLength(1)
-    const refreshedId = (bridge as any).getOrCreateSession("ses-tools-refresh").acpSessionId
-    expect(refreshedId).toBe(warmedId)
-    // Resumed, not fresh: the prompt is the thin one, with no history handoff.
-    expect(JSON.stringify(procInstance._prompts[0])).not.toContain("Historical")
+    expect(newSessionCalls[0].mcpServers).toHaveLength(1)
+    expect(resumeCalls).toHaveLength(0)
+    expect((bridge as any).getOrCreateSession("ses-tools-refresh").acpSessionId).toBe("acp-sess-1")
     expect((bridge as any).getOrCreateSession("ses-tools-refresh").proc).toBe(procInstance)
     await bridge.disposeAll()
   })
@@ -2144,24 +2144,24 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
     })
     for (const sid of ["w1", "w2", "w3"]) {
       await bridge.warmSession(sid)
-      await waitFor(() => bridge.getState(sid).connected)
+      await waitFor(() => isWarm(bridge, sid))
     }
     // Cap is 2: the oldest idle session was torn down.
     await waitFor(() => factoryCalls[0].disposed)
-    expect(bridge.getState("w1").connected).toBe(false)
-    expect(bridge.getState("w2").connected).toBe(true)
-    expect(bridge.getState("w3").connected).toBe(true)
+    expect(isWarm(bridge, "w1")).toBe(false)
+    expect(isWarm(bridge, "w2")).toBe(true)
+    expect(isWarm(bridge, "w3")).toBe(true)
     // Pin w2 with an active turn: eviction must skip it.
     ;(bridge as any).getOrCreateSession("w2").activeTurn = { bufferedParts: [] } as any
     for (const sid of ["w4", "w5"]) {
       await bridge.warmSession(sid)
-      await waitFor(() => bridge.getState(sid).connected)
+      await waitFor(() => isWarm(bridge, sid))
     }
     await waitFor(() => factoryCalls[3].disposed)
-    expect(bridge.getState("w2").connected).toBe(true)
+    expect(isWarm(bridge, "w2")).toBe(true)
     expect(factoryCalls[1].disposed).toBe(false)
-    expect(bridge.getState("w5").connected).toBe(true)
-    expect(bridge.getState("w4").connected).toBe(false)
+    expect(isWarm(bridge, "w5")).toBe(true)
+    expect(isWarm(bridge, "w4")).toBe(false)
     expect(factoryCalls[3].disposed).toBe(true)
     expect(factoryCalls[2].disposed).toBe(true)
     ;(bridge as any).getOrCreateSession("w2").activeTurn = undefined
@@ -2185,9 +2185,9 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       },
     })
     await bridge.warmSession(SESSION_ID)
-    await waitFor(() => bridge.getState(SESSION_ID).connected)
-    // Resume failed during warm → fresh install armed the handoff flag.
-    expect((bridge as any).getOrCreateSession(SESSION_ID).pendingFreshHandoff).toBe(true)
+    await waitFor(() => isWarm(bridge, SESSION_ID))
+    // The warm only started the process; the first turn's resume fails and hands off.
+    expect((bridge as any).getOrCreateSession(SESSION_ID).acpSessionId).toBeUndefined()
 
     const acpPrompt = [
       { role: "user", content: [{ type: "text", text: "First ACP question" }] },
@@ -2224,7 +2224,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
       },
     })
     await bridge2.warmSession("ses-handoff-ok")
-    await waitFor(() => bridge2.getState("ses-handoff-ok").connected)
+    await waitFor(() => isWarm(bridge2, "ses-handoff-ok"))
     expect((bridge2 as any).getOrCreateSession("ses-handoff-ok").pendingFreshHandoff).toBeFalsy()
     const lm2 = bridge2.createLanguageModel("gemini-4-neon")
     const res2 = await lm2.doStream({
@@ -2594,7 +2594,7 @@ describe("Remaining fixes regression", () => {
 
   test("LRU eviction preserves persisted acpSessionId in storage", async () => {
     const factoryCalls: any[] = []
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+    const bridge = new SessionBridgeManager(makeMockCtx({ "antigravity-acp:session:lr1": "acp-lru-0" }), "/tmp/acp-test-dir", undefined, {
       createProc: () => {
         const idx = factoryCalls.length
         const state = { disposed: false, closed: false }
@@ -2626,24 +2626,23 @@ describe("Remaining fixes regression", () => {
     })
     for (const sid of ["lr1", "lr2", "lr3"]) {
       await bridge.warmSession(sid)
-      await waitFor(() => bridge.getState(sid).connected)
+      await waitFor(() => isWarm(bridge, sid))
     }
     await waitFor(() => factoryCalls[0].disposed)
     // Oldest proc disposed, session disconnected...
-    expect(bridge.getState("lr1").connected).toBe(false)
+    expect(isWarm(bridge, "lr1")).toBe(false)
     // ...but the persisted acpSessionId survives eviction (no resetSession wipe).
     const s1 = (bridge as any).getOrCreateSession("lr1")
     expect(s1.proc).toBeUndefined()
-    expect(s1.acpSessionId).toBe("acp-lru-0")
     expect(await (bridge as any).runStorageGet("lr1")).toBe("acp-lru-0")
-    expect(bridge.getState("lr2").connected).toBe(true)
-    expect(bridge.getState("lr3").connected).toBe(true)
+    expect(isWarm(bridge, "lr2")).toBe(true)
+    expect(isWarm(bridge, "lr3")).toBe(true)
     await bridge.disposeAll()
   })
 
   test("foreground reservation protects against LRU eviction during setModel", async () => {
     const factoryCalls: any[] = []
-    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+    const bridge = new SessionBridgeManager(makeMockCtx({ "antigravity-acp:session:fg2": "acp-fg-1" }), "/tmp/acp-test-dir", undefined, {
       createProc: () => {
         const idx = factoryCalls.length
         const state = { disposed: false, closed: false }
@@ -2677,21 +2676,21 @@ describe("Remaining fixes regression", () => {
       },
     })
     await bridge.warmSession("fg1")
-    await waitFor(() => bridge.getState("fg1").connected)
+    await waitFor(() => isWarm(bridge, "fg1"))
     await bridge.warmSession("fg2")
-    await waitFor(() => bridge.getState("fg2").connected)
+    await waitFor(() => isWarm(bridge, "fg2"))
     // Simulate a doStream foreground reservation on the oldest session.
     const s1 = (bridge as any).getOrCreateSession("fg1")
     s1.foregroundCount = 1
     await bridge.warmSession("fg3")
-    await waitFor(() => bridge.getState("fg3").connected)
+    await waitFor(() => isWarm(bridge, "fg3"))
     await new Promise((r) => setTimeout(r, 50))
     // fg1 reserved: eviction must skip it and take fg2 instead.
-    expect(bridge.getState("fg1").connected).toBe(true)
+    expect(isWarm(bridge, "fg1")).toBe(true)
     expect(factoryCalls[0].disposed).toBe(false)
-    expect(bridge.getState("fg3").connected).toBe(true)
+    expect(isWarm(bridge, "fg3")).toBe(true)
     await waitFor(() => factoryCalls[1].disposed)
-    expect(bridge.getState("fg2").connected).toBe(false)
+    expect(isWarm(bridge, "fg2")).toBe(false)
     // Storage for the evicted idle session is still preserved.
     expect(await (bridge as any).runStorageGet("fg2")).toBe("acp-fg-1")
     s1.foregroundCount = 0
@@ -2918,7 +2917,7 @@ describe("CodeRabbit final 8 findings", () => {
     await bridge.disposeAll()
   })
 
-  test("warmup pendingFreshHandoff survives simulated restart before turn 1", async () => {
+  test("a warm before a restart leaves the prior id, and turn 1 still hands off", async () => {
     const SESSION_ID = "ses-restart-handoff"
     const SESSION_KEY = `antigravity-acp:session:${SESSION_ID}`
     const store = new Map<string, unknown>([[SESSION_KEY, "acp-stale-restart"]])
@@ -2958,9 +2957,8 @@ describe("CodeRabbit final 8 findings", () => {
       createProc: () => failingResume() as any,
     })
     await bridge1.warmSession(SESSION_ID)
-    await waitFor(() => (bridge1 as any).getOrCreateSession(SESSION_ID).proc !== undefined)
-    expect((bridge1 as any).getOrCreateSession(SESSION_ID).pendingFreshHandoff).toBe(true)
-    // Deferred persist: storage still holds the prior id, not the fresh one.
+    await waitFor(() => isWarm(bridge1, SESSION_ID))
+    // The warm opens no conversation: storage still holds the prior id.
     expect(store.get(SESSION_KEY)).toBe("acp-stale-restart")
     await bridge1.disposeAll()
 

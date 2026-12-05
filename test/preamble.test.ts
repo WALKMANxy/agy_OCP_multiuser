@@ -117,7 +117,7 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
       remove: (key: string) => Effect.sync(() => storage.delete(key)),
     },
   } as never, "/fallback", (id) => {
-    if (bridge.getState(id).connected) warmInstalled.resolve()
+    if (!bridge.getState(id).starting && (bridge as any).sessions.get(id)?.proc) warmInstalled.resolve()
   }, {
     readPreamble: (id, cwd) => {
       preambleReads.push(id)
@@ -368,8 +368,9 @@ test("warm start, reload, then first prompt sends the preamble once", async () =
     await reloaded.bridge.disposeAll()
   }
 
+  // The warm opened no conversation: the first turn after the reload creates it.
   expect(shared.newSessions).toEqual(["agy-1"])
-  expect(shared.resumeAttempts).toEqual(["agy-1"])
+  expect(shared.resumeAttempts).toEqual([])
   expect(shared.prompts).toEqual([
     { id: "agy-1", blocks: [text("preamble"), text("first after reload")] },
     { id: "agy-1", blocks: [text("second after reload")] },
@@ -442,7 +443,7 @@ test("warm start and reload remain unaffected when preamble is off or file is mi
     } finally {
       await reloaded.bridge.disposeAll()
     }
-    expect(shared.resumeAttempts).toEqual(["agy-1"])
+    expect(shared.resumeAttempts).toEqual([])
     return shared.prompts
   }
 
