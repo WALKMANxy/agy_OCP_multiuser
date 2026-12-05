@@ -423,3 +423,31 @@ test("a capped handoff keeps the newest turns and a checkpoint far beyond the ca
   expect(head).not.toContain("question 10 ")
   expect((blocks.at(-1) as any).text).toBe("latest")
 })
+
+describe("tool fingerprints", () => {
+  test("Pure ACP builds no descriptors or signature; Code Mode signs only what agy is offered", async () => {
+    const { ctx } = makeMockCtx()
+    const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, { discoverModels: async () => [] })
+    const sid = "ses-sig"
+    const tools = (bashDesc: string) => ({
+      execute: { description: "Run JS", input: { type: "object" } },
+      bash: { description: bashDesc, input: { type: "object" } },
+    })
+    await bridge.setCodeMode(sid, false)
+    bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: tools("a") })
+    const pure = (bridge as any).sessions.get(sid).contextSnapshot
+    expect(pure.toolSignature).toBe("")
+    expect(pure.mcpDescriptors).toEqual([])
+    expect(Object.keys(pure.tools)).toEqual(["execute", "bash"])
+
+    await bridge.setCodeMode(sid, true)
+    const code = (bridge as any).sessions.get(sid).contextSnapshot
+    expect(code.mcpDescriptors.map((d: any) => d.name)).toEqual(["execute"])
+    // A change to a tool agy is not offered (bash is native) leaves the signature alone.
+    bridge.updateContextSnapshot(sid, { systemText: "", agent: "build", tools: tools("b") })
+    const after = (bridge as any).sessions.get(sid).contextSnapshot
+    expect(after.toolSignature).toBe(code.toolSignature)
+    expect(after.tools.bash.description).toBe("b")
+    await bridge.disposeAll()
+  })
+})

@@ -142,7 +142,7 @@ export interface SessionContextSnapshot {
   readonly systemText: string
   readonly agent: string
   readonly toolSignature: string
-  readonly tools: Record<string, { readonly description: string; readonly input: any }>
+  tools: Record<string, { readonly description: string; readonly input: any }>
   readonly mcpSafeToOriginal: Map<string, string>
   readonly mcpDescriptors: McpToolDescriptor[]
 }
@@ -449,6 +449,26 @@ function enrichMcpToolDescription(toolName: string, rawDescription: string): str
   return base
 }
 
+/**
+ * Descriptors served to agy and their signature: names, descriptions and schemas exactly
+ * as advertised, so only a change agy would see refreshes its session. Pure ACP has none.
+ */
+function relayedTools(
+  tools: Record<string, { readonly description: string; readonly input: any }>,
+  codeModeEnabled: boolean,
+  profileId: string,
+): Pick<SessionContextSnapshot, "mcpDescriptors" | "mcpSafeToOriginal" | "toolSignature"> {
+  if (!codeModeEnabled) return { mcpDescriptors: [], mcpSafeToOriginal: new Map(), toolSignature: "" }
+  const { mcpDescriptors, mcpSafeToOriginal } = buildDescriptors(tools, false, profileId)
+  let toolSignature: string
+  try {
+    toolSignature = JSON.stringify(mcpDescriptors.map((d) => [d.name, d.description, d.inputSchema ?? null]))
+  } catch {
+    toolSignature = mcpDescriptors.map((d) => `${d.name}\0${d.description}\0${typeof d.inputSchema}`).join("\0")
+  }
+  return { mcpDescriptors, mcpSafeToOriginal, toolSignature }
+}
+
 function buildDescriptors(
   tools: Record<string, { readonly description: string; readonly input: any }>,
   includeNativeShadowed: boolean,
@@ -738,7 +758,7 @@ export class SessionBridgeManager {
     s.codeModeEnabled = false
     s.codeModeFallbackReason = `Code Mode is off for this session: ${redactSecrets(reason)}.`
     if (s.contextSnapshot) {
-      s.contextSnapshot = { ...s.contextSnapshot, mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
+      s.contextSnapshot = { ...s.contextSnapshot, ...relayedTools(s.contextSnapshot.tools, false, this.profileId) }
     }
     this.mcpRelay.revokeSession(s.sessionID)
     console.warn(`[${this.profileId}:${s.sessionID}] ${s.codeModeFallbackReason}`)
@@ -983,41 +1003,21 @@ export class SessionBridgeManager {
     },
   ): void {
     const s = this.getOrCreateSession(sessionID)
-    // Fingerprint keys AND descriptions AND schemas: a same-keyed tool whose
-    // description or input schema changed must rebuild the descriptors.
-    const toolSignature = Object.entries(input.tools)
-      .map(([name, info]) => {
-        let schema: string
-        try {
-          const stringified = JSON.stringify(info.input ?? null)
-          schema = typeof stringified === "string" ? stringified : String(typeof info.input)
-        } catch {
-          schema = String(typeof info.input)
-        }
-        return `${name}\0${info.description ?? ""}\0${schema}`
-      })
-      .sort()
-      .join("\0")
+    // The full tool map is kept (Code Mode may be switched on later); descriptors and their
+    // signature exist only in Code Mode, built from what agy is actually offered.
+    const relayed = relayedTools(input.tools, s.codeModeEnabled, this.profileId)
     const prev = s.contextSnapshot
     if (
       prev &&
       prev.systemText === input.systemText &&
       prev.agent === input.agent &&
-      prev.toolSignature === toolSignature
+      prev.toolSignature === relayed.toolSignature
     ) {
+      // Nothing agy sees changed: keep the descriptors in use, refresh the full map.
+      prev.tools = input.tools
       return
     }
-    const { mcpDescriptors, mcpSafeToOriginal } = s.codeModeEnabled
-      ? buildDescriptors(input.tools, false, this.profileId)
-      : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
-    s.contextSnapshot = {
-      systemText: input.systemText,
-      agent: input.agent,
-      toolSignature,
-      tools: input.tools,
-      mcpDescriptors,
-      mcpSafeToOriginal,
-    }
+    s.contextSnapshot = { systemText: input.systemText, agent: input.agent, tools: input.tools, ...relayed }
   }
 
   isCircuitOpen(): boolean {
@@ -1286,13 +1286,9 @@ export class SessionBridgeManager {
     // token dies now, and the reconfigured session gets a new one.
     this.mcpRelay.revokeSession(sessionID)
     if (s.contextSnapshot) {
-      const { mcpDescriptors, mcpSafeToOriginal } = codeModeEnabled
-        ? buildDescriptors(s.contextSnapshot.tools, false, this.profileId)
-        : { mcpDescriptors: [], mcpSafeToOriginal: new Map<string, string>() }
       s.contextSnapshot = {
         ...s.contextSnapshot,
-        mcpDescriptors,
-        mcpSafeToOriginal,
+        ...relayedTools(s.contextSnapshot.tools, codeModeEnabled, this.profileId),
       }
     }
     // The agy conversation is kept: the next turn sees the tool-signature change and resumes
