@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect } from "effect"
 import { AcpProcess } from "../src/acp-client.js"
+import { McpRelayServer } from "../src/mcp-relay.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 let previousPreamble: string | undefined
@@ -148,5 +149,25 @@ describe("mode switches fail closed", () => {
     await runTurn(bridge, "ses-auto")
     expect(calls.prompts.length).toBe(1)
     await bridge.disposeAll()
+  })
+})
+
+describe("MCP relay", () => {
+  test("rejects any request carrying an Origin header, even with a valid token", async () => {
+    const relay = new McpRelayServer({ getTools: () => [], callTool: async () => ({ content: [] }) })
+    await relay.start()
+    try {
+      const url = relay.urlForSession("s1")
+      const headers = { "Content-Type": "application/json", Authorization: relay.authHeaders("s1")[0].value }
+      const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} })
+      const withOrigin = await fetch(url, { method: "POST", headers: { ...headers, Origin: "http://evil.example" }, body })
+      expect(withOrigin.status).toBe(403)
+      const nullOrigin = await fetch(url, { method: "POST", headers: { ...headers, Origin: "null" }, body })
+      expect(nullOrigin.status).toBe(403)
+      const ok = await fetch(url, { method: "POST", headers, body })
+      expect(ok.status).toBe(200)
+    } finally {
+      await relay.stop()
+    }
   })
 })

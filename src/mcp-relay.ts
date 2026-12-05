@@ -226,6 +226,13 @@ export class McpRelayServer {
         return
       }
 
+      // agy's MCP client never sends Origin; any request that does comes from a browser page.
+      if (req.headers["origin"] !== undefined) {
+        res.writeHead(403, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Forbidden" }))
+        return
+      }
+
       const rawUrl = req.url ?? "/"
       const pathname = new URL(rawUrl, "http://127.0.0.1").pathname
       const match = /^\/mcp\/([^/]+)$/.exec(pathname)
