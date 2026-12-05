@@ -332,6 +332,30 @@ const css = `
   gap: 8px;
 }
 
+.agy-sec-toggle {
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+
+.agy-sec-toggle:hover .agy-sec-title {
+  color: var(--v2-text-text-weak, #a3a3a3);
+}
+
+.agy-caret {
+  display: inline-block;
+  transition: transform 0.12s ease;
+}
+
+.agy-caret[data-open="true"] {
+  transform: rotate(90deg);
+}
+
 .agy-sec-title {
   font-size: 11px;
   font-weight: 530;
@@ -1797,9 +1821,12 @@ export default Plugin.define({
       })
       const activityIds = () => [...activityById().keys()]
       const hasActivity = createMemo(() => activityById().size > 0)
+      // Folded until opened; the elapsed clock ticks only while the open list shows anything.
+      const [runningOpen, setRunningOpen] = createSignal(false)
+      const ticking = createMemo(() => hasActivity() && runningOpen())
       const [activityNow, setActivityNow] = createSignal(Date.now())
       createEffect(() => {
-        if (!hasActivity()) return
+        if (!ticking()) return
         setActivityNow(Date.now())
         const ticker = setInterval(() => setActivityNow(Date.now()), 1000)
         onCleanup(() => clearInterval(ticker))
@@ -2029,7 +2056,20 @@ export default Plugin.define({
 
           <Show when={hasActivity()}>
             <section class="agy-sec" aria-labelledby={`${uid}-running`}>
-              <span id={`${uid}-running`} class="agy-sec-title">Running now</span>
+              <button
+                type="button"
+                class="agy-sec-head agy-sec-toggle"
+                aria-expanded={runningOpen()}
+                onClick={() => setRunningOpen(!runningOpen())}
+              >
+                <span id={`${uid}-running`} class="agy-sec-title">
+                  <span class="agy-caret" data-open={runningOpen()} aria-hidden="true">▸</span> Running now
+                </span>
+                <span class="agy-sec-title">
+                  {activityById().size} {activityById().size === 1 ? "agent" : "agents"}
+                </span>
+              </button>
+              <Show when={runningOpen()}>
               <For each={activityIds()}>
                 {(id) => {
                   const item = () => activityById().get(id)
@@ -2048,6 +2088,7 @@ export default Plugin.define({
                   )
                 }}
               </For>
+              </Show>
             </section>
           </Show>
 
