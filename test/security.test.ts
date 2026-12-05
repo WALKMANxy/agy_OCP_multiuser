@@ -9,6 +9,7 @@ import {
   isValidWslDistroName,
   readProfilesRegistry,
   resolveEffectiveProfiles,
+  writeProfilesRegistry,
 } from "../src/profiles.js"
 import { resolveWslPowershell } from "../src/wsl-stdio-bridge.js"
 import fs from "node:fs"
@@ -269,6 +270,32 @@ describe("WSL distro names", () => {
       expect(check.installed).toBe(false)
       expect(check.error).toMatch(/Invalid WSL2/)
       expect("error" in (await resolveWslPowershell("a;b"))).toBe(true)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe("profiles registry file", () => {
+  test("is written through a unique temp file with owner-only mode and no leftovers", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-sec-"))
+    const sub = path.join(dir, "cfg")
+    const reg = path.join(sub, "antigravity-acp-profiles.json")
+    try {
+      // A planted file at the old predictable temp name is neither followed nor reused.
+      fs.mkdirSync(sub)
+      fs.writeFileSync(`${reg}.tmp`, "planted")
+      writeProfilesRegistry(reg, { version: 1, profiles: [] })
+      writeProfilesRegistry(reg, { version: 1, profiles: [{ id: "antigravity-acp-a", name: "A", runner: { type: "native" } }] })
+      expect(readProfilesRegistry(reg).profiles.map((p) => p.id)).toEqual(["antigravity-acp-a"])
+      expect(fs.readFileSync(`${reg}.tmp`, "utf8")).toBe("planted")
+      expect(fs.readdirSync(sub).sort()).toEqual(["antigravity-acp-profiles.json", "antigravity-acp-profiles.json.tmp"])
+      if (process.platform !== "win32") {
+        expect(fs.statSync(reg).mode & 0o777).toBe(0o600)
+        const fresh = path.join(dir, "new-dir", "p.json")
+        writeProfilesRegistry(fresh, { version: 1, profiles: [] })
+        expect(fs.statSync(path.dirname(fresh)).mode & 0o777).toBe(0o700)
+      }
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }

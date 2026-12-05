@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
@@ -161,12 +162,29 @@ export function readProfilesRegistry(registryPath: string): AcpProfilesFile {
   }
 }
 
+/**
+ * Writes the registry atomically and privately: a unique, exclusively created temp file with
+ * mode 0600 (directory 0700 when created, POSIX), then rename over the target.
+ */
 export function writeProfilesRegistry(registryPath: string, data: AcpProfilesFile): void {
   const dir = path.dirname(registryPath)
-  fs.mkdirSync(dir, { recursive: true })
-  const tmpPath = `${registryPath}.${process.pid}.${Date.now()}.tmp`
-  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8")
-  fs.renameSync(tmpPath, registryPath)
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const tmpPath = `${registryPath}.${process.pid}.${crypto.randomBytes(8).toString("hex")}.tmp`
+  const fd = fs.openSync(tmpPath, "wx", 0o600)
+  try {
+    try {
+      fs.writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`, "utf8")
+      if (process.platform !== "win32") fs.fchmodSync(fd, 0o600)
+    } finally {
+      fs.closeSync(fd)
+    }
+    fs.renameSync(tmpPath, registryPath)
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true })
+    } catch {}
+    throw err
+  }
 }
 
 export function resolveEffectiveProfiles(options?: {
