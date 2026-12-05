@@ -210,6 +210,18 @@ interface ActiveTurn {
   promptError?: Error
 }
 
+/**
+ * An installed agy session, with the start generation it was installed under. Callers compare
+ * against this generation, never a later sample, so a reset that began during the install's
+ * trailing awaits is still detected.
+ */
+interface EnsuredSession {
+  proc: AcpProcess
+  acpSessionId: string
+  freshSession: boolean
+  generation: number
+}
+
 interface BridgeSession {
   hold?: LockHold
   readonly sessionID: string
@@ -1807,7 +1819,7 @@ export class SessionBridgeManager {
    */
   private async refreshAcpTools(
     s: BridgeSession,
-  ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean } | undefined> {
+  ): Promise<EnsuredSession | undefined> {
     const proc = s.proc!
     const staleId = s.acpSessionId!
     let relayUrl = ""
@@ -1866,10 +1878,13 @@ export class SessionBridgeManager {
       // A brand-new agy session starts in its default (Ask) mode.
       s.lastModeApplied = "default"
       s.lastError = null
-      if (s.mode !== "default") await this.applySessionMode(proc, s, s.acpSessionId, "default", true)
-      await this.runStorageSet(s.sessionID, s.acpSessionId)
+      const installedId = s.acpSessionId
+      if (s.mode !== "default") await this.applySessionMode(proc, s, installedId, "default", true)
+      if (superseded() || s.acpSessionId !== installedId) return undefined
+      await this.runStorageSet(s.sessionID, installedId)
+      if (superseded() || s.acpSessionId !== installedId) return undefined
       this.notifyChanged(s.sessionID)
-      return { proc, acpSessionId: s.acpSessionId, freshSession: true }
+      return { proc, acpSessionId: installedId, freshSession: true, generation: refreshGeneration }
     } catch {
       if (superseded()) return undefined
       // Refresh failed: the stale id is already dropped, so the full start path spawns cleanly
@@ -1892,7 +1907,7 @@ export class SessionBridgeManager {
        */
       readonly processOnly?: boolean
     },
-  ): Promise<{ proc: AcpProcess; acpSessionId: string; freshSession: boolean }> {
+  ): Promise<EnsuredSession> {
     if (this.disposed) throw new PluginDisposedError()
     // Join in-flight work instead of fanning out: every waiter that survives a
     // superseded lock re-reads state, so only one spawner ever exists and no
@@ -1926,7 +1941,7 @@ export class SessionBridgeManager {
           let releaseRefresh!: () => void
           const refreshLock = new Promise<void>((r) => (releaseRefresh = r))
           s.startLock = refreshLock
-          let refreshed: { proc: AcpProcess; acpSessionId: string; freshSession: boolean } | undefined
+          let refreshed: EnsuredSession | undefined
           try {
             refreshed = await this.refreshAcpTools(s)
           } finally {
@@ -1936,7 +1951,7 @@ export class SessionBridgeManager {
           if (refreshed) return refreshed
           continue
         } else {
-          return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false }
+          return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession: false, generation: s.startGeneration }
         }
       }
       break
@@ -2132,6 +2147,7 @@ export class SessionBridgeManager {
         s.acpToolsSignature = acpToolsSignatureFor(s, relayEndpointUsed)
         s.lastError = null
         await this.runStorageSet(s.sessionID, s.acpSessionId)
+        throwIfStale()
 
         if (res?.models?.availableModels?.length || res?.configOptions?.length) {
           const live = normalizeCatalog(buildModelCatalog(res))
@@ -2154,6 +2170,7 @@ export class SessionBridgeManager {
         s.lastModeApplied = startMode
         if (s.mode !== startMode) await this.applySessionMode(proc, s, s.acpSessionId, startMode, true)
         if (this.disposed) throw new PluginDisposedError()
+        throwIfStale()
       } catch (err) {
         disposedByBridge = true
         this.activeProcs.delete(proc)
@@ -2192,7 +2209,7 @@ export class SessionBridgeManager {
     if (opts?.processOnly) {
       if (this.disposed || !s.proc) throw new PluginDisposedError()
       this.notifyChanged(s.sessionID)
-      return { proc: s.proc, acpSessionId: s.acpSessionId ?? "", freshSession: false }
+      return { proc: s.proc, acpSessionId: s.acpSessionId ?? "", freshSession: false, generation: startGeneration }
     }
     // Adopted a concurrent winner that installed while we were in flight
     // (defense-in-depth; the join loop above normally prevents this).
@@ -2200,13 +2217,13 @@ export class SessionBridgeManager {
     if (winner) {
       if (this.disposed) throw new PluginDisposedError()
       this.notifyChanged(s.sessionID)
-      return { proc: winner.proc, acpSessionId: winner.acpSessionId, freshSession: false }
+      return { proc: winner.proc, acpSessionId: winner.acpSessionId, freshSession: false, generation: startGeneration }
     }
     if (this.disposed || !s.proc || !s.acpSessionId) {
       throw new PluginDisposedError()
     }
     this.notifyChanged(s.sessionID)
-    return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession }
+    return { proc: s.proc, acpSessionId: s.acpSessionId, freshSession, generation: startGeneration }
   }
 
   private handleProcExit(
@@ -3440,7 +3457,7 @@ export class SessionBridgeManager {
           bridge.notifyChanged(sessionID)
           return { stream: bridge.createImmediateTextStream(err.message, "agy_mode_failed") }
         }
-        let ensured: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
+        let ensured: EnsuredSession
         try {
           if (!s.activeTurn) await bridge.prepareCodeMode(s)
           if (needsHandoff) await bridge.softResetForHandoff(sessionID)
@@ -3468,7 +3485,9 @@ export class SessionBridgeManager {
         }
         let { proc, acpSessionId, freshSession } = ensured
         if (freshSession) s.pendingFreshHandoff = true
-        let ensuredGeneration = s.startGeneration
+        // The generation the session was installed under, not a fresh sample: a reset that began
+        // during the install's last awaits has already bumped it.
+        let ensuredGeneration = ensured.generation ?? s.startGeneration
 
         // Apply model + thinking level target
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
@@ -3502,7 +3521,7 @@ export class SessionBridgeManager {
           (s.proc !== undefined && s.proc !== proc) ||
           (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
         if (isStaleInstall()) {
-          let retry: { proc: AcpProcess; acpSessionId: string; freshSession: boolean }
+          let retry: EnsuredSession
           try { retry = await bridge.ensureAcpSession(s) } catch (err) {
             if (err instanceof ConversationLockError) return lockFailure(err)
             if (err instanceof ModeNotAppliedError) return modeFailure(err)
@@ -3512,7 +3531,7 @@ export class SessionBridgeManager {
           acpSessionId = retry.acpSessionId
           freshSession = freshSession || retry.freshSession
           if (retry.freshSession) s.pendingFreshHandoff = true
-          ensuredGeneration = s.startGeneration
+          ensuredGeneration = retry.generation ?? s.startGeneration
           await applyModelTarget()
           if (isStaleInstall()) {
             throw new StaleAcpStartError()
@@ -3558,8 +3577,18 @@ export class SessionBridgeManager {
           // restrictive as requested). The next turn retries.
           if (s.mode === target && s.lastModeApplied !== target) break
         }
-        // Final check, with no await between it and proc.prompt (the stream starts synchronously).
-        if (isStaleInstall()) throw new StaleAcpStartError()
+        // Final check, with no await between it and proc.prompt (the stream starts synchronously):
+        // strict, as a pending reset is about to close this session and a cleared or replaced
+        // proc/session is never the one to prompt.
+        if (
+          isStaleInstall() ||
+          s.resetLock !== undefined ||
+          s.proc !== proc ||
+          proc.isClosed ||
+          s.acpSessionId !== acpSessionId
+        ) {
+          throw new StaleAcpStartError()
+        }
         options.abortSignal?.throwIfAborted()
         const attachments = bridge.attachmentOptions(sessionID, ensured.proc)
         const promptBlocks =

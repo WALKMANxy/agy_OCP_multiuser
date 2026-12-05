@@ -1056,6 +1056,8 @@ describe("History sanitizer & cross-model context handoff", () => {
           return { stopReason: "end_turn" }
         },
       }
+      s.proc = fakeProc
+      s.acpSessionId = "acp-fresh"
       return { proc: fakeProc, acpSessionId: "acp-fresh", freshSession: true }
     }
 
@@ -1244,6 +1246,8 @@ describe("History sanitizer & cross-model context handoff", () => {
             return { stopReason: "end_turn" }
           },
         }
+        s.proc = fakeProc
+        s.acpSessionId = "acp-fresh"
         return { proc: fakeProc, acpSessionId: "acp-fresh", freshSession }
       }
       const lm = bridge.createLanguageModel("gemini-4-neon")
@@ -1278,6 +1282,8 @@ describe("History sanitizer & cross-model context handoff", () => {
             return { stopReason: "end_turn" }
           },
         }
+        s.proc = fakeProc
+        s.acpSessionId = "acp-new"
         return { proc: fakeProc, acpSessionId: "acp-new", freshSession: true }
       }
       const lm = bridge.createLanguageModel("gemini-4-neon")

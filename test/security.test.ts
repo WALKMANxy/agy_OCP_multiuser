@@ -859,4 +859,58 @@ describe("reset and tool-refresh token races", () => {
     expect(s.startLock).toBeUndefined()
     await bridge.disposeAll()
   })
+
+  test("a reset during a tool refresh's mode application never prompts the replacement session", async () => {
+    let holdMode = false
+    let releaseMode: (() => void) | undefined
+    let closeStarted = false
+    let releaseClose: (() => void) | undefined
+    let replacementId: string | undefined
+    const prompted: string[] = []
+    let n = 0
+    const { bridge } = makeBridge({
+      newSession: async () => {
+        const id = `acp-r${++n}`
+        if (n === 2) replacementId = id
+        return { sessionId: id }
+      },
+      setMode: (_sid: string, _mode: string) => {
+        if (!holdMode) return Promise.resolve()
+        holdMode = false
+        return new Promise<void>((r) => (releaseMode = r))
+      },
+      closeSession: (id: string) => {
+        if (id !== replacementId) return Promise.resolve()
+        closeStarted = true
+        return new Promise<void>((r) => (releaseClose = r))
+      },
+      prompt: async (sid: string) => {
+        prompted.push(sid)
+        return { stopReason: "end_turn" }
+      },
+    })
+    await runTurn(bridge, "ses-reset-refresh")
+    const s = (bridge as any).sessions.get("ses-reset-refresh")
+    expect(s.mode).not.toBe("default")
+    s.acpToolsSignature = "stale-signature"
+    prompted.length = 0
+    holdMode = true
+    const turn = runTurn(bridge, "ses-reset-refresh").catch((e) => e)
+    for (let i = 0; i < 200 && !releaseMode; i++) await new Promise((r) => setTimeout(r, 2))
+    expect(releaseMode).toBeDefined()
+    expect(replacementId).toBe("acp-r2")
+    const reset = bridge.resetSession("ses-reset-refresh")
+    await new Promise((r) => setTimeout(r, 5))
+    releaseMode!()
+    // The reset tears the replacement down; its session/close stays open meanwhile.
+    for (let i = 0; i < 200 && !closeStarted; i++) await new Promise((r) => setTimeout(r, 2))
+    expect(closeStarted).toBe(true)
+    for (let i = 0; i < 20; i++) await new Promise((r) => setTimeout(r, 2))
+    expect(prompted).not.toContain(replacementId)
+    releaseClose!()
+    await reset
+    await turn
+    expect(prompted).not.toContain(replacementId)
+    await bridge.disposeAll()
+  })
 })
