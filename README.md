@@ -1,18 +1,68 @@
 # agy_OCP_multiuser
 
-Fork of [system1970/opencode-antigravity-acp](https://github.com/system1970/opencode-antigravity-acp) for running Google Antigravity (`agy acp`) models natively inside OpenCode 2, extended with concurrent multi-profile support via WSL2 (Windows), live Quota & Resets cards, and Windows fixes.
+An OpenCode 2 plugin for running Google Antigravity (`agy acp`) models in OpenCode, including multiple accounts side by side via WSL2 on Windows. It is a fork of [system1970/opencode-antigravity-acp](https://github.com/system1970/opencode-antigravity-acp) extended with Windows fixes and multi-profile support.
+
+It lets you use several Google Antigravity accounts in OpenCode without signing in and out or switching apps, running isolated WSL2 profiles alongside your native Windows profile. Each profile keeps its own credentials, model catalog, session history, and cooldowns with no automatic fallback between accounts. Because the official `agy acp` binary handles sign-in, sessions, and compaction, you keep agy's own behavior while using OpenCode's approval modes, OpenCode tools such as subagents and MCP servers (including from WSL2 without firewall changes), and live Quota & Resets tracking in the composer pill and popover.
 
 For full upstream documentation, architecture notes, compliance boundaries, configuration options, and troubleshooting, see the upstream repository or the preserved copy in [`original_readme.md`](./original_readme.md).
 
----
+## Requirements
 
-## Multi-Profile Support (Windows via WSL2)
+- OpenCode 2
+- Official Google Antigravity CLI (`agy acp`)
+- Windows with WSL2 (required for additional isolated profiles)
 
-Additional isolated Antigravity profiles can run concurrently alongside your native Windows `Antigravity (ACP)` profile by spawning an unmodified Linux `agy acp` binary inside WSL2. Each profile keeps its own isolated OS credentials, model catalog, session history, cooldowns, and Quota & resets tracker with zero automatic cross-account fallback.
+## Installation
 
-Currently supported on Windows with WSL2 only.
+### From npm or GitHub
 
-### Setup a Second Profile in WSL2
+```bash
+opencode plugin add agy-opencode-multiuser
+opencode service restart
+```
+
+You can also install directly from GitHub (`opencode plugin add github:WALKMANxy/agy_OCP_multiuser`).
+
+### From a local checkout
+
+Clone the repository, install dependencies, and build:
+
+```bash
+npm install
+npm run build
+```
+
+Point `~/.config/opencode/opencode.jsonc` at your local checkout:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "file:///path/to/agy_OCP_multiuser"
+  ]
+}
+```
+
+On Windows, use a forward-slash file URL such as `"file:///C:/path/to/agy_OCP_multiuser"`.
+
+Restart OpenCode's background service and reload (`Ctrl+R`) or reopen OpenCode Desktop:
+
+```bash
+# macOS / Linux
+opencode service restart
+```
+
+```powershell
+# Windows (using OpenCode Desktop's bundled CLI)
+$oc = (Get-ChildItem "$env:APPDATA\ai.opencode.desktop\cli\*\*.exe" | Select-Object -First 1).FullName
+& $oc service restart
+```
+
+## Profiles and Setup (Windows via WSL2)
+
+Additional isolated Antigravity profiles can run concurrently alongside your native Windows `Antigravity (ACP)` profile by spawning an unmodified Linux `agy acp` binary inside WSL2. Each profile keeps its own isolated OS credentials, model catalog, session history, cooldowns, and Quota & resets tracker, with no automatic cross-account fallback. Multi-profile support is currently supported on Windows with WSL2 only.
+
+### Adding a WSL2 profile
 
 1. Open your WSL2 distribution (e.g. `Ubuntu`), install the official Linux Antigravity CLI, and sign in to your second account:
    ```bash
@@ -21,19 +71,13 @@ Currently supported on Windows with WSL2 only.
    ```
 2. In OpenCode Desktop, run `/agy-add-profile` (or click Add profile inside the ACP composer popover).
 3. Enter a display name, pick your WSL2 distribution (detected automatically via `wsl.exe -l -q`), optionally click Check WSL agy to verify the binary path, and click Add profile.
-4. The new provider hot-reloads immediately into the model selector with zero restart.
+4. The new provider hot-reloads immediately into the model selector without a restart.
 
-### Managing Profiles
+### Managing profiles
 
-- `/agy-add-profile [name]` opens the Add Antigravity Profile (WSL2) modal from any session.
-- `/agy-profiles` (or Manage in the ACP popover) lists all profiles with their runner badge (`Native` or `WSL2 · <distro>`), model count, and Use / Remove actions.
-- Profiles are stored in `~/.config/opencode/antigravity-acp-profiles.json` (respecting `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`).
-- agy compacts its own conversation at **500k tokens** by default (`AGY_CLI_AUTO_COMPACT_OVERRIDE`, forwarded into WSL through `WSLENV`). Set `autoCompactWindow` on a profile in `opencode.jsonc` to change it, or set `AGY_CLI_AUTO_COMPACT_OVERRIDE` yourself (your value wins). OpenCode's own compaction requests are answered locally with a summary in OpenCode's template, without a model call, since agy keeps the full context in its own session.
-- **agy's own subagents** (`invoke_subagent`) appear as `agy_subagent` tool cards (role, type and prompt) with a start and finish milestone in the chat. The composer pill shows the running count, and its **Running now** section shows elapsed time, observed tool count, and the last action for each subagent. For OpenCode child sessions (in OpenCode's subagent list, on any model), agy can use OpenCode's `subagent` tool when **OpenCode tools** is on.
-- **Attachments**: images are sent inline; text-like files (text, JSON, CSV, Markdown, source, up to 1 MB) are embedded as ACP resources (agy advertises `embeddedContext`); other files such as PDFs are saved under the temp folder (`agy-acp-attachments/<session>`) and passed by path (translated to `/mnt/...` for WSL), so agy can open them with its own tools.
-- Each turn reports agy's real context size (`usage_update`) to OpenCode, not the sum of every model call in the turn.
-- WSL2 profiles automatically translate Windows workspace paths (`D:\path`) to WSL paths (`/mnt/d/path`).
-- WSL2 profiles get OpenCode tools by default, like the native profile: OpenCode's tools (including `subagent` for real OpenCode subagents on any model, and `execute`) reach agy through the tool relay. The relay listens only on Windows loopback; agy inside WSL reaches it through a small stdio bridge: agy starts Windows PowerShell through WSL interop as an MCP server, and it forwards each request to the relay with the session's random bearer token. Nothing listens on the WSL virtual network, so no firewall rule or WSL network setting is needed (with mirrored networking WSL shares Windows loopback, where every request still needs the session's token). The token reaches the bridge through its environment, not its command line. The plugin checks once per session start (cached) that the distro can start Windows programs; if WSL interop is disabled, that session continues without OpenCode tools and the reason is shown.
+Run `/agy-add-profile [name]` to open the Add Antigravity Profile (WSL2) modal from any session, or `/agy-profiles` (or Manage in the ACP popover) to list all profiles with their runner badge (`Native` or `WSL2 · <distro>`), model count, and Use / Remove actions.
+
+Profiles are stored in `~/.config/opencode/antigravity-acp-profiles.json` (respecting `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`). WSL2 profiles automatically translate Windows workspace paths (`D:\path`) to WSL paths (`/mnt/d/path`).
 
 <details>
 <summary>Optional static profile configuration in opencode.jsonc</summary>
@@ -57,81 +101,49 @@ Currently supported on Windows with WSL2 only.
 
 </details>
 
----
+## Controls, Quota, and OpenCode Tools
 
-## Additional Fork Improvements
+When an Antigravity profile is active, the ACP composer pill (`order: 1000`) shows the status-colored icon and active approval mode (`Auto`, `Accept edits`, `Ask`, `Plan`), with live profile and connection status in the hover tooltip.
 
-### Windows Fixes
+> Tip: Set Background activity alignment -> Right in OpenCode Desktop Settings to align the pill on the right edge above the composer.
+
+Opening the ACP popover shows:
+
+- A Quota & resets card (`agy --print /usage --output-format json`, 60s cache per profile) with 5-hour and weekly progress bars, local reset times and countdowns, and manual refresh (also available via `/agy-usage`).
+- An OpenCode tools switch ("Subagents, execute, MCP") that gives the model OpenCode's own tools (OpenCode subagents on any model, `execute`, OpenCode's web tools, MCP servers) through the plugin's loopback MCP relay. File and shell tools are not relayed since agy uses its own. Questions work either way, with agy's own question form shown through OpenCode. The tool list adds about 2,000 tokens to the context once per chat (then read from cache). Switching it mid-chat makes agy rebuild the conversation as a fresh session with a text handoff, so pick it before you start.
+
+WSL2 profiles get OpenCode tools by default, like the native profile. The relay listens only on Windows loopback; agy inside WSL reaches it through a small stdio bridge by starting Windows PowerShell through WSL interop as an MCP server and forwarding each request with the session's random bearer token. Nothing listens on the WSL virtual network, so no firewall rule or WSL network setting is needed (with mirrored networking WSL shares Windows loopback, where every request still needs the session's token). The token reaches the bridge through its environment, not its command line. The plugin checks once per session start (cached) that the distro can start Windows programs; if WSL interop is disabled, that session continues without OpenCode tools and the reason is shown.
+
+Settings in Manage Antigravity Profiles (`/agy-profiles`) are shared across all profiles and stored as `defaults` in `antigravity-acp-profiles.json`:
+
+- Defaults for new chats: OpenCode tools (default on) and approval mode (default Auto). Ask and Accept edits stop unattended subagents at a permission prompt. Only new chats use these defaults (a chat that was only warmed up still follows them until its first message or an explicit pick); existing chats keep their own settings.
+- Remember my last choice (default off): when enabled, what you pick in the popover becomes the default for the next new chat.
+
+## Sessions, Subagents, and Attachments
+
+agy compacts its own conversation at 500k tokens by default (`AGY_CLI_AUTO_COMPACT_OVERRIDE`, forwarded into WSL through `WSLENV`). Set `autoCompactWindow` on a profile in `opencode.jsonc` to change it, or set `AGY_CLI_AUTO_COMPACT_OVERRIDE` yourself (your value wins). OpenCode's own compaction requests are answered locally with a summary in OpenCode's template without a model call, since agy keeps the full context in its own session. Each turn reports agy's real context size (`usage_update`) to OpenCode rather than the sum of every model call in the turn.
+
+agy's own subagents (`invoke_subagent`) appear as `agy_subagent` tool cards (role, type, and prompt) with a start and finish milestone in the chat. The composer pill shows the running count, and its Running now section shows elapsed time, observed tool count, and the last action for each subagent. For OpenCode child sessions (in OpenCode's subagent list, on any model), agy can use OpenCode's `subagent` tool when OpenCode tools is on.
+
+Images are sent inline. Text-like files (text, JSON, CSV, Markdown, source, up to 1 MB) are embedded as ACP resources (agy advertises `embeddedContext`). Other files such as PDFs are saved under the temp folder (`agy-acp-attachments/<session>`) and passed by path (translated to `/mnt/...` for WSL), so agy can open them with its own tools.
+
+## Authentication
+
+`agy acp` signs in with `oauth-personal` (your own Google login) unless `ANTIGRAVITY_ACP_AUTH_METHOD` selects another method (`oauth-business`, `gemini-api-key`, `agent-platform`). An ambient `GEMINI_API_KEY` no longer switches to API-key auth by itself, and `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are passed to `agy` only when `ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key` or `agent-platform`.
+
+## Windows Fixes and Upstream PRs
+
 - Added `%LOCALAPPDATA%\agy\bin\agy.exe` to `resolveAgyBinary()` in `src/acp-client.ts` so Windows GUI launches find `agy.exe` even when `PATH` has not refreshed.
 - Added `windowsHide: true` to `AcpProcess` and usage spawns so `agy.exe` and `wsl.exe` run without opening stray console windows.
 - Updated `src/debug-tools-log.ts` so opt-in tool diagnostics (`ANTIGRAVITY_ACP_DEBUG_TOOLS=1`) work on `win32`.
 
-### Authentication
-- `agy acp` signs in with `oauth-personal` (your own Google login) unless `ANTIGRAVITY_ACP_AUTH_METHOD` selects another method (`oauth-business`, `gemini-api-key`, `agent-platform`). An ambient `GEMINI_API_KEY` no longer switches to API-key auth by itself, and `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are passed to `agy` only when `ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key` or `agent-platform`.
+Integrated upstream PRs:
 
-### GUI & Quota Tracking
-- Compact ACP composer pill (`order: 1000`) showing the status-colored icon and active approval mode (`Auto`, `Accept edits`, `Ask`, `Plan`), with live profile and connection status in the hover tooltip.
-- Live Quota & resets card inside the ACP popover (`agy --print /usage --output-format json`, 60s cache per profile) with 5-hour and weekly progress bars, local reset times + countdowns, manual refresh, and `/agy-usage` slash command.
-- **OpenCode tools** switch in the ACP popover ("Subagents, execute, MCP"): the model also gets OpenCode's own tools (OpenCode subagents on any model, `execute`, OpenCode's web tools, MCP servers) through the plugin's loopback MCP relay. File and shell tools are not relayed (agy uses its own). Questions work either way: agy's own question form is shown through OpenCode. The tool list adds about 2,000 tokens to the context once per chat (then read from cache). Switching it mid-chat makes agy rebuild the conversation (a fresh session with a text handoff), so pick it before you start.
-- **Settings** in Manage Antigravity Profiles (`/agy-profiles`), one set for all profiles, stored as `defaults` in `antigravity-acp-profiles.json`:
-  - *Defaults for new chats*: OpenCode tools (default on) and approval mode (default Auto). Ask and Accept edits stop unattended subagents at a permission prompt. Only new chats use them (a chat that was only warmed up still follows them until its first message or an explicit pick); existing chats keep their own settings.
-  - *Remember my last choice* (default off): when on, what you pick in the popover becomes the default for the next new chat.
-- Tip: Set Background activity alignment -> Right in OpenCode Desktop Settings to align the pill on the right edge above the composer.
-
-### Integrated Upstream PRs
 - [system1970/opencode-antigravity-acp#6](https://github.com/system1970/opencode-antigravity-acp/pull/6): Reject late and queued MCP relay calls after a prompt settles.
 - [system1970/opencode-antigravity-acp#7](https://github.com/system1970/opencode-antigravity-acp/pull/7): Render native Antigravity tool cards, support an optional first-prompt preamble file, and add redacted opt-in tool diagnostics logging.
 - [system1970/opencode-antigravity-acp#8](https://github.com/system1970/opencode-antigravity-acp/pull/8): Guard shared Linux ACP conversations with `flock` and publish the startup hold after acquiring the lock.
 
----
-
-## Installation
-
-### Option A: Quick Install from npm (OpenCode CLI)
-
-```bash
-opencode plugin add agy-opencode-multiuser
-opencode service restart
-```
-
-You can also install directly from GitHub (`opencode plugin add github:WALKMANxy/agy_OCP_multiuser`).
-
-### Option B: Local Checkout (`opencode.jsonc`)
-
-Clone the repository, install dependencies, and build:
-
-```bash
-npm install
-npm run build
-```
-
-Point `~/.config/opencode/opencode.jsonc` at your local checkout:
-
-```jsonc
-{
-  "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    "file:///path/to/agy_OCP_multiuser"
-  ]
-}
-```
-
-On Windows, use a forward-slash file URL such as `"file:///C:/path/to/agy_OCP_multiuser"`.
-
-Then restart OpenCode's background service and reload (`Ctrl+R`) or reopen OpenCode Desktop:
-
-```bash
-# macOS / Linux
-opencode service restart
-```
-
-```powershell
-# Windows (using OpenCode Desktop's bundled CLI)
-$oc = (Get-ChildItem "$env:APPDATA\ai.opencode.desktop\cli\*\*.exe" | Select-Object -First 1).FullName
-& $oc service restart
-```
-
-## Development & Verification
+## Development
 
 ```bash
 npm run typecheck   # tsc --noEmit
