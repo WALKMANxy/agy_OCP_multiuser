@@ -89,6 +89,27 @@ describe("WSL subprocess output", () => {
     }
   })
 
+  test("ACP reports WSL exit even if stdio stays open", async () => {
+    const { child, spawn } = fakeSpawn()
+    let exitReports = 0
+    const proc = new AcpProcess({ cwd: process.cwd(), runner, onExit: () => { exitReports++ } })
+    try {
+      const request = proc.request("initialize", {}, 3500)
+      child.exitCode = 255
+      child.emit("exit", 255, null)
+      child.stderr.write(Buffer.from(windowsLog, "utf16le"))
+
+      await expect(request).rejects.toThrow(startupMessage)
+      expect(exitReports).toBe(1)
+      expect(child.stderr.destroyed).toBe(true)
+      child.emit("close", 255, null)
+      expect(exitReports).toBe(1)
+    } finally {
+      await proc.dispose()
+      spawn.mockRestore()
+    }
+  })
+
   test("quota preserves UTF-8 output on either side of older WSL diagnostics", async () => {
     const { spawn, exit } = fakeSpawn()
     try {

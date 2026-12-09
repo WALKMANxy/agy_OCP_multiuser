@@ -634,7 +634,9 @@ export class AcpProcess {
       this.failAllPending(err)
     })
 
+    let exitFallback: ReturnType<typeof setTimeout> | undefined
     const reportExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      clearTimeout(exitFallback)
       if (this.exitNotified) return
       this.closed = true
       this.unlock?.()
@@ -653,13 +655,21 @@ export class AcpProcess {
       this.failAllPending(error)
       this.options.onExit?.(code, signal, tail, error)
     }
-    this.proc.on("exit", (code, signal) => {
+    this.proc.once("exit", (code, signal) => {
       this.closed = true
       this.unlock?.()
-      // WSL diagnostics can arrive after exit; close follows drained stdio.
-      if (!isWsl) reportExit(code, signal)
+      if (!isWsl) {
+        reportExit(code, signal)
+        return
+      }
+      // Give WSL's diagnostics time to drain without waiting indefinitely on inherited pipes.
+      exitFallback = setTimeout(() => {
+        reportExit(code, signal)
+        this.destroyStreams()
+      }, 2_000)
+      exitFallback.unref?.()
     })
-    this.proc.on("close", reportExit)
+    this.proc.once("close", reportExit)
   }
 
   get isClosed(): boolean {
