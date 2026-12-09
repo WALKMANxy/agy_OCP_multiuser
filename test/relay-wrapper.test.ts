@@ -140,6 +140,25 @@ describe("OpenCode tools called through agy's call_mcp_tool", () => {
     }
   })
 
+  test("a question going ahead doesn't restart the bounded wait of the calls still waiting", async () => {
+    const t = await startRelayTurn({ relayNativeWaitMs: 10_000 })
+    try {
+      const s = (t.bridge as any).sessions.get("ses-relay")
+      s.contextSnapshot.tools.question = { description: "Ask", input: { type: "object", properties: {} } }
+      t.update({ sessionUpdate: "tool_call", toolCallId: "long", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "sleep 600" } })
+      void t.call()
+      await tick(100)
+      const since = s.activeTurn.relayWaitSince
+      expect(typeof since).toBe("number")
+      void (t.bridge as any).askOpenCodeQuestions(s, [{ question: "Which one?", header: "Pick", options: [{ label: "A" }] }])
+      await Promise.race([t.done, tick(1_000)])
+      expect(t.parts.filter((p) => p.type === "tool-call").map((p) => p.toolName)).toEqual(["bash", "question"])
+      expect(s.activeTurn.relayWaitSince).toBe(since)
+    } finally {
+      await t.bridge.disposeAll()
+    }
+  })
+
   test("agy's permission request for a call_mcp_tool of the oc server is allowed without asking twice", async () => {
     const asserted: unknown[] = []
     const t = await startRelayTurn({ asserted })

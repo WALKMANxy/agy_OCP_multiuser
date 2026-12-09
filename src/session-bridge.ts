@@ -2794,7 +2794,8 @@ export class SessionBridgeManager {
     }
     const ready = turn.activeNativeTools.size > 0 ? unsent.filter((c) => c.bypassNativeTools) : unsent
     if (ready.length === 0) return
-    turn.relayWaitSince = undefined
+    // Only bypass calls going ahead: the calls still waiting keep their clock.
+    if (ready.length === unsent.length) turn.relayWaitSince = undefined
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
 
     for (const call of ready) {
