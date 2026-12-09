@@ -217,6 +217,19 @@ interface ActiveTurn {
   promptSettled: boolean
   /** agy is compacting before this turn's prompt: its output and usage are not the turn's. */
   compacting?: boolean
+  /** The turn's first prompt went to agy (steered messages can follow it). */
+  promptSent?: boolean
+  /** Bumped for each prompt sent in this turn: only the latest one's result ends the turn. */
+  promptSeq?: number
+  /** Sends a further prompt's result into this turn (see doStream's watchPrompt). */
+  watchPrompt?: (pending: Promise<AcpPromptResult>, steerId?: string) => void
+  /** Steered messages agy has that OpenCode hasn't delivered in a request yet (inbox IDs). */
+  awaitingDelivery?: Set<string>
+  /** Of those, the ones the current step still ends for, at its first safe boundary. */
+  handOverDue?: Set<string>
+  /** The step ended for a steered message: OpenCode's next request continues this turn. */
+  detachedForSteer?: boolean
+  steerAttachTimer?: ReturnType<typeof setTimeout>
   abortedOnApiError?: boolean
   promptResult?: AcpPromptResult
   promptError?: Error
@@ -295,6 +308,8 @@ interface BridgeSession {
   acpToolsSignature?: string
   /** The own checkpoint agy was last asked to compact for (cached from storage). */
   compactedCheckpoint?: string
+  /** Inbox IDs of messages steered into agy (bounded): a request for one never re-sends it. */
+  steeredMessages?: Set<string>
 }
 
 interface WarmSpare {
@@ -331,6 +346,30 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+/** How long a step ended for a steered message waits for OpenCode's next request. */
+const STEER_ATTACH_MS = 15_000
+/** Steered message IDs remembered per chat. */
+const MAX_STEER_IDS = 64
+
+/** OpenCode's IDs for the request's user messages (tagged by the context hook), plus the request's own. */
+function userMessageIds(options: LanguageModelV3CallOptions): string[] {
+  const ids: string[] = []
+  for (const message of options.prompt) {
+    const id = message.role === "user" ? (message.providerOptions as any)?.antigravityAcp?.messageId : undefined
+    if (typeof id === "string") ids.push(id)
+  }
+  const header = options.headers?.["x-opencode-user-message-id"]
+  if (typeof header === "string" && header && !ids.includes(header)) ids.push(header)
+  return ids
+}
+
+/** The ID of the request's latest user message, if known. */
+function latestUserMessageId(options: LanguageModelV3CallOptions): string | undefined {
+  const last = options.prompt.findLast((message) => message.role === "user")
+  const id = (last?.providerOptions as any)?.antigravityAcp?.messageId
+  return typeof id === "string" ? id : (options.headers?.["x-opencode-user-message-id"] || undefined)
+}
 
 /** How long a turn waits for agy's `/compact` before sending the user's message anyway. */
 const COMPACTION_WAIT_MS = 5 * 60_000
@@ -676,6 +715,7 @@ export class SessionBridgeManager {
   private readonly warmIdleTtlMs: number
   private readonly relayNativeWaitMs: number
   private readonly compactionWaitMs: number
+  private readonly steerAttachMs: number
   private readonly profileId: string
   private readonly wslInterop: {
     readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -717,6 +757,8 @@ export class SessionBridgeManager {
       readonly relayNativeWaitMs?: number
       /** How long a turn waits for agy's `/compact` (tests shorten it). */
       readonly compactionWaitMs?: number
+      /** How long a step ended for a steered message waits for OpenCode's next request (tests). */
+      readonly steerAttachMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -786,6 +828,7 @@ export class SessionBridgeManager {
     this.warmIdleTtlMs = options?.warmIdleTtlMs ?? WARM_IDLE_TTL_MS
     this.relayNativeWaitMs = options?.relayNativeWaitMs ?? RELAY_NATIVE_WAIT_MS
     this.compactionWaitMs = options?.compactionWaitMs ?? COMPACTION_WAIT_MS
+    this.steerAttachMs = options?.steerAttachMs ?? STEER_ATTACH_MS
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
       this.catalog = slot.catalog
@@ -1705,6 +1748,9 @@ export class SessionBridgeManager {
     if (!s?.activeTurn) return
     const turn = s.activeTurn
     this.endSubagentActivity(s, turn, subagentStatus)
+    // Cut short: steered messages OpenCode hasn't delivered yet are sent again when it does.
+    clearTimeout(turn.steerAttachTimer)
+    for (const id of turn.awaitingDelivery ?? []) s.steeredMessages?.delete(id)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -3250,6 +3296,7 @@ export class SessionBridgeManager {
         if (turn.pendingMcpCalls.size > 0) {
           this.tryFlushToolCalls(s, turn)
         }
+        this.handOver(s, turn)
       }
     }
   }
@@ -3343,6 +3390,41 @@ export class SessionBridgeManager {
     this.notifyChanged(s.sessionID)
   }
 
+  /** A step with no output: the request's message was already answered in an earlier turn. */
+  private createEmptyStream(rawFinish: string): ReadableStream<LanguageModelV3StreamPart> {
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      start: (controller) => {
+        controller.enqueue({ type: "stream-start", warnings: [] })
+        controller.enqueue({
+          type: "finish",
+          finishReason: { unified: "stop", raw: rawFinish },
+          usage: buildUsage(),
+          providerMetadata: { [this.profileId]: { localStatus: true } },
+        })
+        controller.close()
+      },
+    })
+  }
+
+  /**
+   * A step attached to a running turn (tool results or a steered message delivered): finish the
+   * turn if agy already ended it, else go on (pending relayed calls, steers still due).
+   */
+  private continueAttachedStep(s: BridgeSession, turn: ActiveTurn): void {
+    if (turn.promptSettled) {
+      if (turn.promptError) {
+        this.finishControllerWithError(turn, turn.promptError)
+        if (s.activeTurn === turn) s.activeTurn = undefined
+        this.notifyChanged(s.sessionID)
+      } else {
+        this.finalizeTurnStop(s, turn)
+      }
+      return
+    }
+    if (!turn.flushTimer && turn.pendingMcpCalls.size > 0) this.scheduleFlushToolCalls(s, turn)
+    this.handOver(s, turn)
+  }
+
   private createImmediateTextStream(
     text: string,
     rawFinish: string,
@@ -3383,6 +3465,107 @@ export class SessionBridgeManager {
         controller.close()
       },
     })
+  }
+
+  /**
+   * Send now: a text message the user sent while this chat's turn runs goes to agy at once, as a
+   * prompt of its own (agy ends the running prompt and carries on in the new one, with the same
+   * work). The OpenCode step then ends at its first safe boundary, so the message shows in place,
+   * and OpenCode's next request (the message's own) continues this same turn. False when agy
+   * can't take it now: OpenCode then delivers it as usual.
+   */
+  steerSession(sessionID: string, id: string, text: string): boolean {
+    const s = this.sessions.get(sessionID)
+    const turn = s?.activeTurn
+    if (!s || !turn || isEphemeralSession(sessionID) || !text.trim()) return false
+    if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
+    const steered = (s.steeredMessages ??= new Set())
+    if (steered.has(id)) return true
+    const proc = s.proc
+    const acpSessionId = s.acpSessionId
+    if (!proc || proc.isClosed || !acpSessionId) return false
+    let pending: Promise<AcpPromptResult>
+    try {
+      pending = proc.prompt(acpSessionId, [{ type: "text", text }])
+    } catch {
+      return false
+    }
+    steered.add(id)
+    if (steered.size > MAX_STEER_IDS) steered.delete(steered.values().next().value!)
+    ;(turn.awaitingDelivery ??= new Set()).add(id)
+    ;(turn.handOverDue ??= new Set()).add(id)
+    turn.watchPrompt(pending, id)
+    this.handOver(s, turn)
+    return true
+  }
+
+  /** The steered message was taken out of OpenCode's inbox: it won't be delivered (agy keeps it). */
+  cancelSteer(sessionID: string, id: string): void {
+    const turn = this.sessions.get(sessionID)?.activeTurn
+    turn?.awaitingDelivery?.delete(id)
+    turn?.handOverDue?.delete(id)
+  }
+
+  /**
+   * The steered message's delivery changed. Queued, OpenCode delivers it after this run (that
+   * request continues the turn if it still runs), so no step ends for it; agy keeps it either way.
+   */
+  steerDeliveryChanged(sessionID: string, id: string, delivery: string): void {
+    const s = this.sessions.get(sessionID)
+    const turn = s?.activeTurn
+    if (!s || !turn?.awaitingDelivery?.has(id)) return
+    if (delivery === "queue") turn.handOverDue?.delete(id)
+    else if (delivery === "steer") {
+      ;(turn.handOverDue ??= new Set()).add(id)
+      this.handOver(s, turn)
+    }
+  }
+
+  /**
+   * Ends the current step for steered messages at its first safe boundary: no tool call open in
+   * it (never between a tool's call and its result), no relayed call about to end it anyway. No
+   * deadline: agy already has the message, waiting only delays where it shows.
+   */
+  private handOver(s: BridgeSession, turn: ActiveTurn): void {
+    if (!turn.handOverDue?.size || !turn.controller || s.activeTurn !== turn) return
+    if (turn.compacting || turn.promptSettled || turn.abortedOnApiError) return
+    if (turn.activeNativeTools.size || turn.pendingMcpCalls.size || turn.dispatchedCallIds.size) return
+    turn.handOverDue.clear()
+    this.closeOpenBlocks(turn)
+    this.emitPart(turn, {
+      type: "finish",
+      finishReason: { unified: "stop", raw: "steer" },
+      usage: buildUsage(),
+      providerMetadata: { [this.profileId]: { acp: true } },
+    })
+    turn.detachedForSteer = true
+    const ctrl = this.detachController(turn)
+    try {
+      ctrl?.close()
+    } catch {}
+    // OpenCode delivers the message and continues at once; a request that never comes (the
+    // message was taken back) must not leave agy running unseen.
+    clearTimeout(turn.steerAttachTimer)
+    turn.steerAttachTimer = setTimeout(() => {
+      if (s.activeTurn === turn && !turn.controller && turn.detachedForSteer) {
+        void this.handleInterrupt(s.sessionID, "OpenCode did not continue the Antigravity turn in time.")
+      }
+    }, this.steerAttachMs)
+    turn.steerAttachTimer.unref?.()
+  }
+
+  /** Steered messages this request delivers: no longer awaited, and no step ends for them. */
+  private markSteersDelivered(turn: ActiveTurn, options: LanguageModelV3CallOptions): void {
+    for (const id of userMessageIds(options)) {
+      turn.awaitingDelivery?.delete(id)
+      turn.handOverDue?.delete(id)
+    }
+  }
+
+  /** A request delivering a steered message agy already has continues the running turn. */
+  private continuesSteeredTurn(turn: ActiveTurn, options: LanguageModelV3CallOptions): boolean {
+    if (turn.controller || !turn.awaitingDelivery?.size) return false
+    return userMessageIds(options).some((id) => turn.awaitingDelivery!.has(id))
   }
 
   /** The agy session a checkpoint made now belongs to (read only: the compaction hook has no side effects). */
@@ -3654,24 +3837,36 @@ export class SessionBridgeManager {
                 }
               }
 
-              if (existingTurn.promptSettled) {
-                if (existingTurn.promptError) {
-                  bridge.finishControllerWithError(existingTurn, existingTurn.promptError)
-                  s.activeTurn = undefined
-                } else {
-                  bridge.finalizeTurnStop(s, existingTurn)
-                }
-              } else if (!existingTurn.flushTimer && existingTurn.pendingMcpCalls.size > 0) {
-                bridge.scheduleFlushToolCalls(s, existingTurn)
-              }
+              bridge.markSteersDelivered(existingTurn, options)
+              bridge.continueAttachedStep(s, existingTurn)
             })
             return { stream }
           }
-
+        }
+        // The request delivering a message steered into agy: it continues the running turn
+        // (output agy produced meanwhile was kept for it), never a new prompt.
+        if (existingTurn && existingTurn === s.activeTurn && bridge.continuesSteeredTurn(existingTurn, options)) {
+          const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
+            clearTimeout(existingTurn.steerAttachTimer)
+            existingTurn.detachedForSteer = false
+            while (existingTurn.bufferedParts.length > 0) {
+              controller.enqueue(existingTurn.bufferedParts.shift()!)
+            }
+            bridge.markSteersDelivered(existingTurn, options)
+            bridge.continueAttachedStep(s, existingTurn)
+          })
+          return { stream }
+        }
+        if (existingTurn) {
           // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
           await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
-        } else if (existingTurn) {
-          await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
+        }
+        // A message already steered into agy and answered in its turn (e.g. switched to "queue",
+        // so OpenCode delivers it only after that turn): nothing to send again.
+        const latestUser = latestUserMessageId(options)
+        if (latestUser && s.steeredMessages?.has(latestUser)) {
+          s.steeredMessages.delete(latestUser)
+          return { stream: bridge.createEmptyStream("already_steered") }
         }
 
         if (isSyntheticRestartAfterError(options.prompt)) {
@@ -3977,7 +4172,16 @@ export class SessionBridgeManager {
             if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
             void bridge.runPreambleDeliveredSet(s.sessionID, acpSessionId)
           }
-          const pending = proc.prompt(acpSessionId, promptBlocks)
+          turn.promptSent = true
+          watchPrompt(proc.prompt(acpSessionId, promptBlocks))
+        }
+        /**
+         * Follows a prompt of this turn: the first, or one sent for a steered message (`steerId`).
+         * agy ends a running prompt when the next one arrives and carries on in that one, so only
+         * the latest prompt's result ends the turn.
+         */
+        const watchPrompt = (pending: Promise<AcpPromptResult>, steerId?: string) => {
+          const seq = (turn.promptSeq = (turn.promptSeq ?? 0) + 1)
           // Track the in-flight prompt so a follow-up turn waits for a
           // cancelled prompt to settle server-side before sending a new one
           // on the same live proc. Never rejects; clears itself on settle.
@@ -3992,14 +4196,15 @@ export class SessionBridgeManager {
           s.settlingPrompt = tracked
           pending
             .then((res) => {
+              // Only a turn that really ran counts (a cancelled one retries the handoff).
+              if (seq === 1 && handoffCheckpoint !== undefined && (res as any)?.stopReason !== "cancelled") {
+                bridge.markCheckpointHandled(sessionID, handoffCheckpoint)
+              }
+              if (seq !== turn.promptSeq) return
               if (turn.abortedOnApiError || bridge.disposed) return
               bridge.endSubagentActivity(s, turn, res?.stopReason === "cancelled" ? "cancelled" : "completed")
               turn.promptSettled = true
               turn.promptResult = res
-              // Only a turn that really ran counts (a cancelled one retries the handoff).
-              if (handoffCheckpoint !== undefined && (res as any)?.stopReason !== "cancelled") {
-                bridge.markCheckpointHandled(sessionID, handoffCheckpoint)
-              }
               s.lastError = null
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)
@@ -4024,6 +4229,9 @@ export class SessionBridgeManager {
               }
             })
             .catch((err) => {
+              // A steered message agy never answered: a later request sends it again.
+              if (steerId !== undefined) s.steeredMessages?.delete(steerId)
+              if (seq !== turn.promptSeq) return
               if (turn.abortedOnApiError || bridge.disposed) return
               const exitHandled = proc.isClosed && s.activeTurn !== turn
               // Everything below surfaces this message (UI, RPC state, storage, tool results to agy).
@@ -4115,6 +4323,7 @@ export class SessionBridgeManager {
               bridge.notifyChanged(sessionID)
             })
         }
+        turn.watchPrompt = watchPrompt
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           if (options.abortSignal?.aborted) return

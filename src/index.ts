@@ -297,6 +297,13 @@ export default Plugin.define({
             annotateForeignCheckpoint(input.messages as any[], input.model.providerID)
             // This profile's own checkpoint for a known agy session: agy compacts once for it.
             annotateOwnCheckpoint(input.messages as any[], input.model.providerID)
+            // User messages carry their OpenCode IDs, so doStream tells a steered message agy
+            // already has (and new input) apart by ID, not by position.
+            input.messages = input.messages.map((message: any) =>
+              message.role === "user" && typeof message.id === "string"
+                ? { ...message, providerMetadata: { ...message.providerMetadata, antigravityAcp: { messageId: message.id } } }
+                : message,
+            ) as any
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -539,7 +546,14 @@ export default Plugin.define({
       yield* Effect.forkScoped(
         ctx.event
           .subscribe({
-            types: ["session.execution.interrupted", "session.execution.failed", "session.deleted"],
+            types: [
+              "session.execution.interrupted",
+              "session.execution.failed",
+              "session.deleted",
+              "session.inbox.enqueued",
+              "session.inbox.cancelled",
+              "session.inbox.delivery.changed",
+            ],
           })
           .pipe(
             Stream.runForEach((evt: any) => {
@@ -549,6 +563,24 @@ export default Plugin.define({
               }
               const targets = [...runtimes.values()].filter((rt) => rt.bridge.hasSession(sid))
               if (targets.length === 0) return Effect.void
+              // Send now: a text-only message sent while a turn runs goes to agy at once (files,
+              // skills and agents wait for OpenCode's own delivery).
+              const inboxID = evt.data.inboxID
+              if (evt.type === "session.inbox.enqueued") {
+                const item = evt.data.item
+                const payload = item?.payload
+                if (item?.type === "user" && item.delivery === "steer" && typeof payload?.text === "string" &&
+                    !payload.files?.length && !payload.skills?.length && !payload.agents?.length) {
+                  return Effect.sync(() => void targets.some((rt) => rt.bridge.steerSession(sid, inboxID, payload.text)))
+                }
+                return Effect.void
+              }
+              if (evt.type === "session.inbox.cancelled") {
+                return Effect.sync(() => targets.forEach((rt) => rt.bridge.cancelSteer(sid, inboxID)))
+              }
+              if (evt.type === "session.inbox.delivery.changed") {
+                return Effect.sync(() => targets.forEach((rt) => rt.bridge.steerDeliveryChanged(sid, inboxID, evt.data.delivery)))
+              }
               return Effect.promise(async () => {
                 await Promise.allSettled(
                   targets.map((rt) =>

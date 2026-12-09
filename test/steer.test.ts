@@ -1,0 +1,360 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { Effect, Stream } from "effect"
+import plugin from "../src/index.js"
+import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+
+let previousPreamble: string | undefined
+beforeEach(() => {
+  previousPreamble = process.env.ANTIGRAVITY_ACP_PREAMBLE
+  process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
+})
+afterEach(() => {
+  if (previousPreamble === undefined) delete process.env.ANTIGRAVITY_ACP_PREAMBLE
+  else process.env.ANTIGRAVITY_ACP_PREAMBLE = previousPreamble
+  resetSharedCatalogForTests()
+})
+
+const SID = "ses-steer"
+const tick = (ms = 0) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function makeMockCtx() {
+  const store = new Map<string, unknown>()
+  return {
+    location: { directory: "/tmp/acp-test-dir" },
+    storage: {
+      get: (k: string) => Effect.succeed(store.get(k)),
+      set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+      remove: (k: string) => Effect.sync(() => void store.delete(k)),
+    },
+    session: { get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }), update: () => Effect.void },
+    permission: { assert: () => Effect.void },
+  } as any
+}
+
+interface SentPrompt {
+  readonly text: string
+  readonly resolve: (value: any) => void
+  readonly reject: (error: Error) => void
+}
+
+function makeBridge(options: { steerAttachMs?: number } = {}) {
+  const prompts: SentPrompt[] = []
+  const cancels: string[] = []
+  let onUpdate!: (sid: string, update: any) => void
+  const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    steerAttachMs: options.steerAttachMs,
+    createProc: (opts: any) => {
+      onUpdate = opts.onUpdate
+      return {
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-steer" }),
+        resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+        setModel: async () => {}, setMode: async () => {}, setConfigOption: async () => {},
+        closeSession: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        cancel: async (sid: string) => {
+          cancels.push(sid)
+          for (const p of prompts) p.resolve({ stopReason: "cancelled" })
+        },
+        prompt: (_sid: string, blocks: any[]) => new Promise((resolve, reject) => {
+          prompts.push({ text: blocks.map((b) => b.text).join(""), resolve, reject })
+        }),
+      } as any
+    },
+  })
+  const update = (u: any) => onUpdate("acp-steer", u)
+  return { bridge, prompts, cancels, update }
+}
+
+const user = (text: string, id?: string) => ({
+  role: "user",
+  content: [{ type: "text", text }],
+  ...(id ? { providerOptions: { antigravityAcp: { messageId: id } } } : {}),
+})
+const reply = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] })
+const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
+
+/** Reads a stream in the background; `parts` fills as they arrive. */
+function collect(stream: ReadableStream<any>) {
+  const parts: any[] = []
+  const reader = stream.getReader()
+  const done = (async () => {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) return parts
+      parts.push(value)
+    }
+  })()
+  return { parts, done }
+}
+
+async function step(bridge: SessionBridgeManager, prompt: any[]) {
+  const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+    prompt, headers: { "x-opencode-session-id": SID },
+  } as any)
+  return collect(stream)
+}
+
+const texts = (parts: any[]) => parts.filter((p) => p.type === "text-delta").map((p) => p.delta)
+const finishes = (parts: any[]) => parts.filter((p) => p.type === "finish").map((p) => p.finishReason.raw)
+
+describe("Send now", () => {
+  test("a steered message goes to agy at once; the step ends and the next request continues the same agy turn", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
+      expect(bridge.steerSession(SID, "msg_s1", "also do X")).toBe(true)
+      await first.done
+      expect(prompts.map((p) => p.text)).toEqual(["go", "also do X"])
+      expect(texts(first.parts)).toEqual(["working"])
+      expect(finishes(first.parts)).toEqual(["steer"])
+      // agy ends the first prompt for the second one: not the end of the turn.
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await tick()
+      update(chunk("did X too"))
+      const second = await step(bridge, [user("go", "msg_u1"), reply("working"), user("also do X", "msg_s1")])
+      await tick()
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(prompts).toHaveLength(2)
+      expect(texts(second.parts)).toEqual(["did X too"])
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+      expect(bridge.getState(SID).busy).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("the step never ends between a native tool's call and its result", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      update({ sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "sleep 5" } })
+      expect(bridge.steerSession(SID, "msg_s1", "still there?")).toBe(true)
+      await tick(20)
+      expect(finishes(first.parts)).toEqual([])
+      update({ sessionUpdate: "tool_call_update", toolCallId: "run", status: "completed", rawOutput: "slept" })
+      await first.done
+      const order = first.parts.map((p) => p.type).filter((t) => t === "tool-call" || t === "tool-result" || t === "finish")
+      expect(order).toEqual(["tool-call", "tool-result", "finish"])
+      expect(finishes(first.parts)).toEqual(["steer"])
+      expect(prompts.map((p) => p.text)).toEqual(["go", "still there?"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a message sent as the turn finishes is left to OpenCode (a follow-up turn)", async () => {
+    const { bridge, prompts } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      expect(bridge.steerSession(SID, "msg_s1", "late")).toBe(false)
+      expect(prompts).toHaveLength(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("several steered messages: one hand-over, one continuation", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      expect(bridge.steerSession(SID, "msg_s1", "one")).toBe(true)
+      expect(bridge.steerSession(SID, "msg_s2", "two")).toBe(true)
+      expect(bridge.steerSession(SID, "msg_s1", "one")).toBe(true)
+      await first.done
+      expect(prompts.map((p) => p.text)).toEqual(["go", "one", "two"])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      prompts[1].resolve({ stopReason: "end_turn" })
+      update(chunk("both"))
+      const second = await step(bridge, [user("go", "msg_u1"), user("one", "msg_s1"), user("two", "msg_s2")])
+      await tick()
+      prompts[2].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(texts(second.parts)).toEqual(["both"])
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a message switched to queue isn't handed over, and isn't sent again when OpenCode delivers it", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      update({ sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "x" } })
+      expect(bridge.steerSession(SID, "msg_s1", "queued")).toBe(true)
+      bridge.steerDeliveryChanged(SID, "msg_s1", "queue")
+      update({ sessionUpdate: "tool_call_update", toolCallId: "run", status: "completed", rawOutput: "ok" })
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await tick()
+      update(chunk("answered"))
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await first.done
+      expect(finishes(first.parts)).toEqual(["end_turn"])
+      expect(texts(first.parts)).toEqual(["answered"])
+      const later = await step(bridge, [user("go", "msg_u1"), reply("answered"), user("queued", "msg_s1")])
+      await later.done
+      expect(prompts).toHaveLength(2)
+      expect(finishes(later.parts)).toEqual(["already_steered"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a queued message delivered after the hand-over continues the turn", async () => {
+    const { bridge, prompts } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      bridge.steerSession(SID, "msg_s1", "queued later")
+      await first.done
+      bridge.steerDeliveryChanged(SID, "msg_s1", "queue")
+      const second = await step(bridge, [user("go", "msg_u1"), user("queued later", "msg_s1")])
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(prompts).toHaveLength(2)
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a steered message taken back before the boundary doesn't end the step", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      update({ sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "x" } })
+      bridge.steerSession(SID, "msg_s1", "never mind")
+      bridge.cancelSteer(SID, "msg_s1")
+      update({ sessionUpdate: "tool_call_update", toolCallId: "run", status: "completed", rawOutput: "ok" })
+      await tick(20)
+      expect(finishes(first.parts)).toEqual([])
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await first.done
+      expect(finishes(first.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Stop during the hand-over cancels agy; the message is sent again if OpenCode delivers it later", async () => {
+    const { bridge, prompts, cancels } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      bridge.steerSession(SID, "msg_s1", "again")
+      await first.done
+      await bridge.handleInterrupt(SID, "Interrupted by user")
+      expect(cancels).toEqual(["acp-steer"])
+      expect(bridge.getState(SID).busy).toBe(false)
+      const next = await step(bridge, [user("go", "msg_u1"), user("again", "msg_s1")])
+      await tick()
+      expect(prompts.map((p) => p.text)).toEqual(["go", "again", "again"])
+      prompts[2].resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("no next request after the hand-over: the turn is stopped after a bound", async () => {
+    const { bridge, cancels } = makeBridge({ steerAttachMs: 40 })
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      bridge.steerSession(SID, "msg_s1", "x")
+      await first.done
+      expect(bridge.getState(SID).busy).toBe(true)
+      await tick(80)
+      expect(cancels).toEqual(["acp-steer"])
+      expect(bridge.getState(SID).busy).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("the turn ending while handed over finishes in the continuation", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      bridge.steerSession(SID, "msg_s1", "x")
+      await first.done
+      prompts[0].resolve({ stopReason: "end_turn" })
+      update(chunk("final"))
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await tick()
+      const second = await step(bridge, [user("go", "msg_u1"), user("x", "msg_s1")])
+      await second.done
+      expect(texts(second.parts)).toEqual(["final"])
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+      expect(bridge.getState(SID).busy).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
+describe("Send now wiring", () => {
+  test("text-only steer items reach the bridge, others don't; user messages are tagged with their IDs", async () => {
+    const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
+    const has = spyOn(SessionBridgeManager.prototype, "hasSession").mockReturnValue(true)
+    const steered: unknown[][] = []
+    const steer = spyOn(SessionBridgeManager.prototype, "steerSession").mockImplementation((...args: any[]) => {
+      steered.push(args)
+      return true
+    })
+    const cancelled: unknown[][] = []
+    const cancel = spyOn(SessionBridgeManager.prototype, "cancelSteer").mockImplementation((...args: any[]) => void cancelled.push(args))
+    const changed: unknown[][] = []
+    const change = spyOn(SessionBridgeManager.prototype, "steerDeliveryChanged").mockImplementation((...args: any[]) => void changed.push(args))
+    const event = (type: string, data: any) => ({ type, data: { sessionID: SID, ...data } })
+    const events = [
+      event("session.inbox.enqueued", { inboxID: "msg_a", item: { type: "user", delivery: "steer", payload: { text: "now" } } }),
+      event("session.inbox.enqueued", { inboxID: "msg_b", item: { type: "user", delivery: "steer", payload: { text: "file", files: [{}] } } }),
+      event("session.inbox.enqueued", { inboxID: "msg_c", item: { type: "user", delivery: "queue", payload: { text: "later" } } }),
+      event("session.inbox.cancelled", { inboxID: "msg_a" }),
+      event("session.inbox.delivery.changed", { inboxID: "msg_a", delivery: "queue" }),
+    ]
+    const ctx = {
+      options: { profiles: [{ id: "antigravity-acp", runner: { type: "native" } }] },
+      location: { directory: process.cwd() },
+      storage: {
+        get: (key: string) => Effect.succeed(key.endsWith(":model-catalog:v1")
+          ? { updatedAt: Date.now(), models: [{ id: "gemini-4-neon", name: "Neon", family: "gemini", defaultAcpModelId: "gemini-4-neon", variants: [] }] }
+          : undefined),
+        set: () => Effect.void,
+      },
+      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      session: { get: () => Effect.succeed({}), hook: (name: string, hook: any) => Effect.sync(() => void hooks.set(name, hook)) },
+      agent: { transform: () => Effect.void, reload: () => Effect.void },
+      event: { subscribe: () => Stream.fromIterable(events) },
+      rpc: { register: () => Effect.succeed({ events: { emit: () => Effect.void } }) },
+    }
+    const previousConfigDir = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = `${process.cwd()}/test/nonexistent-steer-config`
+    try {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        yield* plugin.effect(ctx as any) as any
+        yield* Effect.promise(() => tick(20))
+        const context: any = {
+          sessionID: SID, model: { providerID: "antigravity-acp", modelID: "gemini-4-neon" }, agent: "build", tools: {}, system: [],
+          messages: [{ id: "msg_u1", role: "user", content: [{ type: "text", text: "hi" }] }],
+        }
+        yield* hooks.get("context")!(context)
+        expect(context.messages[0].providerMetadata).toEqual({ antigravityAcp: { messageId: "msg_u1" } })
+      })))
+      expect(steered).toEqual([[SID, "msg_a", "now"]])
+      expect(cancelled).toEqual([[SID, "msg_a"]])
+      expect(changed).toEqual([[SID, "msg_a", "queue"]])
+    } finally {
+      has.mockRestore()
+      steer.mockRestore()
+      cancel.mockRestore()
+      change.mockRestore()
+      if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = previousConfigDir
+    }
+  })
+})
