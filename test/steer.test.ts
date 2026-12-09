@@ -41,11 +41,13 @@ function makeBridge(options: { steerAttachMs?: number } = {}) {
   const prompts: SentPrompt[] = []
   const cancels: string[] = []
   let onUpdate!: (sid: string, update: any) => void
+  let onExit!: (code: number | null, signal: null, tail: string) => void
   const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
     discoverModels: async () => [],
     steerAttachMs: options.steerAttachMs,
     createProc: (opts: any) => {
       onUpdate = opts.onUpdate
+      onExit = opts.onExit
       return {
         isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
         newSession: async () => ({ sessionId: "acp-steer" }),
@@ -63,7 +65,8 @@ function makeBridge(options: { steerAttachMs?: number } = {}) {
     },
   })
   const update = (u: any) => onUpdate("acp-steer", u)
-  return { bridge, prompts, cancels, update }
+  const exit = () => onExit(1, null, "crashed")
+  return { bridge, prompts, cancels, update, exit }
 }
 
 const user = (text: string, id?: string) => ({
@@ -121,6 +124,29 @@ describe("Send now", () => {
       expect(texts(second.parts)).toEqual(["did X too"])
       expect(finishes(second.parts)).toEqual(["end_turn"])
       expect(bridge.getState(SID).busy).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a retry after the continued turn failed sends the steered message again", async () => {
+    const { bridge, prompts, exit } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      bridge.steerSession(SID, "msg_s1", "also do X")
+      await first.done
+      const continued = [user("go", "msg_u1"), user("also do X", "msg_s1")]
+      const second = await step(bridge, continued)
+      await tick()
+      exit()
+      await second.done
+      expect(second.parts.some((p) => p.type === "error")).toBe(true)
+      const retry = await step(bridge, continued)
+      await tick(20)
+      expect(prompts.map((p) => p.text)).toEqual(["go", "also do X", "also do X"])
+      prompts[2].resolve({ stopReason: "end_turn" })
+      await retry.done
+      expect(finishes(retry.parts)).toEqual(["end_turn"])
     } finally {
       await bridge.disposeAll()
     }

@@ -228,6 +228,11 @@ interface ActiveTurn {
   watchPrompt?: (pending: Promise<AcpPromptResult>, steerId?: string) => void
   /** Steered messages agy has that OpenCode hasn't delivered in a request yet (inbox IDs). */
   awaitingDelivery?: Set<string>
+  /**
+   * Messages agy has that a request of this turn delivered (steered, or sent with a step): never
+   * sent again within the turn. Not remembered past it, so a retry of the turn sends them again.
+   */
+  deliveredSteers?: Set<string>
   /** Of those, the ones the current step still ends for, at its first safe boundary. */
   handOverDue?: Set<string>
   /** The step ended for a steered message: OpenCode's next request continues this turn. */
@@ -3560,11 +3565,15 @@ export class SessionBridgeManager {
     turn.steerAttachTimer.unref?.()
   }
 
-  /** Steered messages this request delivers: no longer awaited, and no step ends for them. */
-  private markSteersDelivered(turn: ActiveTurn, options: LanguageModelV3CallOptions): void {
+  /**
+   * Steered messages this request delivers: no longer awaited, and no step ends for them. They are
+   * now part of this turn's request, so a retry of the turn (after an error) sends them again.
+   */
+  private markSteersDelivered(s: BridgeSession, turn: ActiveTurn, options: LanguageModelV3CallOptions): void {
     for (const id of userMessageIds(options)) {
       turn.awaitingDelivery?.delete(id)
       turn.handOverDue?.delete(id)
+      if (s.steeredMessages?.delete(id)) (turn.deliveredSteers ??= new Set()).add(id)
     }
   }
 
@@ -3588,7 +3597,7 @@ export class SessionBridgeManager {
     if (own < 0) return
     const fresh = prompt.slice(own + 1).filter((message) => {
       const id = tagged(message)
-      return id !== undefined && !s.steeredMessages?.has(id) && !isCheckpointMessage(message)
+      return id !== undefined && !s.steeredMessages?.has(id) && !turn.deliveredSteers?.has(id) && !isCheckpointMessage(message)
     })
     if (fresh.length === 0) return
     const attachments = this.attachmentOptions(s.sessionID, proc)
@@ -3599,9 +3608,9 @@ export class SessionBridgeManager {
     } catch {
       return
     }
-    const steered = (s.steeredMessages ??= new Set())
-    for (const message of fresh) steered.add(tagged(message)!)
-    while (steered.size > MAX_STEER_IDS) steered.delete(steered.values().next().value!)
+    // Delivered by this request: agy has them for the rest of the turn.
+    const delivered = (turn.deliveredSteers ??= new Set())
+    for (const message of fresh) delivered.add(tagged(message)!)
     if (turn.promptSettled) {
       turn.promptSettled = false
       turn.promptResult = undefined
@@ -3889,7 +3898,7 @@ export class SessionBridgeManager {
                 }
               }
 
-              bridge.markSteersDelivered(existingTurn, options)
+              bridge.markSteersDelivered(s, existingTurn, options)
               bridge.admitNewInput(s, existingTurn, options)
               bridge.continueAttachedStep(s, existingTurn)
             })
@@ -3905,7 +3914,7 @@ export class SessionBridgeManager {
             while (existingTurn.bufferedParts.length > 0) {
               controller.enqueue(existingTurn.bufferedParts.shift()!)
             }
-            bridge.markSteersDelivered(existingTurn, options)
+            bridge.markSteersDelivered(s, existingTurn, options)
             bridge.admitNewInput(s, existingTurn, options)
             bridge.continueAttachedStep(s, existingTurn)
           })
@@ -4285,7 +4294,10 @@ export class SessionBridgeManager {
             })
             .catch((err) => {
               // A steered message agy never answered: a later request sends it again.
-              if (steerId !== undefined) s.steeredMessages?.delete(steerId)
+              if (steerId !== undefined) {
+                s.steeredMessages?.delete(steerId)
+                turn.deliveredSteers?.delete(steerId)
+              }
               if (seq !== turn.promptSeq) return
               if (turn.abortedOnApiError || bridge.disposed) return
               const exitHandled = proc.isClosed && s.activeTurn !== turn
