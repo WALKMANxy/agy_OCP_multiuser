@@ -6,6 +6,7 @@ import {
   AGY_COMPACTION_METADATA_KEY,
   buildCompactionSummary,
   annotateForeignCheckpoint,
+  annotateOwnCheckpoint,
   findUnansweredForeignCheckpoint,
   hasUnseenNonAcpAssistantHistory,
   lastTurnIsOwnReply,
@@ -294,6 +295,8 @@ export default Plugin.define({
             // Marks an unanswered foreign checkpoint inside this request's own prompt, so
             // doStream decides the handoff for exactly this request.
             annotateForeignCheckpoint(input.messages as any[], input.model.providerID)
+            // This profile's own checkpoint for a known agy session: agy compacts once for it.
+            annotateOwnCheckpoint(input.messages as any[], input.model.providerID)
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,
@@ -310,9 +313,11 @@ export default Plugin.define({
         }),
       )
 
-      // agy keeps the full context in its own session and compacts it itself, so answer
-      // OpenCode's compaction locally: a template-shaped digest (kept for other models)
-      // without a model call. The metadata marks the checkpoint as this profile's own.
+      // agy keeps the full context in its own session, so answer OpenCode's compaction locally:
+      // a template-shaped digest (kept for other models) without a model call. The metadata
+      // marks the checkpoint as this profile's own, for the agy session that saw it: once
+      // OpenCode applies it, the next turn has that session compact (see doStream). No side
+      // effects here: OpenCode also precomputes summaries it may never apply.
       yield* ctx.session.hook("compaction", (input) =>
         Effect.sync(() => {
           const rt = runtimes.get(input.model.providerID)
@@ -327,9 +332,12 @@ export default Plugin.define({
             !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
             !findUnansweredForeignCheckpoint(messages, providerId) &&
             lastTurnIsOwnReply(messages, providerId)
+          const acpSessionId = seenByAgy ? rt.bridge.checkpointOwner(input.sessionID) : undefined
           input.result = {
             summary: buildCompactionSummary(messages),
-            ...(seenByAgy ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId } } } : {}),
+            ...(seenByAgy
+              ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId, ...(acpSessionId ? { acpSessionId } : {}) } } }
+              : {}),
           }
         }),
       )

@@ -1,0 +1,266 @@
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
+import { Effect, Stream } from "effect"
+import {
+  AGY_COMPACTION_METADATA_KEY,
+  annotateOwnCheckpoint,
+  buildThinAcpPromptBlocks,
+  findForeignCheckpointAnnotation,
+  findOwnCheckpointAnnotation,
+} from "../src/history-sanitizer.js"
+import plugin from "../src/index.js"
+import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+
+let previousPreamble: string | undefined
+beforeEach(() => {
+  previousPreamble = process.env.ANTIGRAVITY_ACP_PREAMBLE
+  process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
+})
+afterEach(() => {
+  if (previousPreamble === undefined) delete process.env.ANTIGRAVITY_ACP_PREAMBLE
+  else process.env.ANTIGRAVITY_ACP_PREAMBLE = previousPreamble
+  resetSharedCatalogForTests()
+})
+
+const PROFILE = "antigravity-acp"
+const SID = "ses-compact"
+const CHECKPOINT_TEXT = "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nsummary\n</summary>\n</conversation-checkpoint>"
+
+function makeMockCtx(store = new Map<string, unknown>()) {
+  return {
+    location: { directory: "/tmp/acp-test-dir" },
+    storage: {
+      get: (k: string) => Effect.succeed(store.get(k)),
+      set: (k: string, v: unknown) => Effect.sync(() => void store.set(k, v)),
+      remove: (k: string) => Effect.sync(() => void store.delete(k)),
+    },
+    session: { get: () => Effect.succeed({ location: { directory: "/tmp/acp-test-dir" } }), update: () => Effect.void },
+    permission: { assert: () => Effect.void },
+  } as any
+}
+
+/** A request whose context hook annotated an own checkpoint for agy session `acpSessionId`. */
+function promptFromCheckpoint(acpSessionId: string, text = "next", checkpointId = "msg_cp1") {
+  const messages: any[] = [
+    { id: checkpointId, role: "user", content: [{ type: "text", text: CHECKPOINT_TEXT }], metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: PROFILE, acpSessionId } } },
+    { id: "msg_u2", role: "user", content: [{ type: "text", text }] },
+  ]
+  annotateOwnCheckpoint(messages, PROFILE)
+  return messages.map(({ id: _id, metadata: _metadata, ...message }) => message)
+}
+
+type PromptFn = (sid: string, blocks: any[], update: (u: any) => void) => Promise<any>
+
+function makeBridge(prompt: PromptFn, options: { compactionWaitMs?: number; store?: Map<string, unknown> } = {}) {
+  const store = options.store ?? new Map<string, unknown>([[`${PROFILE}:session:${SID}`, "acp-1"]])
+  const sent: string[] = []
+  const cancels: string[] = []
+  const bridge = new SessionBridgeManager(makeMockCtx(store), "/tmp/acp-test-dir", undefined, {
+    discoverModels: async () => [],
+    compactionWaitMs: options.compactionWaitMs,
+    createProc: ({ onUpdate }: any) => ({
+      isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+      newSession: async () => ({ sessionId: "acp-new" }),
+      resumeSession: async (params: any) => ({ sessionId: params.sessionId }),
+      setModel: async () => {}, setMode: async () => {}, setConfigOption: async () => {},
+      closeSession: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+      cancel: async (sid: string) => { cancels.push(sid) },
+      prompt: (sid: string, blocks: any[]) => {
+        sent.push(blocks.map((b) => b.text).join(""))
+        return prompt(sid, blocks, (u) => onUpdate?.(sid, u))
+      },
+    }) as any,
+  })
+  return { bridge, sent, cancels, store }
+}
+
+async function run(bridge: SessionBridgeManager, prompt: any[]) {
+  const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+    prompt, headers: { "x-opencode-session-id": SID },
+  } as any)
+  return Array.fromAsync(stream as any) as Promise<any[]>
+}
+
+const progress = (parts: any[]) => parts
+  .filter((p) => p.type === "reasoning-delta" && String(p.id).startsWith("p_"))
+  .flatMap((p) => p.delta.trimEnd().split("\n"))
+
+const isCompact = (blocks: any[]) => blocks.length === 1 && blocks[0].text === "/compact"
+
+describe("own checkpoint annotation", () => {
+  test("names the agy session and checkpoint, and never reaches agy as text", () => {
+    const prompt = promptFromCheckpoint("acp-1")
+    expect(findOwnCheckpointAnnotation(prompt as any)).toEqual({ id: "acp-1.msg_cp1", acpSessionId: "acp-1" })
+    expect(findForeignCheckpointAnnotation(prompt as any)).toBeUndefined()
+    const asLatest = [prompt[0]]
+    expect(buildThinAcpPromptBlocks(asLatest as any).map((b: any) => b.text).join("")).not.toContain("agy-own-checkpoint")
+  })
+
+  test("a checkpoint without an agy session, or from another profile, is not annotated", () => {
+    const messages: any[] = [{ id: "c", role: "user", content: [{ type: "text", text: CHECKPOINT_TEXT }], metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: PROFILE } } }]
+    expect(annotateOwnCheckpoint(messages, PROFILE)).toBeUndefined()
+    messages[0].metadata[AGY_COMPACTION_METADATA_KEY] = { profileId: "antigravity-acp-other", acpSessionId: "acp-1" }
+    expect(annotateOwnCheckpoint(messages, PROFILE)).toBeUndefined()
+  })
+})
+
+describe("agy compacts at the checkpoint OpenCode applied", () => {
+  test("sends /compact first, once, then the user's message, and ignores the /compact turn's usage", async () => {
+    const { bridge, sent } = makeBridge(async (_sid, blocks, update) => {
+      update({ sessionUpdate: "usage_update", used: isCompact(blocks) ? 78_509 : 10_853, size: 1_048_576 })
+      if (isCompact(blocks)) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "compacted text" } })
+      else update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } })
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const parts = await run(bridge, promptFromCheckpoint("acp-1"))
+      expect(sent).toEqual(["/compact", "next"])
+      expect(progress(parts)).toEqual(["Compacting context…", "Context compacted"])
+      expect(parts.filter((p) => p.type === "text-delta").map((p) => p.delta)).toEqual(["answer"])
+      expect(parts.at(-1)).toMatchObject({ type: "finish", usage: { raw: { contextUsed: 10_853 } } })
+      // The same checkpoint again (the next turn): agy is not asked twice.
+      await run(bridge, promptFromCheckpoint("acp-1", "again"))
+      expect(sent).toEqual(["/compact", "next", "again"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("the attempt is remembered across a plugin reload", async () => {
+    const store = new Map<string, unknown>([[`${PROFILE}:session:${SID}`, "acp-1"]])
+    const ok = async () => ({ stopReason: "end_turn" })
+    const first = makeBridge(ok, { store })
+    await run(first.bridge, promptFromCheckpoint("acp-1"))
+    await first.bridge.disposeAll()
+    const second = makeBridge(ok, { store })
+    try {
+      await run(second.bridge, promptFromCheckpoint("acp-1", "after reload"))
+      expect(second.sent).toEqual(["after reload"])
+    } finally {
+      await second.bridge.disposeAll()
+    }
+  })
+
+  test("a checkpoint made for another agy session is not compacted for", async () => {
+    const { bridge, sent } = makeBridge(async () => ({ stopReason: "end_turn" }))
+    try {
+      await run(bridge, promptFromCheckpoint("acp-old"))
+      expect(sent).toEqual(["next"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a failed /compact still sends the user's message, with a status line, and is not retried", async () => {
+    const { bridge, sent } = makeBridge(async (_sid, blocks) => {
+      if (isCompact(blocks)) throw new Error("compact failed")
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const parts = await run(bridge, promptFromCheckpoint("acp-1"))
+      expect(sent).toEqual(["/compact", "next"])
+      expect(progress(parts)).toEqual(["Compacting context…", "agy could not compact the context; continuing with your message."])
+      expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop" } })
+      await run(bridge, promptFromCheckpoint("acp-1", "again"))
+      expect(sent).toEqual(["/compact", "next", "again"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a /compact that takes too long is not waited for past the bound", async () => {
+    const { bridge, sent } = makeBridge(async (_sid, blocks) => {
+      if (isCompact(blocks)) return new Promise(() => {})
+      return { stopReason: "end_turn" }
+    }, { compactionWaitMs: 50 })
+    try {
+      const parts = await run(bridge, promptFromCheckpoint("acp-1"))
+      expect(sent).toEqual(["/compact", "next"])
+      expect(progress(parts).at(-1)).toBe("agy's compaction is taking too long; continuing with your message.")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Stop during the compaction cancels it and never sends the user's message", async () => {
+    let settleCompact!: (value: any) => void
+    const { bridge, sent, cancels } = makeBridge(async (_sid, blocks) => {
+      if (isCompact(blocks)) return new Promise((resolve) => { settleCompact = resolve })
+      return { stopReason: "end_turn" }
+    })
+    try {
+      const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        prompt: promptFromCheckpoint("acp-1"), headers: { "x-opencode-session-id": SID },
+      } as any)
+      const reading = Array.fromAsync(stream as any).catch(() => [])
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      await bridge.handleInterrupt(SID, "Interrupted by user")
+      settleCompact({ stopReason: "cancelled" })
+      await reading
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(cancels).toEqual(["acp-1"])
+      expect(sent).toEqual(["/compact"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
+describe("compaction hook", () => {
+  test("marks the checkpoint with the chat's agy session, and the context hook annotates it", async () => {
+    const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
+    const owner = spyOn(SessionBridgeManager.prototype, "checkpointOwner").mockReturnValue("acp-1")
+    const ctx = {
+      options: { profiles: [{ id: PROFILE, runner: { type: "native" } }] },
+      location: { directory: process.cwd() },
+      storage: {
+        get: (key: string) => Effect.succeed(key.endsWith(":model-catalog:v1")
+          ? { updatedAt: Date.now(), models: [{ id: "gemini-4-neon", name: "Neon", family: "gemini", defaultAcpModelId: "gemini-4-neon", variants: [] }] }
+          : undefined),
+        set: () => Effect.void,
+      },
+      provider: { transform: () => Effect.void, reload: () => Effect.void },
+      aisdk: { hook: () => Effect.void },
+      session: { get: () => Effect.succeed({}), hook: (name: string, hook: any) => Effect.sync(() => void hooks.set(name, hook)) },
+      agent: { transform: () => Effect.void, reload: () => Effect.void },
+      event: { subscribe: () => Stream.empty },
+      rpc: { register: () => Effect.succeed({ events: { emit: () => Effect.void } }) },
+    }
+    const previousConfigDir = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = `${process.cwd()}/test/nonexistent-compaction-config`
+    try {
+      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+        yield* plugin.effect(ctx as any) as any
+        const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
+        const reply = { role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { [PROFILE]: { acp: true } } }] }
+        const compaction: any = { sessionID: SID, model, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }, reply] }
+        yield* hooks.get("compaction")!(compaction)
+        const metadata = compaction.result.metadata
+        expect(metadata[AGY_COMPACTION_METADATA_KEY]).toEqual({ profileId: PROFILE, acpSessionId: "acp-1" })
+        const context: any = {
+          sessionID: SID, model, agent: "build", tools: {}, system: [],
+          messages: [
+            { id: "msg_cp1", role: "user", content: [{ type: "text", text: CHECKPOINT_TEXT }], metadata },
+            { id: "msg_u2", role: "user", content: [{ type: "text", text: "next" }] },
+          ],
+        }
+        yield* hooks.get("context")!(context)
+        expect(findOwnCheckpointAnnotation(context.messages)).toEqual({ id: "acp-1.msg_cp1", acpSessionId: "acp-1" })
+      })))
+    } finally {
+      owner.mockRestore()
+      if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = previousConfigDir
+    }
+  })
+
+  test("checkpointOwner names the chat's live agy session", async () => {
+    const { bridge } = makeBridge(async () => ({ stopReason: "end_turn" }))
+    try {
+      expect(bridge.checkpointOwner(SID)).toBeUndefined()
+      await run(bridge, [{ role: "user", content: [{ type: "text", text: "hi" }] }])
+      expect(bridge.checkpointOwner(SID)).toBe("acp-1")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})

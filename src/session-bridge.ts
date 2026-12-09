@@ -40,6 +40,7 @@ import {
   buildCompactionSummary,
   deriveTitleFromPrompt,
   findForeignCheckpointAnnotation,
+  findOwnCheckpointAnnotation,
   type AttachmentOptions,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
@@ -214,6 +215,8 @@ interface ActiveTurn {
   readonly dispatchedCallIds: Set<string>
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
+  /** agy is compacting before this turn's prompt: its output and usage are not the turn's. */
+  compacting?: boolean
   abortedOnApiError?: boolean
   promptResult?: AcpPromptResult
   promptError?: Error
@@ -290,6 +293,8 @@ interface BridgeSession {
    * session instead of reusing a stale 0-tool id.
    */
   acpToolsSignature?: string
+  /** The own checkpoint agy was last asked to compact for (cached from storage). */
+  compactedCheckpoint?: string
 }
 
 interface WarmSpare {
@@ -326,6 +331,9 @@ const COOLDOWN_BUCKETS: readonly CooldownBucket[] = ["global", "claude-gpt", "ge
  * proc. If it hangs, the proc is torn down so the replacement starts clean.
  */
 const SETTLING_PROMPT_TIMEOUT_MS = 2000
+
+/** How long a turn waits for agy's `/compact` before sending the user's message anyway. */
+const COMPACTION_WAIT_MS = 5 * 60_000
 
 /**
  * Maps a model ID to its upstream quota pool. Claude & GPT models share one
@@ -667,6 +675,7 @@ export class SessionBridgeManager {
   private readonly readPreamble: typeof readAcpPreamble
   private readonly warmIdleTtlMs: number
   private readonly relayNativeWaitMs: number
+  private readonly compactionWaitMs: number
   private readonly profileId: string
   private readonly wslInterop: {
     readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -685,6 +694,7 @@ export class SessionBridgeManager {
   private readonly readDefaults: () => { readonly codeModeEnabled: boolean; readonly mode: AcpMode }
   private readonly storageKeyPrefix: string
   private readonly preambleStorageKeyPrefix: string
+  private readonly compactedStorageKeyPrefix: string
   private readonly cooldownStorageKey: string
   private readonly modelCatalogStorageKey: string
 
@@ -705,6 +715,8 @@ export class SessionBridgeManager {
       readonly warmIdleTtlMs?: number
       /** How long relayed calls wait for agy's own open tools (tests shorten it). */
       readonly relayNativeWaitMs?: number
+      /** How long a turn waits for agy's `/compact` (tests shorten it). */
+      readonly compactionWaitMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -736,6 +748,7 @@ export class SessionBridgeManager {
     }
     this.storageKeyPrefix = `${this.profileId}:session:`
     this.preambleStorageKeyPrefix = `${this.profileId}:preamble:`
+    this.compactedStorageKeyPrefix = `${this.profileId}:compacted:`
     this.cooldownStorageKey = `${this.profileId}:cooldown`
     this.modelCatalogStorageKey = `${this.profileId}:model-catalog:v1`
     this.onStateChanged = onStateChanged
@@ -772,6 +785,7 @@ export class SessionBridgeManager {
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     this.warmIdleTtlMs = options?.warmIdleTtlMs ?? WARM_IDLE_TTL_MS
     this.relayNativeWaitMs = options?.relayNativeWaitMs ?? RELAY_NATIVE_WAIT_MS
+    this.compactionWaitMs = options?.compactionWaitMs ?? COMPACTION_WAIT_MS
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
       this.catalog = slot.catalog
@@ -1910,6 +1924,9 @@ export class SessionBridgeManager {
       try {
         await Effect.runPromise(this.ctx.storage.remove(`${this.preambleStorageKeyPrefix}${sessionID}`))
       } catch {}
+      try {
+        await Effect.runPromise(this.ctx.storage.remove(`${this.compactedStorageKeyPrefix}${sessionID}`))
+      } catch {}
     } finally {
       claim?.()
     }
@@ -3007,6 +3024,8 @@ export class SessionBridgeManager {
     }
 
     if (kind === "usage_update") {
+      // The size reported for agy's `/compact` is the one from before it compacted.
+      if (s.activeTurn?.compacting) return
       if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) {
         s.lastContextUsed = update.used
       }
@@ -3014,7 +3033,7 @@ export class SessionBridgeManager {
     }
 
     const turn = s.activeTurn
-    if (!turn || turn.abortedOnApiError) return
+    if (!turn || turn.abortedOnApiError || turn.compacting) return
 
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
@@ -3364,6 +3383,64 @@ export class SessionBridgeManager {
         controller.close()
       },
     })
+  }
+
+  /** The agy session a checkpoint made now belongs to (read only: the compaction hook has no side effects). */
+  checkpointOwner(sessionID: string): string | undefined {
+    return this.sessions.get(sessionID)?.acpSessionId
+  }
+
+  /** The own checkpoint agy was last asked to compact for in this chat. */
+  private async compactedCheckpoint(s: BridgeSession): Promise<string | undefined> {
+    if (s.compactedCheckpoint === undefined) {
+      try {
+        const value = await Effect.runPromise(this.ctx.storage.get(`${this.compactedStorageKeyPrefix}${s.sessionID}`))
+        s.compactedCheckpoint ??= typeof value === "string" ? value : ""
+      } catch {
+        return undefined
+      }
+    }
+    return s.compactedCheckpoint
+  }
+
+  /**
+   * OpenCode applied a checkpoint this profile made for the turn's agy session: agy compacts
+   * with its own `/compact`, as a prompt of its own before the user's (agy is idle here). Asked
+   * once per checkpoint, whatever the outcome (no paid retries); bounded, after which the user's
+   * message goes anyway. Stop and Reset end the turn, and with it the wait.
+   */
+  private async compactForCheckpoint(s: BridgeSession, turn: ActiveTurn, proc: AcpProcess, acpSessionId: string, checkpoint: string): Promise<void> {
+    s.compactedCheckpoint = checkpoint
+    const claim = s.hold?.ref()
+    if (process.platform !== "linux" || claim) {
+      void Effect.runPromise(this.ctx.storage.set(`${this.compactedStorageKeyPrefix}${s.sessionID}`, checkpoint))
+        .catch(() => {})
+        .finally(() => claim?.())
+    }
+    turn.compacting = true
+    this.emitProgress(turn, "Compacting context…")
+    const pending = proc.prompt(acpSessionId, [{ type: "text", text: "/compact" }])
+    const tracked: Promise<void> = pending.then(
+      () => { if (s.settlingPrompt === tracked) s.settlingPrompt = undefined },
+      () => { if (s.settlingPrompt === tracked) s.settlingPrompt = undefined },
+    )
+    s.settlingPrompt = tracked
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const outcome = await Promise.race([
+      pending.then((res) => (res?.stopReason === "end_turn" ? "compacted" : "failed"), () => "failed"),
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), this.compactionWaitMs)
+        timer.unref?.()
+      }),
+    ])
+    clearTimeout(timer)
+    turn.compacting = false
+    if (s.activeTurn !== turn) return
+    this.emitProgress(turn, outcome === "compacted"
+      ? "Context compacted"
+      : outcome === "timeout"
+        ? "agy's compaction is taking too long; continuing with your message."
+        : "agy could not compact the context; continuing with your message.")
   }
 
   /** Recorded only once the handoff turn's prompt succeeded, so a failed handoff retries. */
@@ -3827,6 +3904,16 @@ export class SessionBridgeManager {
         // first prompt. On retry pendingFreshHandoff still triggers the handoff.
         const hadFreshStart = freshSession || hadPendingFresh
 
+        // OpenCode applied a checkpoint this profile made for this very agy session, and agy has
+        // not been asked to compact for it yet: it compacts before this turn's prompt.
+        const ownCheckpoint = needsHandoff || hadFreshStart ? undefined : findOwnCheckpointAnnotation(options.prompt)
+        const compactFor =
+          ownCheckpoint &&
+          ownCheckpoint.acpSessionId === acpSessionId.replace(/[^A-Za-z0-9_-]/g, "_") &&
+          (await bridge.compactedCheckpoint(s)) !== ownCheckpoint.id
+            ? ownCheckpoint.id
+            : undefined
+
         // The mode agy runs in must match the session's before prompting. A switch that failed
         // or raced (setMode RPC, warm session) leaves lastModeApplied unset: retry, also when
         // the target changes while set_mode is in flight, and refuse the turn if agy might run
@@ -3883,9 +3970,7 @@ export class SessionBridgeManager {
         s.activeTurn = turn
         bridge.notifyChanged(sessionID)
 
-        const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
-          if (options.abortSignal?.aborted) return
-          s.pendingFreshHandoff = undefined
+        const sendPrompt = () => {
           if (s.pendingPreambleSessionId === acpSessionId) {
             s.pendingPreambleSessionId = undefined
             const preamble = bridge.readPreamble(s.sessionID, s.cwd)
@@ -4029,6 +4114,15 @@ export class SessionBridgeManager {
               if (s.activeTurn === turn) s.activeTurn = undefined
               bridge.notifyChanged(sessionID)
             })
+        }
+
+        const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
+          if (options.abortSignal?.aborted) return
+          s.pendingFreshHandoff = undefined
+          if (compactFor === undefined) return sendPrompt()
+          void bridge.compactForCheckpoint(s, turn, proc, acpSessionId, compactFor).then(() => {
+            if (s.activeTurn === turn && !bridge.disposed && s.proc === proc && !proc.isClosed && s.acpSessionId === acpSessionId) sendPrompt()
+          })
         })
 
         return { stream }

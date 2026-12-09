@@ -674,13 +674,17 @@ function isCheckpointMessage(msg: any): boolean {
   return msg?.role === "user" && isCheckpointText(plainMessageText(msg))
 }
 
-/** The annotation is always its own text part with exactly this shape (see annotateForeignCheckpoint). */
-const ANNOTATION_PART_RE = /^\n<!-- agy-foreign-checkpoint:([A-Za-z0-9_-]+) -->$/
+/**
+ * The annotation is always its own text part with exactly this shape (see annotateForeignCheckpoint
+ * and annotateOwnCheckpoint).
+ */
+const ANNOTATION_PART_RE = /^\n<!-- agy-(foreign|own)-checkpoint:([A-Za-z0-9_.-]+) -->$/
 
 /** True for the separate text part the context hook appended; user text never matches as a whole part. */
-function annotationId(part: any): string | undefined {
+function annotationId(part: any, kind: "foreign" | "own" | "any" = "any"): string | undefined {
   if (part?.type !== "text" || typeof part.text !== "string") return undefined
-  return ANNOTATION_PART_RE.exec(part.text)?.[1]
+  const match = ANNOTATION_PART_RE.exec(part.text)
+  return match && (kind === "any" || match[1] === kind) ? match[2] : undefined
 }
 
 /** Drops the plugin's annotation part (a whole part, never text inside other parts). */
@@ -731,7 +735,42 @@ export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): 
     if (!isCheckpointText(plainMessageText(msg))) continue
     // Only the last part, and only as a whole part: quoted text inside the summary never counts.
     const parts = Array.isArray(msg.content) ? msg.content : []
-    return annotationId(parts[parts.length - 1])
+    return annotationId(parts[parts.length - 1], "foreign")
+  }
+  return undefined
+}
+
+const safeAnnotationPart = (value: string) => value.replace(/[^A-Za-z0-9_-]/g, "_")
+
+/**
+ * Context hook: when the latest checkpoint was made by this profile for a known agy session,
+ * append `<agy session>.<checkpoint>` to it, so doStream can have that session compact once for
+ * it. Only the checkpoint OpenCode applied is in a request: one it precomputed and never applied
+ * is not.
+ */
+export function annotateOwnCheckpoint(messages: any[], providerId: string): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (!isCheckpointMessage(msg)) continue
+    const owner = msg.metadata?.[AGY_COMPACTION_METADATA_KEY]
+    if (owner?.profileId !== providerId || typeof owner.acpSessionId !== "string" || !owner.acpSessionId) return undefined
+    const id = `${safeAnnotationPart(owner.acpSessionId)}.${safeAnnotationPart(String(msg.id ?? `checkpoint-${plainMessageText(msg).length}`))}`
+    const content = Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.content ?? "") }]
+    messages[i] = { ...msg, content: [...content, { type: "text", text: `
+<!-- agy-own-checkpoint:${id} -->` }] }
+    return id
+  }
+  return undefined
+}
+
+/** doStream: this profile's own checkpoint annotated by the request's context hook, if any. */
+export function findOwnCheckpointAnnotation(prompt: LanguageModelV3Prompt): { readonly id: string; readonly acpSessionId: string } | undefined {
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    const msg = prompt[i] as any
+    if (msg.role !== "user" || !isCheckpointText(plainMessageText(msg))) continue
+    const parts = Array.isArray(msg.content) ? msg.content : []
+    const id = annotationId(parts[parts.length - 1], "own")
+    return id ? { id, acpSessionId: id.slice(0, id.indexOf(".")) } : undefined
   }
   return undefined
 }
