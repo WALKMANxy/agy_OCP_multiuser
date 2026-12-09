@@ -282,6 +282,28 @@ describe("WSL startup failure", () => {
       spawn.mockRestore()
     }
   })
+
+  for (const path of [
+    "/usr/lib/wsl/lib/libd3d12.so",
+    "/mnt/wsl/agy.lock",
+    "/home/me/wsl/agy/dist/main.js",
+    "https://learn.microsoft.com/windows/wsl/troubleshooting",
+    "/home/me/Wsl/Service/agent",
+    "Wsl/lib/agent",
+  ]) {
+    test(`a startup crash mentioning ${path} remains an agy error`, async () => {
+      const { spawn, exit } = fakeSpawn()
+      try {
+        const proc = new AcpProcess({ cwd: process.cwd(), runner })
+        const init = proc.initialize()
+        const diagnostic = `error while loading shared libraries: ${path}`
+        exit(Buffer.from(diagnostic))
+        await expect(init).rejects.toThrow("agy acp exited unexpectedly (code=255, signal=null)")
+      } finally {
+        spawn.mockRestore()
+      }
+    })
+  }
 })
 
 for (const crashRunner of [runner, { type: "native", binaryPath: "mock-agy" }] as const) {

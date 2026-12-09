@@ -56,7 +56,7 @@ export function decodeWslOutput(bytes: Buffer = Buffer.alloc(0)): string {
   return parts.join("")
 }
 
-const WSL_ERROR_CODE = /\bWsl(?:\/[\w-]+)+\b/i
+const WSL_ERROR_CODE = /(?<![\w\/\\.-])Wsl\/[A-Z]\w*(?:\/[\w-]+)*/
 const WSL_STARTUP_DIAGNOSTIC =
   /^[ \t]*(?:Failed to attach disk\b|(?:There is )?no distribution with .+ name\b|(?:The )?(?:specified |WSL )?distribution\b[^\r\n]*\bnot registered\b)/im
 
