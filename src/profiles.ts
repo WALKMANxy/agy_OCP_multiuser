@@ -4,6 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { ACP_PROVIDER_ID } from "./history-sanitizer.js"
+import { decodeWslOutput, wslUtf8Env } from "./wsl-output.js"
 
 export type AcpRunnerConfig = (
   | { readonly type: "native"; readonly binaryPath?: string }
@@ -618,16 +619,13 @@ export function listWslDistros(platform: NodeJS.Platform = process.platform): Pr
     execFile(
       "wsl.exe",
       ["-l", "-q"],
-      { windowsHide: true, timeout: 5_000, encoding: "buffer" },
+      { windowsHide: true, timeout: 5_000, encoding: "buffer", env: wslUtf8Env() },
       (err, stdout) => {
         if (err || !stdout) {
           resolve([])
           return
         }
-        // `wsl.exe -l -q` outputs UTF-16LE on Windows; strip NUL bytes safely.
-        const decoded =
-          stdout.includes(0) ? stdout.toString("utf16le") : stdout.toString("utf8")
-        const distros = decoded
+        const distros = decodeWslOutput(stdout)
           .split(/\r?\n/)
           .map((line) => line.replace(/^\uFEFF/, "").trim())
           .filter(
@@ -657,9 +655,9 @@ export function checkWslAgyBinary(
     execFile(
       "wsl.exe",
       ["-d", distro, "--", "bash", "-lc", `command -v ${bashSingleQuote(target)}`],
-      { windowsHide: true, timeout: 8_000, encoding: "utf8" },
+      { windowsHide: true, timeout: 8_000, encoding: "buffer", env: wslUtf8Env() },
       (err, stdout, stderr) => {
-        const out = (stdout ?? "").trim()
+        const out = decodeWslOutput(stdout).trim()
         if (!err && out) {
           resolve({ installed: true, resolvedPath: out, error: null })
           return
@@ -667,7 +665,7 @@ export function checkWslAgyBinary(
         resolve({
           installed: false,
           resolvedPath: null,
-          error: (stderr ?? "").trim() || `Antigravity CLI ("${target}") was not found in WSL2 distro "${distro}".`,
+          error: decodeWslOutput(stderr).trim() || `Antigravity CLI ("${target}") was not found in WSL2 distro "${distro}".`,
         })
       },
     )

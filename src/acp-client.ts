@@ -5,6 +5,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { StringDecoder } from "node:string_decoder"
+import { decodeWslOutput, wslUtf8Env } from "./wsl-output.js"
 import type { LockHold } from "./conversation-lock.js"
 import {
   buildRunnerSpawnSpec,
@@ -421,6 +422,25 @@ interface PendingRpc {
 const MAX_STDOUT_BUFFER_BYTES = 16 * 1024 * 1024
 
 const MAX_STDERR_LINES = 200
+const MAX_DIAGNOSTIC_BYTES = 64 * 1024
+
+class OutputTail {
+  private chunks: Buffer[] = []
+  private size = 0
+
+  push(chunk: Buffer): void {
+    this.chunks.push(chunk.subarray(-MAX_DIAGNOSTIC_BYTES))
+    this.size += this.chunks.at(-1)!.length
+    if (this.size > 2 * MAX_DIAGNOSTIC_BYTES) {
+      this.chunks = [this.bytes()]
+      this.size = MAX_DIAGNOSTIC_BYTES
+    }
+  }
+
+  bytes(): Buffer {
+    return Buffer.concat(this.chunks, this.size).subarray(-MAX_DIAGNOSTIC_BYTES)
+  }
+}
 
 export type AcpAuthMethodId =
   | "oauth-personal"
@@ -526,15 +546,17 @@ export class AcpProcess {
   private pending = new Map<number, PendingRpc>()
   private buffer = ""
   private decoder = new StringDecoder("utf8")
-  private stderrDecoder = new StringDecoder("utf8")
-  private stderrLines: string[] = []
+  private stderr = new OutputTail()
   private closed = false
   private exitNotified = false
   private binary: string
   private readonly mapPath: (p: string) => string
 
   constructor(private readonly options: AcpProcessOptions) {
-    const isWsl = options.runner?.type === "wsl"
+    const runner: AcpRunnerConfig = options.binaryPath
+      ? { type: "native", binaryPath: options.binaryPath }
+      : (options.runner ?? { type: "native" })
+    const isWsl = runner.type === "wsl"
     this.mapPath = isWsl ? windowsPathToWslPath : (p) => p
 
     const agyArgs = ["acp", "--stdio", "--process-per-session"]
@@ -545,9 +567,6 @@ export class AcpProcess {
       if (dir) agyArgs.push("--add-dir", this.mapPath(dir))
     }
 
-    const runner: AcpRunnerConfig = options.binaryPath
-      ? { type: "native", binaryPath: options.binaryPath }
-      : (options.runner ?? { type: "native" })
     const spec = buildRunnerSpawnSpec(runner, agyArgs, options.cwd, () => resolveAgyBinary())
     const binary = spec.command
     this.binary = binary
@@ -556,10 +575,11 @@ export class AcpProcess {
       if (!this.unlock) throw new Error("conversation lock was already released")
     }
     try {
+      const env = applyAutoCompactOverride(buildAgySpawnEnv(), runner)
       this.proc = spawn(binary, [...spec.args], {
         cwd: spec.spawnCwd,
         stdio: ["pipe", "pipe", "pipe", ...(options.lockHold?.fds ?? [])],
-        env: applyAutoCompactOverride(buildAgySpawnEnv(), runner),
+        env: isWsl ? wslUtf8Env(env) : env,
         detached: process.platform !== "win32",
         windowsHide: true,
       }) as ChildProcessWithoutNullStreams
@@ -570,6 +590,8 @@ export class AcpProcess {
 
     this.proc.stdin.on("error", (err) => {
       this.closed = true
+      // WSL can close stdin before writing its startup diagnostics.
+      if (isWsl && (err as NodeJS.ErrnoException).code === "EPIPE") return
       this.failAllPending(err)
     })
 
@@ -597,14 +619,7 @@ export class AcpProcess {
       }
     })
 
-    this.proc.stderr.on("data", (chunk: Buffer) => {
-      const text = this.stderrDecoder.write(chunk)
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.trim()) continue
-        this.stderrLines.push(line)
-        if (this.stderrLines.length > MAX_STDERR_LINES) this.stderrLines.shift()
-      }
-    })
+    this.proc.stderr.on("data", (chunk: Buffer) => this.stderr.push(chunk))
 
     this.proc.on("error", (err) => {
       this.closed = true
@@ -616,31 +631,28 @@ export class AcpProcess {
       this.failAllPending(err)
     })
 
+    const reportExit = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.exitNotified) return
+      this.closed = true
+      this.unlock?.()
+      // Surfaced in errors, session state and the UI: never pass agy's raw stderr along.
+      const bytes = this.stderr.bytes()
+      const text = isWsl ? decodeWslOutput(bytes) : bytes.toString("utf8")
+      const tail = redactSecrets(text.split(/\r?\n/).filter((line) => line.trim()).slice(-MAX_STDERR_LINES).join("\n"))
+      this.failAllPending(
+        new Error(
+          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
+        ),
+      )
+      this.notifyExit(code, signal, tail)
+    }
     this.proc.on("exit", (code, signal) => {
       this.closed = true
       this.unlock?.()
-      // Surfaced in errors, session state and the UI: never pass agy's raw stderr along.
-      const tail = redactSecrets(this.stderrLines.join("\n"))
-      this.failAllPending(
-        new Error(
-          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
-        ),
-      )
-      this.notifyExit(code, signal, tail)
+      // WSL diagnostics can arrive after exit; close follows drained stdio.
+      if (!isWsl) reportExit(code, signal)
     })
-
-    this.proc.on("close", (code, signal) => {
-      this.closed = true
-      this.unlock?.()
-      // Surfaced in errors, session state and the UI: never pass agy's raw stderr along.
-      const tail = redactSecrets(this.stderrLines.join("\n"))
-      this.failAllPending(
-        new Error(
-          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
-        ),
-      )
-      this.notifyExit(code, signal, tail)
-    })
+    this.proc.on("close", reportExit)
   }
 
   get isClosed(): boolean {

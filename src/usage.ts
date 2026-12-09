@@ -3,6 +3,7 @@ import { buildAgySpawnEnv, resolveAgyBinary } from "./acp-client.js"
 import { buildRunnerSpawnSpec, type AcpRunnerConfig } from "./profiles.js"
 import { redactSecrets } from "./redact.js"
 import type { AcpQuotaBucket, AcpQuotaGroup, AcpUsageSummary } from "./rpc.js"
+import { decodeWslOutput, wslUtf8Env } from "./wsl-output.js"
 
 const USAGE_CACHE_TTL_MS = 60_000
 /** After a failed `agy /usage`, unforced refreshes wait 1 min, doubling up to 15 min. */
@@ -93,15 +94,16 @@ function makeDefaultUsageRunner(runnerConfig?: AcpRunnerConfig): UsageRunner {
         return
       }
 
+      const env = buildAgySpawnEnv()
       const child = spawn(spec.command, [...spec.args], {
         cwd: spec.spawnCwd,
-        env: buildAgySpawnEnv(),
+        env: spec.isRemote ? wslUtf8Env(env) : env,
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       })
 
-      let stdout = ""
-      let stderr = ""
+      const stdout: Buffer[] = []
+      const stderr: Buffer[] = []
       let settled = false
 
       const timer = setTimeout(() => {
@@ -114,10 +116,10 @@ function makeDefaultUsageRunner(runnerConfig?: AcpRunnerConfig): UsageRunner {
       }, USAGE_TIMEOUT_MS)
 
       child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8")
+        stdout.push(chunk)
       })
       child.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8")
+        stderr.push(chunk)
       })
       child.on("error", (err) => {
         if (settled) return
@@ -129,7 +131,11 @@ function makeDefaultUsageRunner(runnerConfig?: AcpRunnerConfig): UsageRunner {
         if (settled) return
         settled = true
         clearTimeout(timer)
-        resolve({ stdout, stderr, code })
+        const decode = (chunks: Buffer[]) => {
+          const bytes = Buffer.concat(chunks)
+          return spec.isRemote ? decodeWslOutput(bytes) : bytes.toString("utf8")
+        }
+        resolve({ stdout: decode(stdout), stderr: decode(stderr), code })
       })
     })
 }

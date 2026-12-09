@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process"
 import path from "node:path"
 import { isValidWslDistroName } from "./profiles.js"
+import { decodeWslOutput, wslUtf8Env } from "./wsl-output.js"
 
 /**
  * Code Mode for WSL profiles without any network path from WSL to Windows.
@@ -212,8 +213,8 @@ export function resolveWslPowershell(
   if (!isValidWslDistroName(distro)) return Promise.resolve({ error: `invalid WSL distro name ${JSON.stringify(distro)}` })
   const run = (args: string[], timeout: number) =>
     new Promise<{ ok: boolean; stdout: string }>((resolve) => {
-      execFile("wsl.exe", ["-d", distro, "--exec", ...args], { windowsHide: true, timeout, encoding: "utf8" }, (err, stdout) =>
-        resolve({ ok: !err, stdout: String(stdout ?? "").trim() }),
+      execFile("wsl.exe", ["-d", distro, "--exec", ...args], { windowsHide: true, timeout, encoding: "buffer", env: wslUtf8Env(env) }, (err, stdout) =>
+        resolve({ ok: !err, stdout: decodeWslOutput(stdout).trim() }),
       )
     })
   return (async () => {
