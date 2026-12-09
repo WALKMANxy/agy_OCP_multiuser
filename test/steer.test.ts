@@ -237,6 +237,21 @@ describe("Send now", () => {
     }
   })
 
+  test("a slash command is left to OpenCode's normal delivery; a path is not a command", async () => {
+    const { bridge, prompts } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      expect(bridge.steerSession(SID, "msg_s1", "/compact")).toBe(false)
+      expect(bridge.steerSession(SID, "msg_s2", "  /review now")).toBe(false)
+      expect(prompts.map((p) => p.text)).toEqual(["go"])
+      expect(bridge.steerSession(SID, "msg_s3", "/src/index.ts is wrong")).toBe(true)
+      expect(prompts.map((p) => p.text)).toEqual(["go", "/src/index.ts is wrong"])
+      await first.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("a message sent as the turn finishes is left to OpenCode (a follow-up turn)", async () => {
     const { bridge, prompts } = makeBridge()
     try {

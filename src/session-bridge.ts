@@ -360,6 +360,11 @@ const STEER_ATTACH_MS = 15_000
 /** Steered message IDs remembered per chat. */
 const MAX_STEER_IDS = 64
 
+/** A CLI slash command such as `/compact` (not a path like `/src/x.ts`). */
+function isSlashCommand(text: string): boolean {
+  return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
+}
+
 /** OpenCode's IDs for the request's user messages (tagged by the context hook), plus the request's own. */
 function userMessageIds(options: LanguageModelV3CallOptions): string[] {
   const ids: string[] = []
@@ -3485,7 +3490,8 @@ export class SessionBridgeManager {
   steerSession(sessionID: string, id: string, text: string): boolean {
     const s = this.sessions.get(sessionID)
     const turn = s?.activeTurn
-    if (!s || !turn || isEphemeralSession(sessionID) || !text.trim()) return false
+    // A slash command (e.g. /compact) is a turn of its own for agy, never part of the running one.
+    if (!s || !turn || isEphemeralSession(sessionID) || !text.trim() || isSlashCommand(text)) return false
     if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
     // OpenCode admits every message through its inbox, the one that started this turn too, and
     // its event can arrive after the turn started: agy already has that one.
