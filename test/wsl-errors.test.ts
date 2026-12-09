@@ -218,6 +218,23 @@ describe("WSL startup failure", () => {
     }
   })
 
+  for (const prefix of ["Codice errore", "Код ошибки", "エラー コード"]) {
+    for (const encoding of ["utf8", "utf16le"] as const) {
+      test(`quota recognizes a WSL error after "${prefix}" (${encoding})`, async () => {
+        const { spawn, exit } = fakeSpawn()
+        try {
+          const diagnostic = `${prefix}: Wsl/Service/CreateInstance/MountDisk/ERROR_FILE_NOT_FOUND`
+          const output = encoding === "utf16le" ? `\ufeff${diagnostic}\r\n` : `${diagnostic}\r\n`
+          const quota = createAgyUsageFetcher({ runnerConfig: runner })()
+          exit(Buffer.from(output, encoding))
+          expect((await quota).error).toBe(`${startupMessage} ${diagnostic}\n${repairHint}`)
+        } finally {
+          spawn.mockRestore()
+        }
+      })
+    }
+  }
+
   test("the binary probe reports startup diagnostics rather than a missing CLI", async () => {
     const execFile = spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
       args[3](new Error("process exited"), Buffer.from("Error code: Wsl/Service/WSL_E_DISTRO_NOT_FOUND"), Buffer.alloc(0))

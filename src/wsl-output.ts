@@ -56,8 +56,9 @@ export function decodeWslOutput(bytes: Buffer = Buffer.alloc(0)): string {
   return parts.join("")
 }
 
+const WSL_ERROR_CODE = /\bWsl(?:\/[\w-]+)+\b/i
 const WSL_STARTUP_DIAGNOSTIC =
-  /^[ \t]*(?:(?:Error code:[ \t]*)?Wsl(?:\/[\w-]+)+\b|Failed to attach disk\b|(?:There is )?no distribution with .+ name\b|(?:The )?(?:specified |WSL )?distribution\b[^\r\n]*\bnot registered\b)/im
+  /^[ \t]*(?:Failed to attach disk\b|(?:There is )?no distribution with .+ name\b|(?:The )?(?:specified |WSL )?distribution\b[^\r\n]*\bnot registered\b)/im
 
 export class WslStartupError extends Error {
   constructor(distro: string, diagnostic: string) {
@@ -67,6 +68,6 @@ export class WslStartupError extends Error {
 }
 
 export function wslStartupError(distro: string, ...output: string[]): WslStartupError | undefined {
-  const diagnostic = output.find((text) => WSL_STARTUP_DIAGNOSTIC.test(text))
+  const diagnostic = output.find((text) => WSL_ERROR_CODE.test(text) || WSL_STARTUP_DIAGNOSTIC.test(text))
   return diagnostic ? new WslStartupError(distro, diagnostic) : undefined
 }
