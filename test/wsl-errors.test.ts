@@ -124,6 +124,18 @@ describe("WSL subprocess output", () => {
     }
   })
 
+  test("distro listing preserves BOM-less UTF-16LE names that do not start with ASCII", async () => {
+    const execFile = spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
+      args[3](null, Buffer.from("Ubuntu\r\n中文\r\nÉclair\r\n", "utf16le"), Buffer.alloc(0))
+      return {} as any
+    })
+    try {
+      expect(await listWslDistros("win32")).toEqual(["Ubuntu", "中文", "Éclair"])
+    } finally {
+      execFile.mockRestore()
+    }
+  })
+
   test("both interop checks request UTF-8 and accept UTF-16LE", async () => {
     const execFile = spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
       const stdout = args[1][3] === "wslpath" ? "/mnt/c/Windows/powershell.exe\n" : "ok"
