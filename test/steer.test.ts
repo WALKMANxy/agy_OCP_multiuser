@@ -152,6 +152,56 @@ describe("Send now", () => {
     }
   })
 
+  test("agy refusing the steered message's prompt doesn't end the turn; OpenCode delivers the message as usual", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      update({ sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "x" } })
+      expect(bridge.steerSession(SID, "msg_s1", "also do X")).toBe(true)
+      prompts[1].reject(new Error("JSON-RPC error: prompt already in progress"))
+      await tick(20)
+      expect(first.parts.some((p) => p.type === "error" || p.type === "finish")).toBe(false)
+      update({ sessionUpdate: "tool_call_update", toolCallId: "run", status: "completed", rawOutput: "ok" })
+      update(chunk("still on it"))
+      await tick(20)
+      expect(finishes(first.parts)).toEqual([])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      expect(texts(first.parts)).toEqual(["still on it"])
+      expect(finishes(first.parts)).toEqual(["end_turn"])
+      const next = await step(bridge, [user("go", "msg_u1"), reply("still on it"), user("also do X", "msg_s1")])
+      await tick(20)
+      // A new turn, as for any message agy doesn't have (its history is replayed to it here).
+      expect(prompts).toHaveLength(3)
+      expect(prompts[2].text.endsWith("also do X")).toBe(true)
+      prompts[2].resolve({ stopReason: "end_turn" })
+      await next.done
+      expect(finishes(next.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a steered prompt refused after the earlier one ended: that one ends the turn", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      update({ sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "x" } })
+      bridge.steerSession(SID, "msg_s1", "also do X")
+      bridge.steerDeliveryChanged(SID, "msg_s1", "queue")
+      update({ sessionUpdate: "tool_call_update", toolCallId: "run", status: "completed", rawOutput: "ok" })
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await tick(20)
+      expect(finishes(first.parts)).toEqual([])
+      prompts[1].reject(new Error("JSON-RPC error: refused"))
+      await first.done
+      expect(finishes(first.parts)).toEqual(["end_turn"])
+      expect(bridge.getState(SID).busy).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("the inbox event of the message that started the turn, arriving late, sends nothing", async () => {
     const { bridge, prompts } = makeBridge()
     try {

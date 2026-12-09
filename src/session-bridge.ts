@@ -4244,8 +4244,14 @@ export class SessionBridgeManager {
          * agy ends a running prompt when the next one arrives and carries on in that one, so only
          * the latest prompt's result ends the turn.
          */
+        /** Prompt seq -> the latest prompt before it; seq -> that prompt's result, once in. */
+        const priorPrompt = new Map<number, number>()
+        const settledPrompts = new Map<number, AcpPromptResult>()
+        const failedPrompts = new Set<number>()
         const watchPrompt = (pending: Promise<AcpPromptResult>, steerId?: string) => {
+          const prior = turn.promptSeq
           const seq = (turn.promptSeq = (turn.promptSeq ?? 0) + 1)
+          if (prior !== undefined) priorPrompt.set(seq, prior)
           // Track the in-flight prompt so a follow-up turn waits for a
           // cancelled prompt to settle server-side before sending a new one
           // on the same live proc. Never rejects; clears itself on settle.
@@ -4258,13 +4264,8 @@ export class SessionBridgeManager {
             },
           )
           s.settlingPrompt = tracked
-          pending
-            .then((res) => {
-              // Only a turn that really ran counts (a cancelled one retries the handoff).
-              if (seq === 1 && handoffCheckpoint !== undefined && (res as any)?.stopReason !== "cancelled") {
-                bridge.markCheckpointHandled(sessionID, handoffCheckpoint)
-              }
-              if (seq !== turn.promptSeq) return
+          /** The latest prompt's result ends the turn. */
+          const endWith = (res: AcpPromptResult) => {
               if (turn.abortedOnApiError || bridge.disposed) return
               bridge.endSubagentActivity(s, turn, res?.stopReason === "cancelled" ? "cancelled" : "completed")
               turn.promptSettled = true
@@ -4291,14 +4292,44 @@ export class SessionBridgeManager {
               if (turn.dispatchedCallIds.size === 0 && turn.controller) {
                 bridge.finalizeTurnStop(s, turn)
               }
+          }
+          pending
+            .then((res) => {
+              // Only a turn that really ran counts (a cancelled one retries the handoff).
+              if (seq === 1 && handoffCheckpoint !== undefined && (res as any)?.stopReason !== "cancelled") {
+                bridge.markCheckpointHandled(sessionID, handoffCheckpoint)
+              }
+              settledPrompts.set(seq, res)
+              if (seq !== turn.promptSeq) return
+              endWith(res)
             })
             .catch((err) => {
+              failedPrompts.add(seq)
               // A steered message agy never answered: a later request sends it again.
               if (steerId !== undefined) {
                 s.steeredMessages?.delete(steerId)
                 turn.deliveredSteers?.delete(steerId)
               }
               if (seq !== turn.promptSeq) return
+              // agy refused the steered message's prompt (an RPC error) rather than ending the one
+              // before it: that prompt is still the turn's, and the message is left to OpenCode's
+              // normal delivery. Not for a crash or an upstream API error, which end the turn.
+              const before = priorPrompt.get(seq)
+              const message = err instanceof Error ? err.message : String(err)
+              if (
+                steerId !== undefined && before !== undefined && !failedPrompts.has(before) &&
+                !proc.isClosed && !API_ERROR_ABORT_PATTERN.test(message)
+              ) {
+                turn.promptSeq = before
+                turn.handOverDue?.delete(steerId)
+                const earlier = settledPrompts.get(before)
+                if (earlier) {
+                  try {
+                    endWith(earlier)
+                  } catch {}
+                }
+                return
+              }
               if (turn.abortedOnApiError || bridge.disposed) return
               const exitHandled = proc.isClosed && s.activeTurn !== turn
               // Everything below surfaces this message (UI, RPC state, storage, tool results to agy).
