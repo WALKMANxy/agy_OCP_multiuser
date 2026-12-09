@@ -1,3 +1,5 @@
+import { redactSecrets } from "./redact.js"
+
 /** Ask wsl.exe to encode its own diagnostics as UTF-8. Linux output is unaffected. */
 export function wslUtf8Env(source: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env = { ...source }
@@ -40,4 +42,19 @@ export function decodeWslOutput(bytes: Buffer = Buffer.alloc(0)): string {
   }
   parts.push(bytes.toString("utf8", utf8Start))
   return parts.join("")
+}
+
+const WSL_STARTUP_DIAGNOSTIC =
+  /^\s*(?:(?:Error code:\s*)?Wsl(?:\/[\w-]+)+\b|Failed to attach disk\b|(?:There is )?no distribution with .+ name\b|(?:The )?(?:specified |WSL )?distribution\b[^\r\n]*\bnot registered\b)/im
+
+export class WslStartupError extends Error {
+  constructor(distro: string, diagnostic: string) {
+    super(`WSL couldn't start the '${distro}' distro: ${redactSecrets(diagnostic.trim())}\nFix WSL (wsl -l -v) or switch this chat to another profile.`)
+    this.name = "WslStartupError"
+  }
+}
+
+export function wslStartupError(distro: string, ...output: string[]): WslStartupError | undefined {
+  const diagnostic = output.find((text) => WSL_STARTUP_DIAGNOSTIC.test(text))
+  return diagnostic ? new WslStartupError(distro, diagnostic) : undefined
 }

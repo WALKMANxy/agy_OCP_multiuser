@@ -3,7 +3,7 @@ import { buildAgySpawnEnv, resolveAgyBinary } from "./acp-client.js"
 import { buildRunnerSpawnSpec, type AcpRunnerConfig } from "./profiles.js"
 import { redactSecrets } from "./redact.js"
 import type { AcpQuotaBucket, AcpQuotaGroup, AcpUsageSummary } from "./rpc.js"
-import { decodeWslOutput, wslUtf8Env } from "./wsl-output.js"
+import { decodeWslOutput, wslStartupError, wslUtf8Env } from "./wsl-output.js"
 
 const USAGE_CACHE_TTL_MS = 60_000
 /** After a failed `agy /usage`, unforced refreshes wait 1 min, doubling up to 15 min. */
@@ -180,6 +180,10 @@ export function createAgyUsageFetcher(options?: {
       try {
         const { stdout, stderr, code } = await runner(cwd)
         if (code !== 0) {
+          if (options?.runnerConfig?.type === "wsl") {
+            const error = wslStartupError(options.runnerConfig.distro, stderr, stdout)
+            if (error) return fail(error.message)
+          }
           return fail(redactSecrets(stderr.trim() || stdout.trim() || `agy /usage exited with code ${code}`))
         }
         const summary = parseAgyUsageOutput(stdout, now())

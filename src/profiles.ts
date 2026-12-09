@@ -4,7 +4,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { ACP_PROVIDER_ID } from "./history-sanitizer.js"
-import { decodeWslOutput, wslUtf8Env } from "./wsl-output.js"
+import { decodeWslOutput, wslStartupError, wslUtf8Env } from "./wsl-output.js"
 
 export type AcpRunnerConfig = (
   | { readonly type: "native"; readonly binaryPath?: string }
@@ -662,10 +662,12 @@ export function checkWslAgyBinary(
           resolve({ installed: true, resolvedPath: out, error: null })
           return
         }
+        const diagnostic = decodeWslOutput(stderr).trim()
         resolve({
           installed: false,
           resolvedPath: null,
-          error: decodeWslOutput(stderr).trim() || `Antigravity CLI ("${target}") was not found in WSL2 distro "${distro}".`,
+          error: wslStartupError(distro, diagnostic, out)?.message ??
+            (diagnostic || `Antigravity CLI ("${target}") was not found in WSL2 distro "${distro}".`),
         })
       },
     )

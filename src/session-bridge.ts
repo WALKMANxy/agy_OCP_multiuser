@@ -48,6 +48,7 @@ import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
 import { type AcpRunnerConfig } from "./profiles.js"
 import { resolveWslPowershell, wslRelayStdioServer } from "./wsl-stdio-bridge.js"
+import { WslStartupError } from "./wsl-output.js"
 import {
   elicitationToQuestions,
   parseQuestionToolAnswers,
@@ -846,6 +847,7 @@ export class SessionBridgeManager {
           result = { ok: false, reason: interop.error }
         }
       } catch (err) {
+        if (err instanceof WslStartupError) throw err
         result = { ok: false, reason: redactedErrorMessage(err) }
       }
       if (generation === this.wslRelayCheckGeneration) {
@@ -1219,13 +1221,13 @@ export class SessionBridgeManager {
           holder.owner
             ? this.handleElicitation(holder.owner, params)
             : Promise.resolve({ action: "decline" as const }),
-        onExit: (code, signal, tail) => {
+        onExit: (code, signal, tail, error) => {
           this.activeProcs.delete(proc)
           const owner = holder.owner
           if (owner && owner.proc === proc) {
             // Claimed and installed: standard session cleanup. Otherwise the
             // spare was superseded before install — just drop the slot.
-            this.handleProcExit(owner, proc, code, signal, tail)
+            this.handleProcExit(owner, proc, code, signal, tail, error)
           } else if (this.warmSpare?.proc === proc) {
             this.warmSpare = undefined
           }
@@ -2161,8 +2163,8 @@ export class SessionBridgeManager {
           onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
-          onExit: (code, signal, tail) => {
-            this.handleProcExit(s, proc, code, signal, tail, disposedByBridge)
+          onExit: (code, signal, tail, error) => {
+            this.handleProcExit(s, proc, code, signal, tail, error, disposedByBridge)
           },
         })
       }
@@ -2336,6 +2338,7 @@ export class SessionBridgeManager {
     code: number | null,
     signal: NodeJS.Signals | null,
     tail: string,
+    error?: Error,
     disposedByBridge = false,
   ): void {
     this.activeProcs.delete(proc)
@@ -2349,7 +2352,7 @@ export class SessionBridgeManager {
       return
     }
     this.mcpRelay.revokeSession(s.sessionID)
-    s.lastError = `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
+    s.lastError = error?.message ?? `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
     s.acpSessionId = undefined
     s.acpToolsSignature = undefined
     s.lastModelId = undefined
@@ -3663,6 +3666,14 @@ export class SessionBridgeManager {
           bridge.notifyChanged(sessionID)
           return { stream: bridge.createImmediateTextStream(err.message, "agy_mode_failed") }
         }
+        const unavailable = (err: unknown, finish: string) => {
+          const message = redactedErrorMessage(err)
+          if (s.lastError !== message) {
+            s.lastError = message
+            bridge.notifyChanged(sessionID)
+          }
+          return { stream: bridge.createImmediateTextStream(message, finish) }
+        }
         let ensured: EnsuredSession
         try {
           if (!s.activeTurn) await bridge.prepareCodeMode(s)
@@ -3680,13 +3691,9 @@ export class SessionBridgeManager {
             }
           }
           if (err instanceof AgyNotFoundError || (err as NodeJS.ErrnoException)?.code === "ENOENT") {
-            const msg = redactedErrorMessage(err)
-            s.lastError = msg
-            bridge.notifyChanged(sessionID)
-            return {
-              stream: bridge.createImmediateTextStream(msg, "agy_unavailable"),
-            }
+            return unavailable(err, "agy_unavailable")
           }
+          if (err instanceof WslStartupError) return unavailable(err, "agy_wsl_unavailable")
           throw err
         }
         let { proc, acpSessionId, freshSession } = ensured
@@ -3731,6 +3738,7 @@ export class SessionBridgeManager {
           try { retry = await bridge.ensureAcpSession(s) } catch (err) {
             if (err instanceof ConversationLockError) return lockFailure(err)
             if (err instanceof ModeNotAppliedError) return modeFailure(err)
+            if (err instanceof WslStartupError) return unavailable(err, "agy_wsl_unavailable")
             throw err
           }
           proc = retry.proc

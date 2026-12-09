@@ -2,8 +2,10 @@ import { describe, expect, spyOn, test } from "bun:test"
 import * as childProcess from "node:child_process"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
+import { Effect } from "effect"
 import { AcpProcess } from "../src/acp-client.js"
 import { checkWslAgyBinary, listWslDistros } from "../src/profiles.js"
+import { SessionBridgeManager } from "../src/session-bridge.js"
 import { createAgyUsageFetcher } from "../src/usage.js"
 import { resolveWslPowershell } from "../src/wsl-stdio-bridge.js"
 
@@ -12,6 +14,37 @@ const linuxLog = "agy: démarrage 🐧\n"
 const windowsLog = "Failed to attach disk 'C:\\WSL\\ext4.vhdx': file not found.\r\n" +
   "Error code: Wsl/Service/CreateInstance/MountDisk/ERROR_FILE_NOT_FOUND"
 const mixedLog = Buffer.concat([Buffer.from(linuxLog), Buffer.from(windowsLog, "utf16le")])
+const missingDistro = "There is no distribution with the supplied name."
+const repairHint = "Fix WSL (wsl -l -v) or switch this chat to another profile."
+const startupMessage = "WSL couldn't start the 'Ubuntu' distro:"
+
+function makeBridge(codeModeEnabled: boolean) {
+  const cwd = process.cwd()
+  return new SessionBridgeManager({
+    storage: { get: () => Effect.succeed(undefined), set: () => Effect.void },
+    session: { get: () => Effect.succeed({ directory: cwd }) },
+  } as any, cwd, undefined, {
+    profileId: "test-wsl-startup",
+    runner,
+    readDefaults: () => ({ codeModeEnabled, mode: "auto" }),
+  })
+}
+
+async function sendTurn(bridge: SessionBridgeManager) {
+  const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+    headers: { "x-opencode-session-id": "ses-wsl-startup" },
+    prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+  } as any)
+  const parts = await Array.fromAsync(stream)
+  expect(parts.filter((p) => p.type === "text-delta")).toHaveLength(1)
+  expect(parts.at(-1)).toMatchObject({ type: "finish", finishReason: { unified: "stop", raw: "agy_wsl_unavailable" } })
+  expect(parts.some((p) => p.type === "error")).toBe(false)
+  const text = parts.find((p) => p.type === "text-delta")?.delta
+  expect(text).toContain(startupMessage)
+  expect(text).toContain(repairHint)
+  expect(bridge.getState("ses-wsl-startup").lastError).toBe(text!)
+  return text
+}
 
 function fakeSpawn() {
   const child = Object.assign(new EventEmitter(), {
@@ -104,6 +137,97 @@ describe("WSL subprocess output", () => {
       }
     } finally {
       execFile.mockRestore()
+    }
+  })
+})
+
+describe("WSL startup failure", () => {
+  test("Pure ACP reports a startup error from stdout once and lets a later turn try again", async () => {
+    const bridge = makeBridge(false)
+    try {
+      for (const diagnostic of [missingDistro, windowsLog]) {
+        const { child, spawn, exit } = fakeSpawn()
+        spawn.mockImplementation(() => {
+          queueMicrotask(() => {
+            child.stdin.emit("error", Object.assign(new Error("broken pipe"), { code: "EPIPE" }))
+            child.stdout.write(Buffer.from(diagnostic, "utf16le"))
+            exit(Buffer.alloc(0))
+          })
+          return child as any
+        })
+        try {
+          expect(await sendTurn(bridge)).toContain(diagnostic)
+          expect(spawn).toHaveBeenCalledTimes(1)
+        } finally {
+          spawn.mockRestore()
+        }
+      }
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("the Code Mode probe stops a broken-distro turn without spawning ACP or disabling Code Mode", async () => {
+    const bridge = makeBridge(true)
+    const { child, spawn, exit } = fakeSpawn()
+    spawn.mockImplementation(() => {
+      queueMicrotask(() => exit(mixedLog))
+      return child as any
+    })
+    const execFile = spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
+      const bytes = Buffer.from(windowsLog, "utf16le")
+      args[3](new Error("process exited"), Buffer.alloc(0), bytes)
+      return {} as any
+    })
+    try {
+      expect(await sendTurn(bridge)).toContain("Failed to attach disk")
+      expect(execFile).toHaveBeenCalledTimes(1)
+      expect(spawn).not.toHaveBeenCalled()
+      expect(bridge.getState("ses-wsl-startup").codeModeEnabled).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+      execFile.mockRestore()
+      spawn.mockRestore()
+    }
+  })
+
+  test("quota surfaces a WSL error on stdout even when Linux writes to stderr", async () => {
+    const { child, spawn, exit } = fakeSpawn()
+    try {
+      const quota = createAgyUsageFetcher({ runnerConfig: runner })()
+      child.stdout.write("The specified distribution is not registered.")
+      exit(Buffer.from(linuxLog))
+      expect((await quota).error).toContain(`${startupMessage} The specified distribution is not registered.`)
+      expect((await quota).error).toContain(repairHint)
+    } finally {
+      spawn.mockRestore()
+    }
+  })
+
+  test("the binary probe reports startup diagnostics rather than a missing CLI", async () => {
+    const execFile = spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
+      args[3](new Error("process exited"), Buffer.from("Error code: Wsl/Service/WSL_E_DISTRO_NOT_FOUND"), Buffer.alloc(0))
+      return {} as any
+    })
+    try {
+      expect(await checkWslAgyBinary("Ubuntu")).toMatchObject({
+        installed: false,
+        error: expect.stringContaining(startupMessage),
+      })
+    } finally {
+      execFile.mockRestore()
+    }
+  })
+
+  test("a real agy crash through WSL keeps the generic exit error and decoded tail", async () => {
+    const { spawn, exit } = fakeSpawn()
+    try {
+      const proc = new AcpProcess({ cwd: process.cwd(), runner })
+      const init = proc.initialize()
+      exit(Buffer.from(linuxLog))
+      await expect(init).rejects.toThrow(`agy acp exited unexpectedly (code=255, signal=null)\n${linuxLog.trim()}`)
+    } finally {
+      spawn.mockRestore()
     }
   })
 })

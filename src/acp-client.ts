@@ -5,7 +5,7 @@ import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { StringDecoder } from "node:string_decoder"
-import { decodeWslOutput, wslUtf8Env } from "./wsl-output.js"
+import { decodeWslOutput, wslStartupError, wslUtf8Env } from "./wsl-output.js"
 import type { LockHold } from "./conversation-lock.js"
 import {
   buildRunnerSpawnSpec,
@@ -407,7 +407,7 @@ export interface AcpProcessOptions {
   ) => Promise<AcpPermissionOutcome>
   /** Answers form elicitations such as `ask_question`. Without it, forms are declined. */
   readonly onElicitation?: (params: AcpElicitationRequestParams) => Promise<AcpElicitationResponse>
-  readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string) => void
+  readonly onExit?: (code: number | null, signal: NodeJS.Signals | null, stderrTail: string, error?: Error) => void
   readonly onLog?: (level: "warn" | "debug", message: string, meta?: Record<string, unknown>) => void
 }
 
@@ -547,6 +547,7 @@ export class AcpProcess {
   private buffer = ""
   private decoder = new StringDecoder("utf8")
   private stderr = new OutputTail()
+  private wslStartupStdout?: OutputTail
   private closed = false
   private exitNotified = false
   private binary: string
@@ -558,6 +559,7 @@ export class AcpProcess {
       : (options.runner ?? { type: "native" })
     const isWsl = runner.type === "wsl"
     this.mapPath = isWsl ? windowsPathToWslPath : (p) => p
+    if (isWsl) this.wslStartupStdout = new OutputTail()
 
     const agyArgs = ["acp", "--stdio", "--process-per-session"]
     if (options.dangerouslySkipPermissions) {
@@ -589,9 +591,9 @@ export class AcpProcess {
     }
 
     this.proc.stdin.on("error", (err) => {
-      this.closed = true
       // WSL can close stdin before writing its startup diagnostics.
-      if (isWsl && (err as NodeJS.ErrnoException).code === "EPIPE") return
+      if (this.wslStartupStdout && (err as NodeJS.ErrnoException).code === "EPIPE") return
+      this.closed = true
       this.failAllPending(err)
     })
 
@@ -600,6 +602,7 @@ export class AcpProcess {
     this.proc.stderr.on("error", () => {})
 
     this.proc.stdout.on("data", (chunk: Buffer) => {
+      this.wslStartupStdout?.push(chunk)
       this.buffer += this.decoder.write(chunk)
       if (this.buffer.length > MAX_STDOUT_BUFFER_BYTES) {
         this.buffer = ""
@@ -639,12 +642,16 @@ export class AcpProcess {
       const bytes = this.stderr.bytes()
       const text = isWsl ? decodeWslOutput(bytes) : bytes.toString("utf8")
       const tail = redactSecrets(text.split(/\r?\n/).filter((line) => line.trim()).slice(-MAX_STDERR_LINES).join("\n"))
-      this.failAllPending(
-        new Error(
-          `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
-        ),
+      const startupError = runner.type === "wsl" && this.wslStartupStdout && code !== null && code !== 0
+        ? wslStartupError(runner.distro, tail, decodeWslOutput(this.wslStartupStdout.bytes()))
+        : undefined
+      this.wslStartupStdout = undefined
+      const error = startupError ?? new Error(
+        `agy acp exited unexpectedly (code=${code}, signal=${signal})${tail ? `\n${tail}` : ""}`,
       )
-      this.notifyExit(code, signal, tail)
+      this.exitNotified = true
+      this.failAllPending(error)
+      this.options.onExit?.(code, signal, tail, error)
     }
     this.proc.on("exit", (code, signal) => {
       this.closed = true
@@ -657,16 +664,6 @@ export class AcpProcess {
 
   get isClosed(): boolean {
     return this.closed
-  }
-
-  private notifyExit(
-    code: number | null,
-    signal: NodeJS.Signals | null,
-    tail: string,
-  ): void {
-    if (this.exitNotified) return
-    this.exitNotified = true
-    this.options.onExit?.(code, signal, tail)
   }
 
   private signalProcess(sig: NodeJS.Signals): void {
@@ -938,6 +935,7 @@ export class AcpProcess {
       15_000,
     )
     const caps = (result as any)?.agentCapabilities?.promptCapabilities
+    this.wslStartupStdout = undefined
     if (caps && typeof caps === "object") this.promptCapabilities = caps
     return result
   }

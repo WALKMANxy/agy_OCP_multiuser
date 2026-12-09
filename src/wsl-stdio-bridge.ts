@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process"
 import path from "node:path"
 import { isValidWslDistroName } from "./profiles.js"
-import { decodeWslOutput, wslUtf8Env } from "./wsl-output.js"
+import { decodeWslOutput, wslStartupError, wslUtf8Env } from "./wsl-output.js"
 
 /**
  * Code Mode for WSL profiles without any network path from WSL to Windows.
@@ -204,7 +204,8 @@ const PROBE_SCRIPT = "Add-Type -AssemblyName System.Net.Http; [Console]::Out.Wri
 
 /**
  * Resolves Windows PowerShell's path inside `distro` and checks it runs through interop with
- * what the forwarder needs. Returns the WSL path, or an error reason.
+ * what the forwarder needs. Returns the WSL path or an interop error reason.
+ * Rejects with WslStartupError when the distro itself cannot start.
  */
 export function resolveWslPowershell(
   distro: string,
@@ -212,9 +213,16 @@ export function resolveWslPowershell(
 ): Promise<{ readonly path: string } | { readonly error: string }> {
   if (!isValidWslDistroName(distro)) return Promise.resolve({ error: `invalid WSL distro name ${JSON.stringify(distro)}` })
   const run = (args: string[], timeout: number) =>
-    new Promise<{ ok: boolean; stdout: string }>((resolve) => {
-      execFile("wsl.exe", ["-d", distro, "--exec", ...args], { windowsHide: true, timeout, encoding: "buffer", env: wslUtf8Env(env) }, (err, stdout) =>
-        resolve({ ok: !err, stdout: decodeWslOutput(stdout).trim() }),
+    new Promise<{ ok: boolean; stdout: string }>((resolve, reject) => {
+      execFile(
+        "wsl.exe", ["-d", distro, "--exec", ...args],
+        { windowsHide: true, timeout, encoding: "buffer", env: wslUtf8Env(env) },
+        (err, stdout, stderr) => {
+          const out = decodeWslOutput(stdout).trim()
+          const startupError = err && wslStartupError(distro, decodeWslOutput(stderr), out)
+          if (startupError) reject(startupError)
+          else resolve({ ok: !err, stdout: out })
+        },
       )
     })
   return (async () => {
