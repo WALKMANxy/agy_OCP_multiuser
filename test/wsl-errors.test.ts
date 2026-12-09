@@ -306,8 +306,15 @@ describe("WSL startup failure", () => {
   }
 })
 
-for (const crashRunner of [runner, { type: "native", binaryPath: "mock-agy" }] as const) {
-  test(`an active ${crashRunner.type} crash reports only the last stderr line`, async () => {
+for (const { crashRunner, denied } of [
+  { crashRunner: runner, denied: false },
+  { crashRunner: { type: "native", binaryPath: "mock-agy" }, denied: false },
+  { crashRunner: runner, denied: true },
+] as const) {
+  const name = denied
+    ? "PERMISSION_DENIED in an agy crash opens the breaker without expanding the crash notice"
+    : `an active ${crashRunner.type} crash reports only the last stderr line`
+  test(name, async () => {
     const bridge = makeBridge(false, crashRunner)
     const { child, spawn, exit } = fakeSpawn()
     child.stdin.on("data", (chunk: Buffer) => {
@@ -318,17 +325,28 @@ for (const crashRunner of [runner, { type: "native", binaryPath: "mock-agy" }] a
     })
     try {
       const sessionID = "ses-acp-crash"
-      const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+      const options = {
         headers: { "x-opencode-session-id": sessionID },
         prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
-      } as any)
-      child.stderr.write("earlier trace\nfatal: connection lost\n \r\n")
+      } as any
+      const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream(options)
+      const earlierLine = denied ? "API error: PERMISSION_DENIED" : "earlier trace"
+      child.stderr.write(`${earlierLine}\nfatal: connection lost\n \r\n`)
       exit(Buffer.alloc(0), 1)
 
       const parts = await Array.fromAsync(stream)
       const message = "agy acp exited (code=1, signal=null): fatal: connection lost"
       expect(parts.filter((p) => p.type === "error").map((p) => (p.error as Error).message)).toEqual([message])
       expect(bridge.getState(sessionID).lastError).toBe(message)
+      if (denied) {
+        expect(bridge.getState(sessionID).cooldownUntil ?? 0).toBeGreaterThan(Date.now())
+        const retry = await bridge.createLanguageModel("claude-sonnet-4-6").doStream(options)
+        expect((await Array.fromAsync(retry.stream)).at(-1)).toMatchObject({
+          type: "finish",
+          finishReason: { unified: "stop", raw: "circuit_open" },
+        })
+        expect(spawn).toHaveBeenCalledTimes(1)
+      }
     } finally {
       await bridge.disposeAll()
       spawn.mockRestore()

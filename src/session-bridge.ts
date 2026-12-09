@@ -3883,21 +3883,32 @@ export class SessionBridgeManager {
             })
             .catch((err) => {
               if (turn.abortedOnApiError || bridge.disposed) return
-              // The exit handler already completed this turn and reported the shorter error.
-              if (proc.isClosed && s.activeTurn !== turn) return
-              bridge.endSubagentActivity(s, turn, "failed")
-              turn.promptSettled = true
+              const exitHandled = proc.isClosed && s.activeTurn !== turn
               // Everything below surfaces this message (UI, RPC state, storage, tool results to agy).
               const error = redactErrorInPlace(err instanceof Error ? err : new Error(String(err)))
-              turn.promptError = error
+              if (!exitHandled) {
+                bridge.endSubagentActivity(s, turn, "failed")
+                turn.promptSettled = true
+                turn.promptError = error
+              }
 
               if (API_ERROR_ABORT_PATTERN.test(error.message)) {
+                const global = isGlobalBreakerError(error.message)
+                const rec = bridge.tripCircuitBreaker(
+                  error.message,
+                  global ? "global" : quotaBucketForModel(target.acpModelId),
+                )
+                if (global && (!exitHandled || !s.proc)) void bridge.runStorageRemove(sessionID)
+                // The full stderr can trip the breaker even when the exit handler already
+                // finished the turn with a shorter error.
+                if (exitHandled) {
+                  bridge.notifyChanged(sessionID)
+                  return
+                }
                 turn.abortedOnApiError = true
-                if (isGlobalBreakerError(error.message)) {
-                  // Fatal/auth-level: trip the global breaker and tear the session down.
-                  const rec = bridge.tripCircuitBreaker(error.message, "global")
-                  s.lastError = rec.reason
-                  void bridge.runStorageRemove(sessionID)
+                s.lastError = rec.reason
+                if (global) {
+                  // Fatal/auth-level: tear the session down.
                   bridge.intentionallyDisposed.add(proc)
                   bridge.activeProcs.delete(proc)
                   if (s.proc === proc) {
@@ -3919,11 +3930,6 @@ export class SessionBridgeManager {
                   // Model-pool quota: trip only this turn's bucket; keep the
                   // live proc, session id, and storage so a healthy pool
                   // resumes the same session seamlessly.
-                  const rec = bridge.tripCircuitBreaker(
-                    error.message,
-                    quotaBucketForModel(s.lastModelId ?? modelID),
-                  )
-                  s.lastError = rec.reason
                   if (!proc.isClosed) {
                     proc.notifyCancel(acpSessionId)
                   }
@@ -3938,6 +3944,7 @@ export class SessionBridgeManager {
                 return
               }
 
+              if (exitHandled) return
               if (turn.flushTimer) {
                 clearTimeout(turn.flushTimer)
                 turn.flushTimer = undefined
