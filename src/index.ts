@@ -326,7 +326,7 @@ export default Plugin.define({
       // OpenCode applies it, the next turn has that session compact (see doStream). No side
       // effects here: OpenCode also precomputes summaries it may never apply.
       yield* ctx.session.hook("compaction", (input) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           const rt = runtimes.get(input.model.providerID)
           if (!rt) return
           if (input.result) return
@@ -339,7 +339,9 @@ export default Plugin.define({
             !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
             !findUnansweredForeignCheckpoint(messages, providerId) &&
             lastTurnIsOwnReply(messages, providerId)
-          const acpSessionId = seenByAgy ? rt.bridge.checkpointOwner(input.sessionID) : undefined
+          const acpSessionId = seenByAgy
+            ? yield* Effect.promise(() => rt.bridge.checkpointOwner(input.sessionID).catch(() => undefined))
+            : undefined
           input.result = {
             summary: buildCompactionSummary(messages),
             ...(seenByAgy

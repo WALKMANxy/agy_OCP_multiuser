@@ -208,7 +208,7 @@ describe("agy compacts at the checkpoint OpenCode applied", () => {
 describe("compaction hook", () => {
   test("marks the checkpoint with the chat's agy session, and the context hook annotates it", async () => {
     const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
-    const owner = spyOn(SessionBridgeManager.prototype, "checkpointOwner").mockReturnValue("acp-1")
+    const owner = spyOn(SessionBridgeManager.prototype, "checkpointOwner").mockResolvedValue("acp-1")
     const ctx = {
       options: { profiles: [{ id: PROFILE, runner: { type: "native" } }] },
       location: { directory: process.cwd() },
@@ -254,11 +254,20 @@ describe("compaction hook", () => {
   })
 
   test("checkpointOwner names the chat's live agy session", async () => {
+    const { bridge } = makeBridge(async () => ({ stopReason: "end_turn" }), { store: new Map() })
+    try {
+      expect(await bridge.checkpointOwner(SID)).toBeUndefined()
+      await run(bridge, [{ role: "user", content: [{ type: "text", text: "hi" }] }])
+      expect(await bridge.checkpointOwner(SID)).toBe("acp-new")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("checkpointOwner names the chat's persisted agy session after a plugin reload, before it is restored", async () => {
     const { bridge } = makeBridge(async () => ({ stopReason: "end_turn" }))
     try {
-      expect(bridge.checkpointOwner(SID)).toBeUndefined()
-      await run(bridge, [{ role: "user", content: [{ type: "text", text: "hi" }] }])
-      expect(bridge.checkpointOwner(SID)).toBe("acp-1")
+      expect(await bridge.checkpointOwner(SID)).toBe("acp-1")
     } finally {
       await bridge.disposeAll()
     }

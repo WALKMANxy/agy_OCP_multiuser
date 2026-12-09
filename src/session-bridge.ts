@@ -3616,9 +3616,13 @@ export class SessionBridgeManager {
     return userMessageIds(options).some((id) => turn.awaitingDelivery!.has(id))
   }
 
-  /** The agy session a checkpoint made now belongs to (read only: the compaction hook has no side effects). */
-  checkpointOwner(sessionID: string): string | undefined {
-    return this.sessions.get(sessionID)?.acpSessionId
+  /**
+   * The agy session a checkpoint made now belongs to (read only: the compaction hook has no side
+   * effects). After a plugin reload the chat's session is not restored yet: its persisted mapping
+   * names it.
+   */
+  async checkpointOwner(sessionID: string): Promise<string | undefined> {
+    return this.sessions.get(sessionID)?.acpSessionId ?? (await this.runStorageGet(sessionID))
   }
 
   /** The own checkpoint agy was last asked to compact for in this chat. */
