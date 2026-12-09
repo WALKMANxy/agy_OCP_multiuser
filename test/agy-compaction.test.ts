@@ -205,52 +205,112 @@ describe("agy compacts at the checkpoint OpenCode applied", () => {
   })
 })
 
+/** Runs `body` with the plugin set up; `storedContext` answers ctx.session.context. */
+async function withPluginHooks(
+  body: (hooks: Map<string, (input: any) => Effect.Effect<void>>) => Effect.Effect<void, any, any>,
+  storedContext?: () => readonly unknown[],
+) {
+  const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
+  const owner = spyOn(SessionBridgeManager.prototype, "checkpointOwner").mockResolvedValue("acp-1")
+  const ctx = {
+    options: { profiles: [{ id: PROFILE, runner: { type: "native" } }] },
+    location: { directory: process.cwd() },
+    storage: {
+      get: (key: string) => Effect.succeed(key.endsWith(":model-catalog:v1")
+        ? { updatedAt: Date.now(), models: [{ id: "gemini-4-neon", name: "Neon", family: "gemini", defaultAcpModelId: "gemini-4-neon", variants: [] }] }
+        : undefined),
+      set: () => Effect.void,
+    },
+    provider: { transform: () => Effect.void, reload: () => Effect.void },
+    aisdk: { hook: () => Effect.void },
+    session: {
+      get: () => Effect.succeed({}),
+      hook: (name: string, hook: any) => Effect.sync(() => void hooks.set(name, hook)),
+      ...(storedContext ? { context: () => Effect.sync(storedContext) } : {}),
+    },
+    agent: { transform: () => Effect.void, reload: () => Effect.void },
+    event: { subscribe: () => Stream.empty },
+    rpc: { register: () => Effect.succeed({ events: { emit: () => Effect.void } }) },
+  }
+  const previousConfigDir = process.env.OPENCODE_CONFIG_DIR
+  process.env.OPENCODE_CONFIG_DIR = `${process.cwd()}/test/nonexistent-compaction-config`
+  try {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* plugin.effect(ctx as any) as any
+      yield* body(hooks)
+    })) as any)
+  } finally {
+    owner.mockRestore()
+    if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
+    else process.env.OPENCODE_CONFIG_DIR = previousConfigDir
+  }
+}
+
 describe("compaction hook", () => {
-  test("marks the checkpoint with the chat's agy session, and the context hook annotates it", async () => {
-    const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
-    const owner = spyOn(SessionBridgeManager.prototype, "checkpointOwner").mockResolvedValue("acp-1")
-    const ctx = {
-      options: { profiles: [{ id: PROFILE, runner: { type: "native" } }] },
-      location: { directory: process.cwd() },
-      storage: {
-        get: (key: string) => Effect.succeed(key.endsWith(":model-catalog:v1")
-          ? { updatedAt: Date.now(), models: [{ id: "gemini-4-neon", name: "Neon", family: "gemini", defaultAcpModelId: "gemini-4-neon", variants: [] }] }
-          : undefined),
-        set: () => Effect.void,
-      },
-      provider: { transform: () => Effect.void, reload: () => Effect.void },
-      aisdk: { hook: () => Effect.void },
-      session: { get: () => Effect.succeed({}), hook: (name: string, hook: any) => Effect.sync(() => void hooks.set(name, hook)) },
-      agent: { transform: () => Effect.void, reload: () => Effect.void },
-      event: { subscribe: () => Stream.empty },
-      rpc: { register: () => Effect.succeed({ events: { emit: () => Effect.void } }) },
-    }
-    const previousConfigDir = process.env.OPENCODE_CONFIG_DIR
-    process.env.OPENCODE_CONFIG_DIR = `${process.cwd()}/test/nonexistent-compaction-config`
-    try {
-      await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-        yield* plugin.effect(ctx as any) as any
-        const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
-        const reply = { role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { [PROFILE]: { acp: true } } }] }
-        const compaction: any = { sessionID: SID, model, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }, reply] }
-        yield* hooks.get("compaction")!(compaction)
-        const metadata = compaction.result.metadata
-        expect(metadata[AGY_COMPACTION_METADATA_KEY]).toEqual({ profileId: PROFILE, acpSessionId: "acp-1" })
-        const context: any = {
-          sessionID: SID, model, agent: "build", tools: {}, system: [],
-          messages: [
-            { id: "msg_cp1", role: "user", content: [{ type: "text", text: CHECKPOINT_TEXT }], metadata },
-            { id: "msg_u2", role: "user", content: [{ type: "text", text: "next" }] },
-          ],
-        }
+  test("a checkpoint the host replays without its metadata is still this profile's own, and agy compacts once", async () => {
+    const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
+    const reply = { role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { [PROFILE]: { acp: true } } }] }
+    let stored: any[] = []
+    const requests: any[][] = []
+    await withPluginHooks((hooks) => Effect.gen(function* () {
+      const compaction: any = { sessionID: SID, model, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }, reply] }
+      yield* hooks.get("compaction")!(compaction)
+      const { summary, metadata } = compaction.result
+      // The host stores the event with its metadata; the request only carries the checkpoint text.
+      const checkpointText = `<conversation-checkpoint>
+The following is a summary and serialized record of earlier conversation.
+
+<summary>
+${summary}
+</summary>
+</conversation-checkpoint>`
+      const contextFor = (text: string) => ({
+        sessionID: SID, model, agent: "build", tools: {}, system: [],
+        messages: [
+          { id: "msg_wrapper", role: "user", content: [{ type: "text", text: checkpointText }] },
+          { id: "msg_u2", role: "user", content: [{ type: "text", text }] },
+        ],
+      })
+      stored = [{ type: "compaction", id: "msg_stored", status: "completed", summary: "another digest", metadata }]
+      const mismatch: any = contextFor("next")
+      yield* hooks.get("context")!(mismatch)
+      expect(findOwnCheckpointAnnotation(mismatch.messages)).toBeUndefined()
+      stored = [{ type: "compaction", id: "msg_stored", status: "completed", summary, metadata }]
+      for (const text of ["next", "again"]) {
+        const context: any = contextFor(text)
         yield* hooks.get("context")!(context)
-        expect(findOwnCheckpointAnnotation(context.messages)).toEqual({ id: "acp-1.msg_cp1", acpSessionId: "acp-1" })
-      })))
+        expect(findForeignCheckpointAnnotation(context.messages)).toBeUndefined()
+        requests.push(context.messages.map(({ id: _id, metadata: _metadata, ...message }: any) => message))
+      }
+    }), () => stored)
+    expect(findOwnCheckpointAnnotation(requests[0] as any)).toEqual({ id: "acp-1.msg_stored", acpSessionId: "acp-1" })
+    const { bridge, sent } = makeBridge(async () => ({ stopReason: "end_turn" }))
+    try {
+      for (const prompt of requests) await run(bridge, prompt)
+      expect(sent).toEqual(["/compact", "next", "again"])
     } finally {
-      owner.mockRestore()
-      if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
-      else process.env.OPENCODE_CONFIG_DIR = previousConfigDir
+      await bridge.disposeAll()
     }
+  })
+
+  test("marks the checkpoint with the chat's agy session, and the context hook annotates it", async () => {
+    await withPluginHooks((hooks) => Effect.gen(function* () {
+      const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
+      const reply = { role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { [PROFILE]: { acp: true } } }] }
+      const compaction: any = { sessionID: SID, model, messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }, reply] }
+      yield* hooks.get("compaction")!(compaction)
+      const metadata = compaction.result.metadata
+      expect(metadata[AGY_COMPACTION_METADATA_KEY]).toEqual({ profileId: PROFILE, acpSessionId: "acp-1" })
+      const context: any = {
+        sessionID: SID, model, agent: "build", tools: {}, system: [],
+        messages: [
+          { id: "msg_cp1", role: "user", content: [{ type: "text", text: CHECKPOINT_TEXT }], metadata },
+          { id: "msg_u2", role: "user", content: [{ type: "text", text: "next" }] },
+        ],
+      }
+      yield* hooks.get("context")!(context)
+      expect(findOwnCheckpointAnnotation(context.messages)).toEqual({ id: "acp-1.msg_cp1", acpSessionId: "acp-1" })
+    }))
   })
 
   test("checkpointOwner names the chat's live agy session", async () => {

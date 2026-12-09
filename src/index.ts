@@ -1,10 +1,12 @@
 import { Plugin } from "@opencode/plugin/effect"
-import { Effect, Stream } from "effect"
+import { Effect, Option, Stream } from "effect"
 import { agyContextWindow, type AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
   AGY_COMPACTION_METADATA_KEY,
   buildCompactionSummary,
+  checkpointWithoutOwnership,
+  restoreCheckpointOwnership,
   annotateForeignCheckpoint,
   annotateOwnCheckpoint,
   findUnansweredForeignCheckpoint,
@@ -33,6 +35,9 @@ import { SessionBridgeManager } from "./session-bridge.js"
 import { createAgyUsageFetcher, createUsagePushFilter } from "./usage.js"
 
 const PACKAGE_ID = "aisdk:antigravity-acp"
+
+/** Bound on reading a chat's stored context from the context hook. */
+const HISTORY_READ_MS = 2_000
 
 function buildModelEntries(
   providerID: string,
@@ -287,10 +292,23 @@ export default Plugin.define({
         .pipe(Effect.catch(() => Effect.void))
       yield* Effect.forkScoped(ctx.agent.reload().pipe(Effect.catch(() => Effect.void)))
 
+      /** The chat's stored context (bounded; undefined when it cannot be read in time). */
+      const readStoredContext = (sessionID: string) =>
+        Effect.suspend(() => ctx.session.context({ sessionID } as any)).pipe(
+          Effect.timeoutOption(HISTORY_READ_MS),
+          Effect.map((stored) => Option.getOrUndefined(stored as Option.Option<readonly unknown[]>)),
+          Effect.catchCause(() => Effect.succeed(undefined)),
+        )
+
       yield* ctx.session.hook("context", (input) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           const rt = runtimes.get(input.model.providerID)
           if (rt) {
+            // The host may replay a checkpoint without its stored metadata: recover its ownership
+            // first, or this profile's own checkpoint would look foreign and never be compacted for.
+            if (checkpointWithoutOwnership(input.messages as any[])) {
+              restoreCheckpointOwnership(input.messages as any[], yield* readStoredContext(input.sessionID))
+            }
             sanitizeForAcpModel(input.messages as any[])
             // Marks an unanswered foreign checkpoint inside this request's own prompt, so
             // doStream decides the handoff for exactly this request.

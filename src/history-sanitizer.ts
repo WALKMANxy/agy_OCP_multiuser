@@ -754,13 +754,52 @@ export function annotateOwnCheckpoint(messages: any[], providerId: string): stri
     if (!isCheckpointMessage(msg)) continue
     const owner = msg.metadata?.[AGY_COMPACTION_METADATA_KEY]
     if (owner?.profileId !== providerId || typeof owner.acpSessionId !== "string" || !owner.acpSessionId) return undefined
-    const id = `${safeAnnotationPart(owner.acpSessionId)}.${safeAnnotationPart(String(msg.id ?? `checkpoint-${plainMessageText(msg).length}`))}`
+    const checkpointId = owner.checkpointId ?? msg.id ?? `checkpoint-${plainMessageText(msg).length}`
+    const id = `${safeAnnotationPart(owner.acpSessionId)}.${safeAnnotationPart(String(checkpointId))}`
     const content = Array.isArray(msg.content) ? msg.content : [{ type: "text", text: String(msg.content ?? "") }]
     messages[i] = { ...msg, content: [...content, { type: "text", text: `
 <!-- agy-own-checkpoint:${id} -->` }] }
     return id
   }
   return undefined
+}
+
+/** The latest checkpoint in a request, when it carries no ownership metadata of this plugin. */
+export function checkpointWithoutOwnership(messages: readonly any[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (isCheckpointMessage(messages[i])) return !messages[i].metadata?.[AGY_COMPACTION_METADATA_KEY]
+  }
+  return false
+}
+
+/**
+ * Some hosts replay only the checkpoint's text into the context hook; its ownership is on the
+ * stored compaction event. When the latest completed compaction in the chat's stored context has
+ * the summary this checkpoint shows, give the checkpoint that event's ownership metadata and ID
+ * (as `checkpointId`), so the foreign/own checks see what the compaction hook recorded.
+ */
+export function restoreCheckpointOwnership(messages: any[], stored: readonly unknown[] | undefined): void {
+  if (!Array.isArray(stored)) return
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const checkpoint = messages[i]
+    if (!isCheckpointMessage(checkpoint)) continue
+    if (checkpoint.metadata?.[AGY_COMPACTION_METADATA_KEY]) return
+    const text = plainMessageText(checkpoint)
+    const summary = text.slice(text.indexOf("<summary>") + "<summary>".length, text.lastIndexOf("</summary>")).trim()
+    let applied: any
+    for (let j = stored.length - 1; j >= 0 && !applied; j--) {
+      const event = stored[j] as any
+      if (event?.type === "compaction" && event.status === "completed") applied = event
+    }
+    const owner = applied?.metadata?.[AGY_COMPACTION_METADATA_KEY]
+    if (!owner || typeof owner !== "object" || !applied.id || typeof applied.summary !== "string") return
+    if (applied.summary.trim() !== summary) return
+    messages[i] = {
+      ...checkpoint,
+      metadata: { ...checkpoint.metadata, [AGY_COMPACTION_METADATA_KEY]: { ...owner, checkpointId: String(applied.id) } },
+    }
+    return
+  }
 }
 
 /** doStream: this profile's own checkpoint annotated by the request's context hook, if any. */
