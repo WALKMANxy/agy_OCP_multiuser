@@ -11,8 +11,9 @@ export type AcpRunnerConfig = (
   | { readonly type: "wsl"; readonly distro: string; readonly binaryPath?: string }
 ) & {
   /**
-   * Token count at which agy compacts its own conversation (AGY_CLI_AUTO_COMPACT_OVERRIDE).
-   * Default 500,000. A value already set in the environment takes precedence.
+   * Context window reported to OpenCode (its meter and compaction trigger); agy's own
+   * compaction (AGY_CLI_AUTO_COMPACT_OVERRIDE) is set slightly above OpenCode's trigger for it.
+   * Default 500,000. An AGY_CLI_AUTO_COMPACT_OVERRIDE already set in the environment wins.
    */
   readonly autoCompactWindow?: number
 }

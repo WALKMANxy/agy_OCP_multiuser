@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { Effect } from "effect"
-import { DEFAULT_AGY_AUTO_COMPACT_WINDOW, applyAutoCompactOverride } from "../src/acp-client.js"
+import { Effect, Stream } from "effect"
+import { DEFAULT_AGY_AUTO_COMPACT_WINDOW, agyAutoCompactThreshold, applyAutoCompactOverride } from "../src/acp-client.js"
+import plugin from "../src/index.js"
 import { resolveEffectiveProfiles } from "../src/profiles.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import fs from "node:fs"
@@ -133,11 +134,21 @@ describe("turn usage", () => {
 })
 
 describe("agy auto-compaction threshold", () => {
-  test("defaults to 500k for native runners without touching WSLENV", () => {
+  test("defaults to just above OpenCode's trigger for a 500k window, without touching WSLENV", () => {
     const env = applyAutoCompactOverride({ PATH: "x" }, { type: "native" })
-    expect(env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe(String(DEFAULT_AGY_AUTO_COMPACT_WINDOW))
     expect(DEFAULT_AGY_AUTO_COMPACT_WINDOW).toBe(500_000)
+    // OpenCode compacts a 500k window at 425k (500k - 15%); agy only past that.
+    expect(env.AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("450000")
     expect(env.WSLENV).toBeUndefined()
+  })
+
+  test("agy compacts between OpenCode's trigger and the window, for every window size", () => {
+    for (const window of [20_000, 32_000, 100_000, 200_000, 500_000, 1_048_576]) {
+      const trigger = window >= 32_000 ? window - Math.max(window * 0.15, 16_000) : window * 0.85
+      const threshold = agyAutoCompactThreshold(window)
+      expect(threshold).toBeGreaterThan(trigger)
+      expect(threshold).toBeLessThanOrEqual(window)
+    }
   })
 
   test("is forwarded into WSL once, keeping existing WSLENV entries", () => {
@@ -151,7 +162,44 @@ describe("agy auto-compaction threshold", () => {
     expect(applyAutoCompactOverride({ AGY_CLI_AUTO_COMPACT_OVERRIDE: "80%" }, { type: "native" }).AGY_CLI_AUTO_COMPACT_OVERRIDE).toBe("80%")
     expect(
       applyAutoCompactOverride({}, { type: "native", autoCompactWindow: 300_000 }).AGY_CLI_AUTO_COMPACT_OVERRIDE,
-    ).toBe("300000")
+    ).toBe("270000")
+  })
+
+  test("models report the profile's window as their context limit", async () => {
+    const models = [{ id: "gemini-4-neon", name: "Neon", family: "gemini", defaultAcpModelId: "gemini-4-neon", variants: [] }]
+    const added = new Map<string, any[]>()
+    const ctx = {
+      options: { profiles: [
+        { id: "antigravity-acp", runner: { type: "native" } },
+        { id: "antigravity-acp-tight", runner: { type: "native" }, autoCompactWindow: 250_000 },
+      ] },
+      location: { directory: process.cwd() },
+      storage: {
+        get: (key: string) => Effect.succeed(key.endsWith(":model-catalog:v1") ? { updatedAt: Date.now(), models } : undefined),
+        set: () => Effect.void,
+      },
+      provider: {
+        transform: (fn: (editor: any) => void) => Effect.sync(() => fn({
+          get: () => undefined, remove: () => {}, add: (entry: any) => added.set(entry.info.id, entry.models),
+        })),
+        reload: () => Effect.void,
+      },
+      aisdk: { hook: () => Effect.void },
+      session: { get: () => Effect.succeed({}), hook: () => Effect.void },
+      agent: { transform: () => Effect.void, reload: () => Effect.void },
+      event: { subscribe: () => Stream.empty },
+      rpc: { register: () => Effect.succeed({ events: { emit: () => Effect.void } }) },
+    }
+    const previousConfigDir = process.env.OPENCODE_CONFIG_DIR
+    process.env.OPENCODE_CONFIG_DIR = path.join(os.tmpdir(), "agy-limit-test-missing")
+    try {
+      await Effect.runPromise(Effect.scoped(plugin.effect(ctx as any) as any))
+    } finally {
+      if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
+      else process.env.OPENCODE_CONFIG_DIR = previousConfigDir
+    }
+    expect(added.get("antigravity-acp")?.[0]?.limit?.context).toBe(500_000)
+    expect(added.get("antigravity-acp-tight")?.[0]?.limit?.context).toBe(250_000)
   })
 
   test("opencode.jsonc profiles can set autoCompactWindow", () => {

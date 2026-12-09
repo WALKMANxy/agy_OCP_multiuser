@@ -1,6 +1,6 @@
 import { Plugin } from "@opencode/plugin/effect"
 import { Effect, Stream } from "effect"
-import type { AcpDiscoveredModel } from "./acp-client.js"
+import { agyContextWindow, type AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
   AGY_COMPACTION_METADATA_KEY,
@@ -37,6 +37,7 @@ function buildModelEntries(
   providerID: string,
   models: readonly AcpDiscoveredModel[],
   bridgeGeneration: string,
+  contextWindow: number,
 ): any[] {
   return models.map((m) => ({
     id: m.id,
@@ -65,8 +66,10 @@ function buildModelEntries(
     cost: [],
     status: "active",
     enabled: true,
+    // The profile's compaction window, not agy's full 1M: OpenCode's meter and its compaction
+    // trigger follow where agy compacts (see agyAutoCompactThreshold).
     limit: {
-      context: 1048576,
+      context: contextWindow,
       output: 65536,
     },
   }))
@@ -233,7 +236,7 @@ export default Plugin.define({
               activation: "enabled",
               package: PACKAGE_ID,
             } as any,
-            models: buildModelEntries(rt.profile.id, rt.bridge.getModels(), rt.generation) as any,
+            models: buildModelEntries(rt.profile.id, rt.bridge.getModels(), rt.generation, agyContextWindow(rt.profile.runner)) as any,
           })
         }
       })

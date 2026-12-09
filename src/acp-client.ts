@@ -511,9 +511,26 @@ export function buildAgySpawnEnv(
   return env
 }
 
-/** agy compacts its own conversation at this many tokens unless configured otherwise. */
+/** The context window a profile reports to OpenCode unless configured otherwise. */
 export const DEFAULT_AGY_AUTO_COMPACT_WINDOW = 500_000
+/** agy's own context size (usage_update `size`). */
+export const AGY_CONTEXT_SIZE = 1_048_576
 const AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+
+/** The context window a profile reports to OpenCode (its meter and compaction trigger). */
+export function agyContextWindow(runner: Pick<AcpRunnerConfig, "autoCompactWindow">): number {
+  return Math.min(AGY_CONTEXT_SIZE, runner.autoCompactWindow ?? DEFAULT_AGY_AUTO_COMPACT_WINDOW)
+}
+
+/**
+ * Where agy compacts on its own: slightly above OpenCode's trigger for the reported window
+ * (window - max(15%, 16k); 15% under 32k), so OpenCode normally compacts first, between turns,
+ * and agy's own compaction only covers growth during a turn.
+ */
+export function agyAutoCompactThreshold(window: number): number {
+  const reserve = window >= 32_000 ? Math.max(Math.round(window * 0.15), 16_000) : Math.round(window * 0.15)
+  return Math.min(window, window - reserve + Math.max(4_000, Math.round(window * 0.05)))
+}
 
 /**
  * Sets agy's auto-compaction threshold for the spawned process (unless the user already set
@@ -527,8 +544,7 @@ export function applyAutoCompactOverride(
   const findKey = (name: string) => Object.keys(env).find((k) => k.toUpperCase() === name)
   const existing = findKey(AUTO_COMPACT_ENV)
   if (!existing || !env[existing]?.trim()) {
-    const window = runner.autoCompactWindow ?? DEFAULT_AGY_AUTO_COMPACT_WINDOW
-    env[AUTO_COMPACT_ENV] = String(window)
+    env[AUTO_COMPACT_ENV] = String(agyAutoCompactThreshold(agyContextWindow(runner)))
   }
   if (runner.type === "wsl") {
     const wslenvKey = findKey("WSLENV") ?? "WSLENV"
