@@ -2,8 +2,9 @@ import { describe, expect, spyOn, test } from "bun:test"
 import * as childProcess from "node:child_process"
 import { EventEmitter } from "node:events"
 import { PassThrough } from "node:stream"
-import { Effect } from "effect"
+import { Effect, Stream } from "effect"
 import { AcpProcess } from "../src/acp-client.js"
+import plugin from "../src/index.js"
 import { checkWslAgyBinary, listWslDistros } from "../src/profiles.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 import { createAgyUsageFetcher } from "../src/usage.js"
@@ -46,28 +47,29 @@ async function sendTurn(bridge: SessionBridgeManager) {
   return text
 }
 
-function fakeSpawn() {
+function fakeChild() {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(),
     stdout: new PassThrough(),
     stderr: new PassThrough(),
-    pid: 123,
     exitCode: null as number | null,
     signalCode: null,
+    kill: () => { queueMicrotask(() => exit(Buffer.alloc(0), 0)); return true },
   })
-  const spawn = spyOn(childProcess, "spawn").mockReturnValue(child as any)
-  return {
-    child,
-    spawn,
-    exit(bytes: Buffer, code = 255) {
-      child.exitCode = code
-      child.emit("exit", code, null)
-      // Node can emit exit before the last pipe data. Split at odd byte offsets
-      // and across multibyte characters to exercise the real capture path.
-      for (let i = 0; i < bytes.length; i += 3) child.stderr.write(bytes.subarray(i, i + 3))
-      child.emit("close", code, null)
-    },
+  function exit(bytes: Buffer, code = 255) {
+    child.exitCode = code
+    child.emit("exit", code, null)
+    // Node can emit exit before the last pipe data. Split at odd byte offsets
+    // and across multibyte characters to exercise the real capture path.
+    for (let i = 0; i < bytes.length; i += 3) child.stderr.write(bytes.subarray(i, i + 3))
+    child.emit("close", code, null)
   }
+  return { child, exit }
+}
+
+function fakeSpawn() {
+  const fake = fakeChild()
+  return { ...fake, spawn: spyOn(childProcess, "spawn").mockReturnValue(fake.child as any) }
 }
 
 describe("WSL subprocess output", () => {
@@ -230,4 +232,95 @@ describe("WSL startup failure", () => {
       spawn.mockRestore()
     }
   })
+})
+
+test("plugin startup, native chat and native quota are independent of WSL refreshes", async () => {
+  const nativeId = "antigravity-acp"
+  const wslId = "antigravity-acp-test-broken"
+  const wslCatalog = Promise.withResolvers<ReturnType<typeof fakeChild>>()
+  const spawn = spyOn(childProcess, "spawn").mockImplementation((command, args) => {
+    const fake = fakeChild()
+    const isQuota = (args as string[]).some((arg) => arg.includes("/usage"))
+    if (command === "wsl.exe") {
+      if (isQuota) queueMicrotask(() => fake.exit(mixedLog))
+      else wslCatalog.resolve(fake)
+    } else if (isQuota) {
+      queueMicrotask(() => {
+        fake.child.stdout.write(JSON.stringify({
+          status: "SUCCESS",
+          command: { data: { groups: [{ name: "Gemini", buckets: [{ id: "gemini", remaining_fraction: 0.75 }] }] } },
+        }))
+        fake.exit(Buffer.alloc(0), 0)
+      })
+    } else {
+      fake.child.stdin.on("data", (chunk: Buffer) => {
+        const { id, method } = JSON.parse(chunk.toString("utf8"))
+        const result = method === "session/new" ? { sessionId: "native-acp-session" }
+          : method === "session/prompt" ? { stopReason: "end_turn" }
+          : {}
+        fake.child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n")
+      })
+    }
+    return fake.child as any
+  })
+
+  const cwd = process.cwd()
+  let languageHook: (input: any) => Effect.Effect<void>
+  let rpc: Record<string, (input: any) => Effect.Effect<any>>
+  const ctx = {
+    options: { profiles: [{ id: nativeId, runner: { type: "native", binaryPath: "mock-agy" } }, { id: wslId, runner }] },
+    location: { directory: cwd },
+    storage: { get: () => Effect.succeed(undefined), set: () => Effect.void },
+    provider: { transform: () => Effect.void, reload: () => Effect.void },
+    aisdk: {
+      hook: (name: string, hook: typeof languageHook) => Effect.sync(() => {
+        if (name === "language") languageHook = hook
+      }),
+    },
+    session: {
+      get: () => Effect.succeed({ directory: cwd }),
+      hook: () => Effect.void,
+    },
+    agent: { transform: () => Effect.void, reload: () => Effect.void },
+    event: { subscribe: () => Stream.empty },
+    rpc: {
+      register: (_: unknown, handlers: typeof rpc) => Effect.sync(() => {
+        rpc = handlers
+        return { events: { emit: () => Effect.void } }
+      }),
+    },
+  }
+  const previousConfigDir = process.env.OPENCODE_CONFIG_DIR
+  process.env.OPENCODE_CONFIG_DIR = `${cwd}/test/nonexistent-wsl-test-config`
+  try {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      yield* plugin.effect(ctx as any)
+      const catalog = yield* Effect.promise(() => wslCatalog.promise)
+      const input: any = { model: { providerID: nativeId, modelID: "gemini-4-neon" } }
+      yield* languageHook(input)
+      const prompt = () => Effect.promise(async () => {
+        const { stream } = await input.language.doStream({
+          headers: { "x-opencode-session-id": "ses-native-with-broken-wsl" },
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+        })
+        expect((await Array.fromAsync(stream)).at(-1)).toMatchObject({
+          type: "finish",
+          finishReason: { unified: "stop" },
+        })
+      })
+      yield* prompt()
+      expect(catalog.child.exitCode).toBeNull()
+      catalog.exit(mixedLog)
+      const wslUsage = yield* rpc.getUsage({ profileId: wslId, force: true })
+      expect(wslUsage.error).toContain(startupMessage)
+      const nativeUsage = yield* rpc.getUsage({ profileId: nativeId, force: true })
+      expect(nativeUsage.error).toBeNull()
+      expect(nativeUsage.groups[0].buckets[0].remainingFraction).toBe(0.75)
+      yield* prompt()
+    })))
+  } finally {
+    spawn.mockRestore()
+    if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
+    else process.env.OPENCODE_CONFIG_DIR = previousConfigDir
+  }
 })
