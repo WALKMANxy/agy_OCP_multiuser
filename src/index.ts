@@ -569,6 +569,7 @@ export default Plugin.define({
             types: [
               "session.execution.interrupted",
               "session.execution.failed",
+              "session.execution.succeeded",
               "session.deleted",
               "session.inbox.enqueued",
               "session.inbox.cancelled",
@@ -600,6 +601,9 @@ export default Plugin.define({
               }
               if (evt.type === "session.inbox.delivery.changed") {
                 return Effect.sync(() => targets.forEach((rt) => rt.bridge.steerDeliveryChanged(sid, inboxID, evt.data.delivery)))
+              }
+              if (evt.type === "session.execution.succeeded") {
+                return Effect.promise(() => Promise.allSettled(targets.map((rt) => rt.bridge.endDetachedTurn(sid))))
               }
               return Effect.promise(async () => {
                 await Promise.allSettled(

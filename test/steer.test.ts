@@ -401,6 +401,45 @@ describe("Send now", () => {
   })
 })
 
+describe("OpenCode's run finished", () => {
+  test("a turn left detached after a tool-call step is stopped", async () => {
+    const { bridge, cancels } = makeBridge()
+    try {
+      bridge.updateContextSnapshot(SID, { systemText: "", agent: "build", tools: { skill: { description: "", input: { type: "object", properties: {} } } } })
+      const first = await step(bridge, [user("go", "msg_u1")])
+      const relayed = (bridge as any).handleIncomingMcpCall(SID, "skill", {}, new AbortController().signal)
+      await first.done
+      expect(finishes(first.parts)).toEqual(["tool_calls"])
+      await bridge.endDetachedTurn(SID)
+      expect(cancels).toEqual(["acp-steer"])
+      expect(bridge.getState(SID).busy).toBe(false)
+      expect(await relayed).toMatchObject({ isError: true })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a turn waiting for a steered message's delivery, or still streaming, is left running", async () => {
+    const { bridge, prompts, cancels } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      await bridge.endDetachedTurn(SID)
+      expect(bridge.getState(SID).busy).toBe(true)
+      bridge.steerSession(SID, "msg_s1", "x")
+      await first.done
+      await bridge.endDetachedTurn(SID)
+      expect(cancels).toEqual([])
+      expect(bridge.getState(SID).busy).toBe(true)
+      const second = await step(bridge, [user("go", "msg_u1"), user("x", "msg_s1")])
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
 describe("messages delivered with a step agy doesn't have", () => {
   test("a message OpenCode delivers with relayed tool results goes to agy in the same turn", async () => {
     const { bridge, prompts, update } = makeBridge()
@@ -466,6 +505,8 @@ describe("Send now wiring", () => {
     const cancel = spyOn(SessionBridgeManager.prototype, "cancelSteer").mockImplementation((...args: any[]) => void cancelled.push(args))
     const changed: unknown[][] = []
     const change = spyOn(SessionBridgeManager.prototype, "steerDeliveryChanged").mockImplementation((...args: any[]) => void changed.push(args))
+    const ended: unknown[][] = []
+    const end = spyOn(SessionBridgeManager.prototype, "endDetachedTurn").mockImplementation(async (...args: any[]) => void ended.push(args))
     const event = (type: string, data: any) => ({ type, data: { sessionID: SID, ...data } })
     const events = [
       event("session.inbox.enqueued", { inboxID: "msg_a", item: { type: "user", delivery: "steer", payload: { text: "now" } } }),
@@ -473,6 +514,7 @@ describe("Send now wiring", () => {
       event("session.inbox.enqueued", { inboxID: "msg_c", item: { type: "user", delivery: "queue", payload: { text: "later" } } }),
       event("session.inbox.cancelled", { inboxID: "msg_a" }),
       event("session.inbox.delivery.changed", { inboxID: "msg_a", delivery: "queue" }),
+      event("session.execution.succeeded", {}),
     ]
     const ctx = {
       options: { profiles: [{ id: "antigravity-acp", runner: { type: "native" } }] },
@@ -506,11 +548,13 @@ describe("Send now wiring", () => {
       expect(steered).toEqual([[SID, "msg_a", "now"]])
       expect(cancelled).toEqual([[SID, "msg_a"]])
       expect(changed).toEqual([[SID, "msg_a", "queue"]])
+      expect(ended).toEqual([[SID]])
     } finally {
       has.mockRestore()
       steer.mockRestore()
       cancel.mockRestore()
       change.mockRestore()
+      end.mockRestore()
       if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
       else process.env.OPENCODE_CONFIG_DIR = previousConfigDir
     }

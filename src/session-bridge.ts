@@ -3520,6 +3520,18 @@ export class SessionBridgeManager {
     return true
   }
 
+  /**
+   * OpenCode's run finished: a turn it left detached (after a tool-call or hand-over step) gets no
+   * further request, so agy is stopped rather than left running unseen. Not while a steered
+   * message agy has is still to be delivered (e.g. switched to "queue"): that request continues
+   * the turn, and the attach bound still applies.
+   */
+  async endDetachedTurn(sessionID: string): Promise<void> {
+    const turn = this.sessions.get(sessionID)?.activeTurn
+    if (!turn || turn.controller || turn.awaitingDelivery?.size) return
+    await this.handleInterrupt(sessionID, "OpenCode finished without continuing the Antigravity turn.")
+  }
+
   /** The steered message was taken out of OpenCode's inbox: it won't be delivered (agy keeps it). */
   cancelSteer(sessionID: string, id: string): void {
     const turn = this.sessions.get(sessionID)?.activeTurn
