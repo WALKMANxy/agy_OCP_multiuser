@@ -99,6 +99,31 @@ describe("OpenCode tools called through agy's call_mcp_tool", () => {
     }
   })
 
+  test("with several unnamed call_mcp_tool cards open, only the one naming the tool is settled, and none is guessed", async () => {
+    const named = await startRelayTurn({ relayNativeWaitMs: 50 })
+    try {
+      named.update({ sessionUpdate: "tool_call", toolCallId: "other", name: "call_mcp_tool", kind: "other", status: "pending", rawInput: { ToolName: "read_page" } })
+      named.update({ sessionUpdate: "tool_call", toolCallId: "wrap", name: "call_mcp_tool", kind: "other", status: "pending", rawInput: { ToolName: "skill" } })
+      void named.call()
+      await Promise.race([named.done, tick(1_000)])
+      const relayed = named.parts.filter((p) => p.type === "tool-result" && p.result.status === "relayed")
+      expect(relayed.map((p) => p.toolCallId)).toEqual(["agy_wrap"])
+    } finally {
+      await named.bridge.disposeAll()
+    }
+    const unnamed = await startRelayTurn({ relayNativeWaitMs: 50 })
+    try {
+      unnamed.update({ sessionUpdate: "tool_call", toolCallId: "a", name: "call_mcp_tool", kind: "other", status: "pending", rawInput: {} })
+      unnamed.update({ sessionUpdate: "tool_call", toolCallId: "b", name: "call_mcp_tool", kind: "other", status: "pending", rawInput: {} })
+      void unnamed.call()
+      await Promise.race([unnamed.done, tick(1_000)])
+      expect(unnamed.parts.some((p) => p.type === "tool-result" && p.result.status === "relayed")).toBe(false)
+      expect(unnamed.parts.some((p) => p.type === "tool-call" && p.toolName === "skill")).toBe(true)
+    } finally {
+      await unnamed.bridge.disposeAll()
+    }
+  })
+
   test("a relayed call waits for agy's own open tools only for a bounded time", async () => {
     const t = await startRelayTurn({ relayNativeWaitMs: 150 })
     try {

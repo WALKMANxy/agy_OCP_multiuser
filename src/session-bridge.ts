@@ -2734,9 +2734,12 @@ export class SessionBridgeManager {
       entry.abortCleanup = () => signal.removeEventListener("abort", onAbort)
 
       // agy's own card for this very call (an MCP call that named no server) stays open until
-      // the relay answers: settle it now, or it would hold back the call it is waiting for.
+      // the relay answers: settle it now, or it would hold back the call it is waiting for. The
+      // one naming this tool, or the only one open; with several and none named, none is guessed
+      // (the bounded wait settles them).
       const wrappers = [...(turn.unnamedMcpCalls ?? [])]
-      const wrapper = wrappers.find((id) => turn.nativeToolText?.get(id)?.includes(mcpToolName)) ?? wrappers[0]
+      const wrapper = wrappers.find((id) => turn.nativeToolText?.get(id)?.includes(mcpToolName)) ??
+        (wrappers.length === 1 ? wrappers[0] : undefined)
       if (wrapper) this.settleNativeTool(turn, wrapper, { status: "relayed", message: `Run as OpenCode's ${openCodeToolName} tool.` })
 
       this.scheduleFlushToolCalls(s, turn)
