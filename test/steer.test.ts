@@ -282,7 +282,7 @@ describe("Send now", () => {
     }
   })
 
-  test("Stop during the hand-over cancels agy; the message is sent again if OpenCode delivers it later", async () => {
+  test("Stop during the hand-over cancels agy; the message isn't sent again when OpenCode delivers it later", async () => {
     const { bridge, prompts, cancels } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
@@ -292,10 +292,9 @@ describe("Send now", () => {
       expect(cancels).toEqual(["acp-steer"])
       expect(bridge.getState(SID).busy).toBe(false)
       const next = await step(bridge, [user("go", "msg_u1"), user("again", "msg_s1")])
-      await tick()
-      expect(prompts.map((p) => p.text)).toEqual(["go", "again", "again"])
-      prompts[2].resolve({ stopReason: "end_turn" })
       await next.done
+      expect(prompts.map((p) => p.text)).toEqual(["go", "again"])
+      expect(finishes(next.parts)).toEqual(["already_steered"])
     } finally {
       await bridge.disposeAll()
     }

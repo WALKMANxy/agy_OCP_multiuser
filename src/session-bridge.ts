@@ -1756,9 +1756,9 @@ export class SessionBridgeManager {
     if (!s?.activeTurn) return
     const turn = s.activeTurn
     this.endSubagentActivity(s, turn, subagentStatus)
-    // Cut short: steered messages OpenCode hasn't delivered yet are sent again when it does.
+    // Cut short: steered messages OpenCode hasn't delivered yet stay marked as sent. agy has them
+    // in its history (the cancelled prompt carried them), so OpenCode's later delivery sends nothing.
     clearTimeout(turn.steerAttachTimer)
-    for (const id of turn.awaitingDelivery ?? []) s.steeredMessages?.delete(id)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
