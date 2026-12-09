@@ -193,6 +193,10 @@ interface ActiveTurn {
   readonly activeNativeTools: Map<string, string>
   /** Searchable title/name/input of native tool calls, to find agy's ask_question call. */
   nativeToolText?: Map<string, string>
+  /** Open MCP-call cards that name no server: one may be agy's wrapper of a relayed call. */
+  unnamedMcpCalls?: Set<string>
+  /** When relayed calls started waiting for agy's own open tools (bounded by RELAY_NATIVE_WAIT_MS). */
+  relayWaitSince?: number
   /** null after the ACP turn has ended; late updates cannot resurrect its activity. */
   subagents?: Map<string, AcpActivityItem> | null
   finishedSubagents?: Set<string>
@@ -578,6 +582,24 @@ function extractToolContentText(update: AcpSessionUpdate): unknown {
   return { status: update.status ?? "completed", title: update.title }
 }
 
+/** The MCP server an agy MCP-call tool names in its input ("" when it names none). */
+function mcpServerOf(rawInput: unknown): string {
+  if (!rawInput || typeof rawInput !== "object") return ""
+  const server = Object.entries(rawInput).find(([key]) => /server/i.test(key))?.[1]
+  return typeof server === "string" ? server : ""
+}
+
+/**
+ * agy's own call of an OpenCode tool through the relay (`oc` MCP server): `mcp_oc_<tool>`, or
+ * agy's lazy `call_mcp_tool` naming the server. The relay shows it as OpenCode's own tool part.
+ */
+function isRelayMcpCall(name: string, rawInput: unknown): boolean {
+  return name.startsWith("mcp_oc_") || (/mcp/i.test(name) && mcpServerOf(rawInput) === "oc")
+}
+
+/** How long relayed OpenCode tool calls wait for agy's own open tools before the step ends anyway. */
+const RELAY_NATIVE_WAIT_MS = 60_000
+
 function redactNullable(text: string | null): string | null {
   return text === null ? null : redactSecrets(text)
 }
@@ -644,6 +666,7 @@ export class SessionBridgeManager {
   private warmedIdleSessions: string[] = []
   private readonly readPreamble: typeof readAcpPreamble
   private readonly warmIdleTtlMs: number
+  private readonly relayNativeWaitMs: number
   private readonly profileId: string
   private readonly wslInterop: {
     readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -680,6 +703,8 @@ export class SessionBridgeManager {
       readonly readPreamble?: typeof readAcpPreamble
       /** How long a warmed, unused process is kept (tests shorten it). */
       readonly warmIdleTtlMs?: number
+      /** How long relayed calls wait for agy's own open tools (tests shorten it). */
+      readonly relayNativeWaitMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -746,6 +771,7 @@ export class SessionBridgeManager {
       : (opts) => new AcpProcess({ ...opts, runner: opts.runner ?? this.runner })
     this.readPreamble = options?.readPreamble ?? readAcpPreamble
     this.warmIdleTtlMs = options?.warmIdleTtlMs ?? WARM_IDLE_TTL_MS
+    this.relayNativeWaitMs = options?.relayNativeWaitMs ?? RELAY_NATIVE_WAIT_MS
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
       this.catalog = slot.catalog
@@ -2415,7 +2441,7 @@ export class SessionBridgeManager {
 
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
     // Always allow the internal MCP relay inside ACP: OpenCode itself enforces real permissions when running the tool!
-    if (toolName.startsWith("mcp_oc_")) {
+    if (isRelayMcpCall(toolName, params.toolCall?.rawInput)) {
       return allowOpt
         ? { outcome: "selected", optionId: allowOpt.optionId }
         : { outcome: "cancelled" }
@@ -2631,6 +2657,12 @@ export class SessionBridgeManager {
       signal.addEventListener("abort", onAbort, { once: true })
       entry.abortCleanup = () => signal.removeEventListener("abort", onAbort)
 
+      // agy's own card for this very call (an MCP call that named no server) stays open until
+      // the relay answers: settle it now, or it would hold back the call it is waiting for.
+      const wrappers = [...(turn.unnamedMcpCalls ?? [])]
+      const wrapper = wrappers.find((id) => turn.nativeToolText?.get(id)?.includes(mcpToolName)) ?? wrappers[0]
+      if (wrapper) this.settleNativeTool(turn, wrapper, { status: "relayed", message: `Run as OpenCode's ${openCodeToolName} tool.` })
+
       this.scheduleFlushToolCalls(s, turn)
     })
   }
@@ -2664,9 +2696,26 @@ export class SessionBridgeManager {
     }
     // Remaining open native tools block the normal flush, call by call: only a question
     // with no identifiable native call goes ahead (it may still ask the user); every other
-    // call waits for those tools to settle.
+    // call waits for those tools to settle, for a bounded time (one of them may be waiting on
+    // the relayed call itself). Past it, their cards are settled here and agy keeps their results.
+    if (turn.activeNativeTools.size > 0 && unsent.some((c) => !c.bypassNativeTools)) {
+      const since = (turn.relayWaitSince ??= Date.now())
+      const left = since + this.relayNativeWaitMs - Date.now()
+      if (left <= 0) {
+        this.closeOpenBlocks(turn)
+        for (const id of [...turn.activeNativeTools.keys()]) {
+          this.settleNativeTool(turn, id, { status: "running", message: "Still running when agy called an OpenCode tool; its result went to agy directly." })
+        }
+      } else if (!turn.flushTimer) {
+        turn.flushTimer = setTimeout(() => {
+          turn.flushTimer = undefined
+          this.tryFlushToolCalls(s, turn)
+        }, left)
+      }
+    }
     const ready = turn.activeNativeTools.size > 0 ? unsent.filter((c) => c.bypassNativeTools) : unsent
     if (ready.length === 0) return
+    turn.relayWaitSince = undefined
     if (settleIds.size === 0) this.closeOpenBlocks(turn)
 
     for (const call of ready) {
@@ -3100,7 +3149,7 @@ export class SessionBridgeManager {
       if (displayName === undefined) {
         const name = String(update.name ?? update.kind ?? "tool")
         // Relayed MCP calls already have their own OpenCode tool parts.
-        if (name.startsWith("mcp_oc_")) {
+        if (isRelayMcpCall(name, update.rawInput ?? update.args)) {
           turn.relayedUpdateIds.add(callId)
           return
         }
@@ -3123,6 +3172,7 @@ export class SessionBridgeManager {
             : input,
         )
         ;(turn.nativeToolText ??= new Map()).set(callId, `${name}\n${update.title ?? ""}\n${JSON.stringify(rawInput)}`)
+        if (/mcp/i.test(name) && !mcpServerOf(rawInput)) (turn.unnamedMcpCalls ??= new Set()).add(callId)
         if (name === "invoke_subagent") this.startSubagent(s, turn, callId, rawInput)
         this.emitPart(turn, {
           type: "tool-input-start",
@@ -3152,6 +3202,7 @@ export class SessionBridgeManager {
 
       if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
         turn.activeNativeTools.delete(callId)
+        turn.unnamedMcpCalls?.delete(callId)
         const subagent = turn.subagents?.get(callId)
         const subagentResult = subagent ? subagentSummary(update) : ""
         // agy answers invoke_subagent at launch, with no output, while the subagent keeps working
@@ -3186,16 +3237,22 @@ export class SessionBridgeManager {
 
   /** Closes agy's ask_question call; the OpenCode question part shows the answer. */
   private settleNativeToolForUserInput(turn: ActiveTurn, toolCallId: string): void {
+    this.settleNativeTool(turn, toolCallId, { status: "asked", message: "Asked the user with OpenCode's question tool." })
+  }
+
+  /** Closes an open native card with `result` now; agy's later updates for it are ignored. */
+  private settleNativeTool(turn: ActiveTurn, toolCallId: string, result: { status: string; message: string }, isError = false): void {
     const toolName = turn.activeNativeTools.get(toolCallId)
     if (toolName === undefined) return
     turn.activeNativeTools.delete(toolCallId)
+    turn.unnamedMcpCalls?.delete(toolCallId)
     turn.relayedUpdateIds.add(toolCallId)
     this.emitPart(turn, {
       type: "tool-result",
       toolCallId: nativeToolPartId(toolCallId),
       toolName,
-      result: { status: "asked", message: "Asked the user with OpenCode's question tool." },
-      isError: false,
+      result,
+      isError,
       providerMetadata: { [this.profileId]: { acp: true } },
     })
   }
