@@ -5,7 +5,7 @@ import { PassThrough } from "node:stream"
 import { Effect, Stream } from "effect"
 import { AcpProcess } from "../src/acp-client.js"
 import plugin from "../src/index.js"
-import { checkWslAgyBinary, listWslDistros } from "../src/profiles.js"
+import { checkWslAgyBinary, listWslDistros, type AcpRunnerConfig } from "../src/profiles.js"
 import { SessionBridgeManager } from "../src/session-bridge.js"
 import { createAgyUsageFetcher } from "../src/usage.js"
 import { resolveWslPowershell } from "../src/wsl-stdio-bridge.js"
@@ -19,14 +19,14 @@ const missingDistro = "There is no distribution with the supplied name."
 const repairHint = "Fix WSL (wsl -l -v) or switch this chat to another profile."
 const startupMessage = "WSL couldn't start the 'Ubuntu' distro:"
 
-function makeBridge(codeModeEnabled: boolean) {
+function makeBridge(codeModeEnabled: boolean, bridgeRunner: AcpRunnerConfig = runner) {
   const cwd = process.cwd()
   return new SessionBridgeManager({
     storage: { get: () => Effect.succeed(undefined), set: () => Effect.void },
     session: { get: () => Effect.succeed({ directory: cwd }) },
   } as any, cwd, undefined, {
     profileId: "test-wsl-startup",
-    runner,
+    runner: bridgeRunner,
     readDefaults: () => ({ codeModeEnabled, mode: "auto" }),
   })
 }
@@ -262,6 +262,36 @@ describe("WSL startup failure", () => {
     }
   })
 })
+
+for (const crashRunner of [runner, { type: "native", binaryPath: "mock-agy" }] as const) {
+  test(`an active ${crashRunner.type} crash reports only the last stderr line`, async () => {
+    const bridge = makeBridge(false, crashRunner)
+    const { child, spawn, exit } = fakeSpawn()
+    child.stdin.on("data", (chunk: Buffer) => {
+      const { id, method } = JSON.parse(chunk.toString("utf8"))
+      if (method === "session/prompt") return
+      const result = method === "session/new" ? { sessionId: "acp-crash-session" } : {}
+      child.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n")
+    })
+    try {
+      const sessionID = "ses-acp-crash"
+      const { stream } = await bridge.createLanguageModel("gemini-4-neon").doStream({
+        headers: { "x-opencode-session-id": sessionID },
+        prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      } as any)
+      child.stderr.write("earlier trace\nfatal: connection lost\n \r\n")
+      exit(Buffer.alloc(0), 1)
+
+      const parts = await Array.fromAsync(stream)
+      const message = "agy acp exited (code=1, signal=null): fatal: connection lost"
+      expect(parts.filter((p) => p.type === "error").map((p) => (p.error as Error).message)).toEqual([message])
+      expect(bridge.getState(sessionID).lastError).toBe(message)
+    } finally {
+      await bridge.disposeAll()
+      spawn.mockRestore()
+    }
+  })
+}
 
 test("plugin startup, native chat and native quota are independent of WSL refreshes", async () => {
   const nativeId = "antigravity-acp"

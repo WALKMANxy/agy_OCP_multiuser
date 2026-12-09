@@ -2352,7 +2352,10 @@ export class SessionBridgeManager {
       return
     }
     this.mcpRelay.revokeSession(s.sessionID)
-    s.lastError = error?.message ?? `agy acp exited (code=${code}, signal=${signal})${tail ? `: ${tail.split("\n").at(-1)}` : ""}`
+    const lastLine = tail.trimEnd().split("\n").at(-1)?.trim()
+    s.lastError = error instanceof WslStartupError
+      ? error.message
+      : `agy acp exited (code=${code}, signal=${signal})${lastLine ? `: ${lastLine}` : ""}`
     s.acpSessionId = undefined
     s.acpToolsSignature = undefined
     s.lastModelId = undefined
@@ -3880,6 +3883,8 @@ export class SessionBridgeManager {
             })
             .catch((err) => {
               if (turn.abortedOnApiError || bridge.disposed) return
+              // The exit handler already completed this turn and reported the shorter error.
+              if (proc.isClosed && s.activeTurn !== turn) return
               bridge.endSubagentActivity(s, turn, "failed")
               turn.promptSettled = true
               // Everything below surfaces this message (UI, RPC state, storage, tool results to agy).
