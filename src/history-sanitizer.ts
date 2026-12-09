@@ -670,7 +670,7 @@ function isCheckpointText(text: string): boolean {
   )
 }
 
-function isCheckpointMessage(msg: any): boolean {
+export function isCheckpointMessage(msg: any): boolean {
   return msg?.role === "user" && isCheckpointText(plainMessageText(msg))
 }
 

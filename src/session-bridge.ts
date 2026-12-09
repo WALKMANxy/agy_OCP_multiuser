@@ -41,6 +41,7 @@ import {
   deriveTitleFromPrompt,
   findForeignCheckpointAnnotation,
   findOwnCheckpointAnnotation,
+  isCheckpointMessage,
   type AttachmentOptions,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
@@ -219,6 +220,8 @@ interface ActiveTurn {
   compacting?: boolean
   /** The turn's first prompt went to agy (steered messages can follow it). */
   promptSent?: boolean
+  /** OpenCode's ID of the user message that started the turn. */
+  userMessageId?: string
   /** Bumped for each prompt sent in this turn: only the latest one's result ends the turn. */
   promptSeq?: number
   /** Sends a further prompt's result into this turn (see doStream's watchPrompt). */
@@ -3562,6 +3565,48 @@ export class SessionBridgeManager {
     }
   }
 
+  /**
+   * Messages OpenCode delivered with a step of a running turn that agy doesn't have (sent while it
+   * worked but not steered: with files, or refused): sent to agy now, in the same turn, told
+   * apart by their IDs. A turn agy already ended continues with them in the same reply.
+   */
+  private admitNewInput(s: BridgeSession, turn: ActiveTurn, options: LanguageModelV3CallOptions): void {
+    if (!turn.userMessageId || !turn.watchPrompt || turn.promptError || turn.abortedOnApiError || turn.compacting) return
+    const proc = s.proc
+    const acpSessionId = s.acpSessionId
+    if (!proc || proc.isClosed || !acpSessionId || s.activeTurn !== turn) return
+    const prompt = options.prompt
+    const tagged = (message: (typeof prompt)[number]) => {
+      const id = message.role === "user" ? (message.providerOptions as any)?.antigravityAcp?.messageId : undefined
+      return typeof id === "string" ? id : undefined
+    }
+    const own = prompt.findIndex((message) => tagged(message) === turn.userMessageId)
+    // Without the turn's own message, what is new can't be told: left alone.
+    if (own < 0) return
+    const fresh = prompt.slice(own + 1).filter((message) => {
+      const id = tagged(message)
+      return id !== undefined && !s.steeredMessages?.has(id) && !isCheckpointMessage(message)
+    })
+    if (fresh.length === 0) return
+    const attachments = this.attachmentOptions(s.sessionID, proc)
+    const blocks = fresh.flatMap((message) => buildThinAcpPromptBlocks([message], attachments))
+    let pending: Promise<AcpPromptResult>
+    try {
+      pending = proc.prompt(acpSessionId, blocks)
+    } catch {
+      return
+    }
+    const steered = (s.steeredMessages ??= new Set())
+    for (const message of fresh) steered.add(tagged(message)!)
+    while (steered.size > MAX_STEER_IDS) steered.delete(steered.values().next().value!)
+    if (turn.promptSettled) {
+      turn.promptSettled = false
+      turn.promptResult = undefined
+      turn.subagents = undefined
+    }
+    turn.watchPrompt(pending, tagged(fresh[fresh.length - 1]))
+  }
+
   /** A request delivering a steered message agy already has continues the running turn. */
   private continuesSteeredTurn(turn: ActiveTurn, options: LanguageModelV3CallOptions): boolean {
     if (turn.controller || !turn.awaitingDelivery?.size) return false
@@ -3838,6 +3883,7 @@ export class SessionBridgeManager {
               }
 
               bridge.markSteersDelivered(existingTurn, options)
+              bridge.admitNewInput(s, existingTurn, options)
               bridge.continueAttachedStep(s, existingTurn)
             })
             return { stream }
@@ -3853,6 +3899,7 @@ export class SessionBridgeManager {
               controller.enqueue(existingTurn.bufferedParts.shift()!)
             }
             bridge.markSteersDelivered(existingTurn, options)
+            bridge.admitNewInput(s, existingTurn, options)
             bridge.continueAttachedStep(s, existingTurn)
           })
           return { stream }
@@ -4160,6 +4207,7 @@ export class SessionBridgeManager {
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
           promptSettled: false,
+          userMessageId: latestUserMessageId(options),
         }
         s.lastContextUsed = undefined
         s.activeTurn = turn

@@ -295,6 +295,58 @@ describe("Send now", () => {
   })
 })
 
+describe("messages delivered with a step agy doesn't have", () => {
+  test("a message OpenCode delivers with relayed tool results goes to agy in the same turn", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      bridge.updateContextSnapshot(SID, { systemText: "", agent: "build", tools: { skill: { description: "", input: { type: "object", properties: {} } } } })
+      const first = await step(bridge, [user("go", "msg_u1")])
+      const relayed = (bridge as any).handleIncomingMcpCall(SID, "skill", {}, new AbortController().signal)
+      await first.done
+      const call = first.parts.find((p) => p.type === "tool-call")
+      expect(finishes(first.parts)).toEqual(["tool_calls"])
+      const second = await step(bridge, [
+        user("go", "msg_u1"),
+        { role: "assistant", content: [{ type: "tool-call", toolCallId: call.toolCallId, toolName: "skill", input: {} }] },
+        { role: "tool", content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: "skill", output: { type: "text", value: "loaded" } }] },
+        user("with a file", "msg_f1"),
+      ])
+      expect(await relayed).toMatchObject({ isError: false, content: [{ text: "loaded" }] })
+      expect(prompts.map((p) => p.text)).toEqual(["go", "with a file"])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      update(chunk("got both"))
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(texts(second.parts)).toEqual(["got both"])
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a turn agy ended while handed over continues with a message agy doesn't have", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      bridge.steerSession(SID, "msg_s1", "x")
+      await first.done
+      prompts[0].resolve({ stopReason: "end_turn" })
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await tick()
+      const second = await step(bridge, [user("go", "msg_u1"), user("x", "msg_s1"), user("and this file", "msg_f1")])
+      await tick()
+      expect(prompts.map((p) => p.text)).toEqual(["go", "x", "and this file"])
+      update(chunk("file read"))
+      prompts[2].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(texts(second.parts)).toEqual(["file read"])
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
 describe("Send now wiring", () => {
   test("text-only steer items reach the bridge, others don't; user messages are tagged with their IDs", async () => {
     const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
