@@ -126,6 +126,22 @@ describe("Send now", () => {
     }
   })
 
+  test("the inbox event of the message that started the turn, arriving late, sends nothing", async () => {
+    const { bridge, prompts } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      expect(bridge.steerSession(SID, "msg_u1", "go")).toBe(true)
+      await tick(20)
+      expect(prompts.map((p) => p.text)).toEqual(["go"])
+      expect(finishes(first.parts)).toEqual([])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      expect(finishes(first.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("the step never ends between a native tool's call and its result", async () => {
     const { bridge, prompts, update } = makeBridge()
     try {

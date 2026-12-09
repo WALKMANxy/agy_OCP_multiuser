@@ -3482,6 +3482,9 @@ export class SessionBridgeManager {
     const turn = s?.activeTurn
     if (!s || !turn || isEphemeralSession(sessionID) || !text.trim()) return false
     if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
+    // OpenCode admits every message through its inbox, the one that started this turn too, and
+    // its event can arrive after the turn started: agy already has that one.
+    if (id === turn.userMessageId) return true
     const steered = (s.steeredMessages ??= new Set())
     if (steered.has(id)) return true
     const proc = s.proc
