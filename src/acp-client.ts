@@ -277,6 +277,13 @@ function cleanDisplayName(raw: string | undefined, fallback: string): string {
   return (raw ?? fallback).replace(/\s*\(ACP\)\s*$/i, "").trim() || fallback
 }
 
+/**
+ * session/resume reloads the whole stored conversation, which can take long for a large one on a
+ * cold start (WSL especially). A resume that times out is reported and retried on the next message
+ * rather than replaced by a new conversation, so a short limit would fail every turn.
+ */
+export const RESUME_TIMEOUT_MS = 120_000
+
 /** Quota, recognised only from the structured ACP error (`data.status`), never from message text or a bare code. */
 export function isStructuredQuotaError(err: unknown): boolean {
   const data = (err as { acpData?: unknown } | null | undefined)?.acpData
@@ -1002,7 +1009,7 @@ export class AcpProcess {
       cwd: this.mapPath(params.cwd),
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/resume", payload, 20_000)
+    return this.request("session/resume", payload, RESUME_TIMEOUT_MS)
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {
