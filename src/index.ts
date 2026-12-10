@@ -13,6 +13,7 @@ import {
   hasUnseenNonAcpAssistantHistory,
   lastTurnIsOwnReply,
   sanitizeForAcpModel,
+  hasAcpHostedParts,
   sanitizeForNonAcpModel,
   ANTIGRAVITY_APPROVAL_ACTIONS,
   insertDefaultAsk,
@@ -349,8 +350,12 @@ export default Plugin.define({
       // goes to their own hook. For another provider, agy's tool calls would otherwise stay tool
       // calls in the history it receives, which Anthropic Messages and OpenAI Chat can reject.
       // (Ported from upstream system1970/opencode-antigravity-acp#12.)
+      // Only histories that hold agy's tool calls: the sanitizer also rewrites `compaction` parts,
+      // which would break another provider's native (encrypted) compaction in a chat agy never used.
       const sanitizeForOtherModel = (input: { readonly model: { readonly providerID: string }; messages: unknown[] }) => {
-        if (!runtimes.has(input.model.providerID)) sanitizeForNonAcpModel(input.messages as any[], new Set(runtimes.keys()))
+        if (runtimes.has(input.model.providerID)) return
+        const ids = new Set(runtimes.keys())
+        if (hasAcpHostedParts(input.messages as any[], ids)) sanitizeForNonAcpModel(input.messages as any[], ids)
       }
       yield* ctx.session.hook("generate", (input) => Effect.sync(() => sanitizeForOtherModel(input as any)))
 

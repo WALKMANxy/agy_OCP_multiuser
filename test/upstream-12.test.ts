@@ -106,6 +106,23 @@ describe("other models' auxiliary requests", () => {
   }
 })
 
+describe("other models' auxiliary requests without agy history", () => {
+  test("another provider's own compaction parts stay untouched when agy never ran in the chat", async () => {
+    await withPluginHooks(async (hooks) => {
+      for (const hook of ["compaction", "generate", "title"] as const) {
+        const native = { type: "compaction", provider: "openai", encrypted: "opaque-blob" }
+        const input: any = {
+          sessionID: "ses-native",
+          model: { providerID: "openai" },
+          messages: [{ role: "assistant", content: [native] }, { role: "user", content: [{ type: "text", text: "go on" }] }],
+        }
+        await Effect.runPromise(hooks.get(hook)!(input))
+        expect(input.messages[0].content).toEqual([native])
+      }
+    })
+  })
+})
+
 describe("local titles", () => {
   test("an image- or file-only first user message gets a local 'Attachment' title", async () => {
     await withPluginHooks(async (hooks) => {

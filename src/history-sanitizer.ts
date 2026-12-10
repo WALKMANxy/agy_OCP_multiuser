@@ -73,6 +73,18 @@ function isAgyNativeToolId(id: unknown): boolean {
  * when a non-Antigravity model runs next, preventing Anthropic/OpenAI protocol serializers
  * from rejecting unfamiliar server-executed tool names.
  */
+/** True when an assistant message carries an agy-hosted tool call or result (what sanitizeForNonAcpModel rewrites). */
+export function hasAcpHostedParts(
+  messages: readonly any[],
+  acpProviderIds: ReadonlySet<string> = new Set([ACP_PROVIDER_ID]),
+): boolean {
+  return messages.some((msg) => msg?.role === "assistant" && Array.isArray(msg.content) && msg.content.some((part: any) => {
+    if (!part || (part.type !== "tool-call" && part.type !== "tool-result") || part.providerExecuted !== true) return false
+    for (const id of acpProviderIds) if (part.providerMetadata?.[id] || part.providerOptions?.[id]?.acp === true) return true
+    return String(part.name ?? part.toolName ?? "").startsWith("acp_") || isAgyNativeToolId(part.id ?? part.toolCallId)
+  }))
+}
+
 export function sanitizeForNonAcpModel(
   messages: any[],
   acpProviderIds: ReadonlySet<string> = new Set([ACP_PROVIDER_ID]),
