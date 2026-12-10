@@ -42,10 +42,11 @@ export function logNativeTool(name: string, kind: string | undefined, rawInput: 
         fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK, 0o600)
     try {
       const stat = fstatSync(fd)
+      // process.getuid() is undefined on win32, so the uid/mode checks would always fail there:
+      // skip them on Windows, but keep isFile and the hard-link check everywhere.
       const isOwnerOnly =
-        process.platform === "win32" ||
-        (stat.uid === process.getuid?.() && stat.nlink === 1 && (stat.mode & 0o077) === 0)
-      if (stat.isFile() && isOwnerOnly) {
+        process.platform === "win32" || (stat.uid === process.getuid?.() && (stat.mode & 0o077) === 0)
+      if (stat.isFile() && isOwnerOnly && stat.nlink === 1) {
         if (!warnedDebugLog) {
           warnedDebugLog = true
           console.warn(`antigravity-acp: tool debug log enabled -> ${file}; it may contain command and file snippets`)

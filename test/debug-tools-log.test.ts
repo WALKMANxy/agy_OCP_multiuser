@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs"
+import { existsSync, linkSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { logNativeTool, redactDebugValue } from "../src/debug-tools-log.js"
@@ -68,6 +68,23 @@ test("logNativeTool does nothing when ANTIGRAVITY_ACP_DEBUG_TOOLS is unset", () 
     logNativeTool("unset_test_tool", "read", { Path: "/tmp/a" }, "read")
     expect(existsSync(logFile)).toBe(false)
     expect(warnSpy).not.toHaveBeenCalled()
+  } finally {
+    warnSpy.mockRestore()
+  }
+})
+
+test("logNativeTool never writes through a hard-linked log file, on any platform", () => {
+  tempDir = mkdtempSync(join(tmpdir(), "acp-debug-link-"))
+  const target = join(tempDir, "elsewhere.txt")
+  const logFile = join(tempDir, "toolcalls.jsonl")
+  writeFileSync(target, "original\n", { mode: 0o600 })
+  linkSync(target, logFile)
+  process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS = "1"
+  process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE = logFile
+  const warnSpy = spyOn(console, "warn").mockImplementation(() => {})
+  try {
+    logNativeTool("hardlink_test_tool", "read", { Path: "/tmp/a" }, "read")
+    expect(readFileSync(target, "utf8")).toBe("original\n")
   } finally {
     warnSpy.mockRestore()
   }
