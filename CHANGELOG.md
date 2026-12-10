@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Send now: a text message sent while agy is working goes to agy at once, and agy picks it up in the same turn without stopping its work. The message shows in the chat where agy read it. Slash commands and messages with files, skills or agents wait for OpenCode's usual delivery.
+- agy compacts its own session where OpenCode compacted: once OpenCode applies its checkpoint, the next turn first runs agy's `/compact` (shown as "Compacting context…"), once per checkpoint.
+
+### Changed
+- Each profile reports its compaction window (`autoCompactWindow`, 500k by default) as the model's context, so OpenCode's meter and compaction trigger follow it. agy's own compaction is set slightly above that trigger (450k for 500k) as a backstop.
+
+### Fixed
+- OpenCode's `skill` tool (and other relayed calls that agy wraps in its own `call_mcp_tool` card) no longer deadlocks and times out after 3 minutes.
+- WSL errors are readable: startup errors from Windows in other languages are recognised, a crash prints one line instead of a flood, turns stop being retried when a distro can't start, and a broken WSL profile doesn't affect the Windows profile.
+- API cooldowns are respected after a crash.
+- A message sent during a turn is no longer sent twice (from its late inbox event, or after Stop during the hand-over), a refused one doesn't end the turn, and a retried turn sends it again.
+- A turn left running after OpenCode's run had finished is now stopped.
+
 ## 0.3.1 (2026-12-05)
 
 ### Changed
