@@ -119,6 +119,11 @@ class ModeNotAppliedError extends Error {
  * The stale proc is disposed without being installed; the caller retries once
  * with the current mode.
  */
+/** The plugin's provisional title for a chat, shared by all profiles (not profile-prefixed). */
+export function localTitleKey(sessionID: string): string {
+  return `antigravity-acp:local-title:${sessionID}`
+}
+
 /** OpenCode's placeholder title: absent, or exactly "New session - <ISO time>" / "Child session - <ISO time>". */
 const DEFAULT_SESSION_TITLE_RE = /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
 
@@ -1477,6 +1482,9 @@ export class SessionBridgeManager {
   /** Records the provisional title the plugin gave a chat, which agy's own suggestion may replace. */
   noteLocalTitle(sessionID: string, title: string): void {
     this.getOrCreateSession(sessionID).localTitle = title
+    if (isEphemeralSession(sessionID)) return
+    // Shared by every profile (one storage per plugin) and kept across restarts.
+    Effect.runFork(this.ctx.storage.set(localTitleKey(sessionID), title).pipe(Effect.catchCause(() => Effect.void)))
   }
 
   getState(sessionID: string): SessionPublicState {
@@ -1688,8 +1696,9 @@ export class SessionBridgeManager {
     try {
       await this.resetSession(sessionID)
     } finally {
-      // The session is gone: so are the files saved for agy to open.
+      // The session is gone: so are the files saved for agy to open, and its provisional title.
       removeSessionAttachments(sessionID)
+      await Effect.runPromise(this.ctx.storage.remove(localTitleKey(sessionID))).catch(() => {})
     }
     const s = this.sessions.get(sessionID)
     if (s && !s.activeTurn && !s.startLock) {
@@ -3143,8 +3152,18 @@ export class SessionBridgeManager {
         Effect.runFork(
           Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
             Effect.flatMap((info) => {
-              const current = info && typeof info === "object" ? (info as any).title : null
-              const replaceable = isDefaultSessionTitle(current) || (s.localTitle !== undefined && current === s.localTitle)
+              const current: unknown = info && typeof info === "object" ? (info as any).title : null
+              if (isDefaultSessionTitle(current) || s.localTitle !== undefined) {
+                return Effect.succeed({ current, local: s.localTitle })
+              }
+              // Remembered in storage too: after a restart, or when another profile named the chat.
+              return this.ctx.storage.get(localTitleKey(s.sessionID)).pipe(
+                Effect.map((stored: unknown) => ({ current, local: typeof stored === "string" ? stored : undefined })),
+                Effect.catchCause(() => Effect.succeed({ current, local: undefined as string | undefined })),
+              )
+            }),
+            Effect.flatMap(({ current, local }) => {
+              const replaceable = isDefaultSessionTitle(current) || (local !== undefined && current === local)
               if (!replaceable) return Effect.void
               return this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
                 Effect.tap(() => Effect.sync(() => { s.lastTitleSent = title })),

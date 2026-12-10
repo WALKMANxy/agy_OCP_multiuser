@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { Effect, Stream } from "effect"
 import { buildThinAcpPromptBlocks } from "../src/history-sanitizer.js"
 import plugin from "../src/index.js"
-import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { SessionBridgeManager, localTitleKey, resetSharedCatalogForTests } from "../src/session-bridge.js"
 
 // Ported from upstream system1970/opencode-antigravity-acp#12: other models' compaction, generate and
 // title requests get agy's tool calls as text, agy's title suggestions keep a title the user set,
@@ -167,10 +167,11 @@ describe("session_info_update titles", () => {
     currentTitle: () => string | undefined
     updates: Array<string | string[]>
     updateImpl?: (title: string) => Effect.Effect<void, Error>
+    stored?: Record<string, unknown>
   }) {
     const applied: string[] = []
     const attempts: string[] = []
-    const store = new Map<string, unknown>()
+    const store = new Map<string, unknown>(Object.entries(opts.stored ?? {}))
     const ctx: any = {
       location: { directory: "/tmp/acp-test-dir" },
       storage: {
@@ -221,7 +222,7 @@ describe("session_info_update titles", () => {
     }
     // titleUpdating is set before the prompt settles, so this waits for exactly the pending lookup/update.
     const settled = (sessionID: string) => waitFor(() => !(bridge as any).sessions.get(sessionID)?.titleUpdating)
-    return { bridge, applied, attempts, runTurn, settled }
+    return { bridge, applied, attempts, runTurn, settled, store }
   }
 
   test("replaces the placeholder title but never a title the user set", async () => {
@@ -252,6 +253,27 @@ describe("session_info_update titles", () => {
       expect(applied).toEqual([...expected])
       await bridge.disposeAll()
     }
+  })
+
+  test("the provisional title is remembered across a restart and for another profile, and dropped with the chat", async () => {
+    // A bridge that never saw noteLocalTitle (restarted, or another profile named the chat).
+    const fresh = makeTitleBridge({
+      currentTitle: () => "hello",
+      updates: ["Agy Title"],
+      stored: { [localTitleKey("ses-title-restart")]: "hello" },
+    })
+    await fresh.runTurn("ses-title-restart")
+    await fresh.settled("ses-title-restart")
+    expect(fresh.applied).toEqual(["Agy Title"])
+    await fresh.bridge.disposeAll()
+
+    // Recording the title stores it; deleting the chat removes it.
+    const { bridge, store } = makeTitleBridge({ currentTitle: () => undefined, updates: [] })
+    bridge.noteLocalTitle("ses-title-store", "hello")
+    await waitFor(() => store.get(localTitleKey("ses-title-store")) === "hello")
+    await bridge.deleteSession("ses-title-store")
+    expect(store.has(localTitleKey("ses-title-store"))).toBe(false)
+    await bridge.disposeAll()
   })
 
   test("a failed title update is retried by the next identical suggestion", async () => {
