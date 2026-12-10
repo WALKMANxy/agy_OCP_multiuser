@@ -239,6 +239,21 @@ describe("session_info_update titles", () => {
     }
   })
 
+  test("replaces the plugin's own provisional title, but not once the user renamed the chat", async () => {
+    for (const [current, expected] of [
+      ["hello", ["Agy Title"]],
+      ["My renamed session", []],
+    ] as const) {
+      const { bridge, applied, runTurn, settled } = makeTitleBridge({ currentTitle: () => current, updates: ["Agy Title"] })
+      // The title hook named the chat "hello" from its first message.
+      bridge.noteLocalTitle("ses-title-local", "hello")
+      await runTurn("ses-title-local")
+      await settled("ses-title-local")
+      expect(applied).toEqual([...expected])
+      await bridge.disposeAll()
+    }
+  })
+
   test("a failed title update is retried by the next identical suggestion", async () => {
     let fail = true
     const { bridge, applied, attempts, runTurn, settled } = makeTitleBridge({

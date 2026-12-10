@@ -18,7 +18,7 @@
 - A chat no longer silently loses its agy conversation when resuming it fails: a new conversation starts only when the stored session is unknown or unreadable, and other failures (sign-in, quota, timeout, crash) end the turn with a message pointing at `/agy-reset`. An empty resume answer from agy now counts as success. (Upstream #13.)
 - An agy answer without a model list no longer replaces the cached model catalog with the built-in fallback list. (Upstream #13.)
 - Other models' compaction, generate and title requests get agy's tool calls as text, so Anthropic and OpenAI no longer reject that history. (Upstream #12.)
-- agy's title suggestions no longer overwrite a title you set; a failed title update is retried. A chat whose first message is only an attachment gets a local "Attachment" title, and `data:` attachments with extra parameters are accepted. (Upstream #12.)
+- agy's title suggestions now replace only OpenCode's placeholder title or the plugin's provisional title from your first message, never a title you set; a failed title update is retried. A chat whose first message is only an attachment gets a local "Attachment" title, and `data:` attachments with extra parameters are accepted. (Upstream #12.)
 - A `write_to_file` call without its content keeps agy's own card instead of an empty OpenCode write card, bash cards always get a description, and the opt-in tool debug log keeps its hard-link check on Windows. (Upstream #7.)
 
 ## 0.3.1 (2026-12-05)

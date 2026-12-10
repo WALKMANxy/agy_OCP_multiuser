@@ -408,7 +408,11 @@ export default Plugin.define({
           }
           if (input.result) return
           const derived = summarizeTitleFromMessages(input.messages as any[])
-          if (derived) input.result = derived
+          if (derived) {
+            input.result = derived
+            // Provisional: agy's own title suggestion may still replace it (a title the user set may not).
+            runtimes.get(input.model.providerID)?.bridge.noteLocalTitle(input.sessionID, derived)
+          }
         }),
       )
 

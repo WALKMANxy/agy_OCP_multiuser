@@ -316,6 +316,8 @@ interface BridgeSession {
   lastTitleSent?: string
   /** A title lookup/update is running: later suggestions are dropped so they cannot race it. */
   titleUpdating?: boolean
+  /** The plugin's own provisional title (from the first message), which agy's suggestion may replace. */
+  localTitle?: string
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
   activitySentAt?: number
@@ -1470,6 +1472,11 @@ export class SessionBridgeManager {
   private untrackWarmedIdle(sessionID: string): void {
     const idx = this.warmedIdleSessions.indexOf(sessionID)
     if (idx !== -1) this.warmedIdleSessions.splice(idx, 1)
+  }
+
+  /** Records the provisional title the plugin gave a chat, which agy's own suggestion may replace. */
+  noteLocalTitle(sessionID: string, title: string): void {
+    this.getOrCreateSession(sessionID).localTitle = title
   }
 
   getState(sessionID: string): SessionPublicState {
@@ -3136,7 +3143,9 @@ export class SessionBridgeManager {
         Effect.runFork(
           Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
             Effect.flatMap((info) => {
-              if (!info || typeof info !== "object" || !isDefaultSessionTitle((info as any).title)) return Effect.void
+              const current = info && typeof info === "object" ? (info as any).title : null
+              const replaceable = isDefaultSessionTitle(current) || (s.localTitle !== undefined && current === s.localTitle)
+              if (!replaceable) return Effect.void
               return this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
                 Effect.tap(() => Effect.sync(() => { s.lastTitleSent = title })),
               )
