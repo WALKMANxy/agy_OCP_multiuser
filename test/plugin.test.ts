@@ -2183,7 +2183,7 @@ describe("CodeRabbit review findings: races, handoffs, scrubbing, budgets", () =
           return Promise.resolve({ stopReason: "end_turn" })
         })
         fake.resumeSession = async () => {
-          throw new Error("session gone")
+          throw Object.assign(new Error("session gone"), { acpCode: -32002 })
         }
         return fake as any
       },
@@ -2943,7 +2943,7 @@ describe("CodeRabbit final 8 findings", () => {
       authenticate: async () => ({}),
       newSession: async () => ({ sessionId: "acp-fresh-restart" }),
       resumeSession: async () => {
-        throw new Error("session gone")
+        throw Object.assign(new Error("session gone"), { acpCode: -32002 })
       },
       setModel: async () => {},
       setMode: async () => {},

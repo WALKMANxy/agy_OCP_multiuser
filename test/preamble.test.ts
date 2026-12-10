@@ -136,7 +136,7 @@ function mockBridge(onSetModel?: () => void, shared?: SharedBridgeState) {
         },
         resumeSession: async ({ sessionId }: { sessionId: string }) => {
           resumeAttempts.push(sessionId)
-          if (!resumeWorks) throw new Error("resume unavailable")
+          if (!resumeWorks) throw Object.assign(new Error("resume unavailable"), { acpCode: -32002 })
           return { sessionId }
         },
         setMode: async () => {},

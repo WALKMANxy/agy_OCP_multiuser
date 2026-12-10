@@ -70,7 +70,7 @@ function makeFakeAgy(opts?: { resumeFails?: boolean; reply?: (n: number) => stri
       },
       resumeSession: async (params: any) => {
         calls.push({ method: "resumeSession", args: [params] })
-        if (opts?.resumeFails) throw new Error("resume not supported")
+        if (opts?.resumeFails) throw Object.assign(new Error("resume not supported"), { acpCode: -32601 })
         return { sessionId: params.sessionId }
       },
       setModel: async (sid: string, model: string) => {
