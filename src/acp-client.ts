@@ -1003,13 +1003,13 @@ export class AcpProcess {
     readonly sessionId: string
     readonly cwd: string
     readonly mcpServers?: readonly AcpMcpServer[]
-  }): Promise<any> {
+  }, signal?: AbortSignal): Promise<any> {
     const payload: any = {
       sessionId: params.sessionId,
       cwd: this.mapPath(params.cwd),
       mcpServers: params.mcpServers ? [...params.mcpServers] : [],
     }
-    return this.request("session/resume", payload, RESUME_TIMEOUT_MS)
+    return this.request("session/resume", payload, RESUME_TIMEOUT_MS, signal)
   }
 
   setModel(sessionId: string, modelId: string): Promise<any> {

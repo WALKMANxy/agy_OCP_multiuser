@@ -327,6 +327,8 @@ interface BridgeSession {
   activeTurn?: ActiveTurn
   activitySentAt?: number
   startLock?: Promise<void>
+  /** Aborts the in-flight start's slow requests when a reset invalidates it. */
+  startAbort?: AbortController
   /** Bumped by resetSession to invalidate in-flight ensureAcpSession starts. */
   startGeneration: number
   /**
@@ -1640,6 +1642,9 @@ export class SessionBridgeManager {
         // setCodeMode handoff) — that post-reset install is by design. Background
         // warms never retry, so a user reset during a pure warm stays torn down.
         s.startGeneration++
+        // Don't wait out a slow session/resume (up to RESUME_TIMEOUT_MS): cut it short. It
+        // rejects as a stale start, which a waiting foreground turn retries after this reset.
+        s.startAbort?.abort(new StaleAcpStartError())
         const inFlight = s.startLock
         if (inFlight) {
           try {
@@ -1736,6 +1741,9 @@ export class SessionBridgeManager {
           } catch {}
         }
         s.startGeneration++
+        // Don't wait out a slow session/resume (up to RESUME_TIMEOUT_MS): cut it short. It
+        // rejects as a stale start, which a waiting foreground turn retries after this reset.
+        s.startAbort?.abort(new StaleAcpStartError())
         const inFlight = s.startLock
         if (inFlight) {
           try {
@@ -2243,6 +2251,10 @@ export class SessionBridgeManager {
     // would otherwise shrink a plain `let` to its `undefined` initializer.
     const adoption: { winner?: { proc: AcpProcess; acpSessionId: string } } = {}
     let releaseStart: (() => void) | undefined
+    // A reset aborts this start's slow requests (session/resume may take minutes) instead of
+    // waiting for them, so /agy-reset and the tools switch act at once.
+    const startAbort = new AbortController()
+    s.startAbort = startAbort
     const startPromise = (async () => {
       try {
         const info = await Effect.runPromise(
@@ -2373,7 +2385,7 @@ export class SessionBridgeManager {
               sessionId: storedId,
               cwd: s.cwd,
               mcpServers,
-            })
+            }, startAbort.signal)
             // ACP lets session/resume succeed with `{}`, without echoing the session ID.
             if (res && typeof res === "object" && !Array.isArray(res)) {
               resumedSessionId =
@@ -2468,6 +2480,7 @@ export class SessionBridgeManager {
     s.startLock = startPromise.finally(() => {
       releaseStart?.()
       s.startLock = undefined
+      if (s.startAbort === startAbort) s.startAbort = undefined
     })
     try {
       await s.startLock

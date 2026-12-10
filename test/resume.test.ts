@@ -23,7 +23,7 @@ async function readAllParts(stream: ReadableStream<any>) {
 }
 
 function makeResumeBridge(
-  resume: (call: number) => Promise<any>,
+  resume: (call: number, signal?: AbortSignal) => Promise<any>,
   extra?: {
     onCatalogChanged?: () => void
     onSetModel?: (bridge: SessionBridgeManager) => Promise<void>
@@ -58,7 +58,7 @@ function makeResumeBridge(
           calls.newSession++
           return { sessionId: "acp-fresh" }
         },
-        resumeSession: async () => resume(++calls.resume),
+        resumeSession: async (_params: unknown, signal?: AbortSignal) => resume(++calls.resume, signal),
         setModel: async () => {
           await extra?.onSetModel?.(holder.bridge!)
         },
@@ -91,6 +91,28 @@ const textOf = (parts: any[]) => parts.filter((p) => p.type === "text-delta").ma
 
 describe("session/resume results and errors", () => {
   afterEach(() => resetSharedCatalogForTests())
+
+  test("a reset cuts a hung resume short instead of waiting for it, and the turn goes on", async () => {
+    const made = makeResumeBridge((_call, signal) => new Promise((_resolve, reject) => {
+      // Like a resume agy never answers: only the abort ends it.
+      signal?.addEventListener("abort", () => reject(signal.reason), { once: true })
+    }))
+    const turn = made.turn()
+    const start = Date.now()
+    while (made.calls.resume === 0) {
+      if (Date.now() - start > 5000) throw new Error("resume never started")
+      await new Promise((r) => setTimeout(r, 5))
+    }
+    const resetStarted = Date.now()
+    await made.bridge.resetSession(SID)
+    expect(Date.now() - resetStarted).toBeLessThan(2000)
+    const parts = await turn
+    // The waiting turn retried after the reset: the stored session is gone, so it starts fresh.
+    expect(textOf(parts)).not.toContain("Could not resume")
+    expect(made.calls.resume).toBe(1)
+    expect(made.calls.prompts).toEqual(["acp-fresh"])
+    await made.bridge.disposeAll()
+  })
 
   test("a resume that fails after the OpenCode tools switch changed retries as a stale start", async () => {
     const holder: { bridge?: SessionBridgeManager } = {}
