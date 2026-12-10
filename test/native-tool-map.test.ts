@@ -17,7 +17,7 @@ const examples = [
     "bash", { command: "pwd", description: "Current directory", workdir: "/repo" }],
   ["run_command", "execute", { CommandLine: "pwd", WaitMsBeforeAsync: 1_000, toolSummary: "Print directory" },
     "bash", { command: "pwd", description: "Print directory" }],
-  ["execute", undefined, { cmd: "pwd" }, "bash", { command: "pwd" }],
+  ["execute", undefined, { cmd: "pwd" }, "bash", { command: "pwd", description: "pwd" }],
   ["read_file", "read", { AbsolutePath: "/repo/a", StartLine: 2, EndLine: 8 },
     "read", { filePath: "/repo/a", offset: 2, limit: 6 }],
   ["read_file", "read", { Path: "/repo/a" }, "read", { filePath: "/repo/a" }],
@@ -81,7 +81,7 @@ test("complete required fields omit raw input even with extra or partial optiona
   const command = { command: "pwd", title: "Title", toolSummary: "Summary", extra: 1 }
   expect(mapNativeTool("run_command", "execute", command).input).toEqual({ command: "pwd", description: "Title" })
   expect(mapNativeTool("read_file", "read", { path: "/repo/a", EndLine: 8 }).input).toEqual({ filePath: "/repo/a" })
-  expect(mapNativeTool("write_to_file", "edit", { Path: "/repo/a", extra: 1 }).input).toEqual({ filePath: "/repo/a" })
+  expect(mapNativeTool("write_to_file", "edit", { Path: "/repo/a", CodeContent: "x", extra: 1 }).input).toEqual({ filePath: "/repo/a", content: "x" })
 })
 
 test("missing required fields fall back to acp_<name> with raw input unchanged", () => {
@@ -91,6 +91,21 @@ test("missing required fields fall back to acp_<name> with raw input unchanged",
   expect(mapNativeTool("run_command", "execute", command)).toEqual({ toolName: "acp_run_command", input: command })
   expect(mapNativeTool("edit_file", "edit", edit)).toEqual({ toolName: "acp_edit_file", input: edit })
   expect(mapNativeTool("search_web", "fetch", search)).toEqual({ toolName: "acp_search_web", input: search })
+  // A write card without the file content would show an empty file.
+  const write = { TargetFile: "/repo/a" }
+  expect(mapNativeTool("write_to_file", "edit", write)).toEqual({ toolName: "acp_write_to_file", input: write })
+})
+
+test("bash without a title falls back to a short command excerpt for description", () => {
+  expect(mapNativeTool("run_command", "execute", { CommandLine: "pwd" })).toEqual({
+    toolName: "bash",
+    input: { command: "pwd", description: "pwd" },
+  })
+  const long = `echo ${"x".repeat(200)}`
+  const mapped = mapNativeTool("run_command", "execute", { CommandLine: long })
+  expect(mapped.toolName).toBe("bash")
+  expect((mapped.input as Record<string, unknown>).command).toBe(long)
+  expect((mapped.input as Record<string, unknown>).description).toBe(`${long.slice(0, 117)}...`)
 })
 
 test("unknown tool preserves original spelling and input identity", () => {

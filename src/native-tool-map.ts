@@ -37,7 +37,7 @@ const toolMappings: readonly ToolMapping[] = [
   {
     names: ["write_to_file"], kind: "edit", kindRequiresField: "content", toolName: "write",
     fields: {
-      content: { aliases: ["CodeContent", "content"] },
+      content: { aliases: ["CodeContent", "content"], required: true },
       filePath: { aliases: ["TargetFile", "path"], required: true },
     },
   },
@@ -134,6 +134,11 @@ export function mapNativeTool(name: string, kind: string | undefined, rawInput: 
     }
     if (value !== undefined) input[key] = value
     else if (spec.required) return legacy
+  }
+
+  if (mapping.toolName === "bash" && typeof input.command === "string" && input.description === undefined) {
+    // OpenCode's bash schema requires `description`: fall back to a short command excerpt.
+    input.description = input.command.length > 120 ? `${input.command.slice(0, 117)}...` : input.command
   }
 
   return { toolName: mapping.toolName, input }
