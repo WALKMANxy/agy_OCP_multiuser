@@ -119,6 +119,13 @@ class ModeNotAppliedError extends Error {
  * The stale proc is disposed without being installed; the caller retries once
  * with the current mode.
  */
+/** OpenCode's placeholder title: absent, or exactly "New session - <ISO time>" / "Child session - <ISO time>". */
+const DEFAULT_SESSION_TITLE_RE = /^(New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
+
+function isDefaultSessionTitle(title: unknown): boolean {
+  return title === undefined || (typeof title === "string" && DEFAULT_SESSION_TITLE_RE.test(title))
+}
+
 class StaleAcpStartError extends Error {
   constructor() {
     super("ACP session start superseded by a mode change; retrying")
@@ -304,6 +311,8 @@ interface BridgeSession {
   lastModeApplied?: AcpMode
   lastError: string | null
   lastTitleSent?: string
+  /** A title lookup/update is running: later suggestions are dropped so they cannot race it. */
+  titleUpdating?: boolean
   contextSnapshot?: SessionContextSnapshot
   activeTurn?: ActiveTurn
   activitySentAt?: number
@@ -1645,6 +1654,8 @@ export class SessionBridgeManager {
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
+        s.lastTitleSent = undefined
+        s.titleUpdating = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.pendingPreambleSessionId = undefined
@@ -1762,6 +1773,8 @@ export class SessionBridgeManager {
         s.acpToolsSignature = undefined
         s.lastModelId = undefined
         s.lastModeApplied = undefined
+        s.lastTitleSent = undefined
+        s.titleUpdating = undefined
         s.lastError = null
         s.pendingFreshHandoff = undefined
         s.pendingPreambleSessionId = undefined
@@ -3112,11 +3125,21 @@ export class SessionBridgeManager {
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
-      if (s.lastTitleSent !== title) {
-        s.lastTitleSent = title
+      if (s.lastTitleSent !== title && !s.titleUpdating) {
+        // Only replace OpenCode's placeholder title, never one the user set, and remember the
+        // suggestion only once the update succeeded so a failed update can be retried.
+        // (Ported from upstream system1970/opencode-antigravity-acp#12.)
+        s.titleUpdating = true
         Effect.runFork(
-          this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
-            Effect.catch(() => Effect.void),
+          Effect.suspend(() => this.ctx.session.get({ sessionID: s.sessionID as any })).pipe(
+            Effect.flatMap((info) => {
+              if (!info || typeof info !== "object" || !isDefaultSessionTitle((info as any).title)) return Effect.void
+              return this.ctx.session.update({ sessionID: s.sessionID as any, title }).pipe(
+                Effect.tap(() => Effect.sync(() => { s.lastTitleSent = title })),
+              )
+            }),
+            Effect.catchCause(() => Effect.void),
+            Effect.ensuring(Effect.sync(() => { s.titleUpdating = false })),
           ),
         )
       }

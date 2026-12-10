@@ -82,6 +82,7 @@ function buildModelEntries(
 }
 
 function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+  let hasNonTextUserPart = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
     const text = msg.content
@@ -90,10 +91,11 @@ function summarizeTitleFromMessages(messages: readonly any[]): string | undefine
       .join(" ")
       .replace(/\s+/g, " ")
       .trim()
-    if (!text) continue
-    return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
   }
-  return undefined
+  // An image- or file-only first message still gets a local title instead of an agy turn.
+  return hasNonTextUserPart ? "Attachment" : undefined
 }
 
 interface ProfileRuntime {
@@ -343,10 +345,22 @@ export default Plugin.define({
       // marks the checkpoint as this profile's own, for the agy session that saw it: once
       // OpenCode applies it, the next turn has that session compact (see doStream). No side
       // effects here: OpenCode also precomputes summaries it may never apply.
+      // Compaction, generate and title requests don't run the `context` hook: their message list
+      // goes to their own hook. For another provider, agy's tool calls would otherwise stay tool
+      // calls in the history it receives, which Anthropic Messages and OpenAI Chat can reject.
+      // (Ported from upstream system1970/opencode-antigravity-acp#12.)
+      const sanitizeForOtherModel = (input: { readonly model: { readonly providerID: string }; messages: unknown[] }) => {
+        if (!runtimes.has(input.model.providerID)) sanitizeForNonAcpModel(input.messages as any[], new Set(runtimes.keys()))
+      }
+      yield* ctx.session.hook("generate", (input) => Effect.sync(() => sanitizeForOtherModel(input as any)))
+
       yield* ctx.session.hook("compaction", (input) =>
         Effect.gen(function* () {
           const rt = runtimes.get(input.model.providerID)
-          if (!rt) return
+          if (!rt) {
+            sanitizeForOtherModel(input as any)
+            return
+          }
           if (input.result) return
           const providerId = input.model.providerID
           const messages = input.messages as any[]
@@ -383,7 +397,10 @@ export default Plugin.define({
       // Avoid burning an ACP session/turn just to auto-title new threads
       yield* ctx.session.hook("title", (input) =>
         Effect.sync(() => {
-          if (!runtimes.has(input.model.providerID)) return
+          if (!runtimes.has(input.model.providerID)) {
+            sanitizeForOtherModel(input as any)
+            return
+          }
           if (input.result) return
           const derived = summarizeTitleFromMessages(input.messages as any[])
           if (derived) input.result = derived
