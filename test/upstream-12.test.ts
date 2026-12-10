@@ -123,6 +123,26 @@ describe("other models' auxiliary requests without agy history", () => {
   })
 })
 
+describe("other models' auxiliary requests after agy compacted without tools", () => {
+  test("agy's own compaction part is turned into text for another model", async () => {
+    await withPluginHooks(async (hooks) => {
+      for (const hook of ["compaction", "generate", "title"] as const) {
+        const input: any = {
+          sessionID: "ses-agy-compacted",
+          model: { providerID: "anthropic" },
+          messages: [
+            { role: "assistant", content: [{ type: "compaction", provider: PROFILE, text: "agy summary" }] },
+            { role: "assistant", content: [{ type: "text", text: "plain reply" }] },
+            { role: "user", content: [{ type: "text", text: "go on" }] },
+          ],
+        }
+        await Effect.runPromise(hooks.get(hook)!(input))
+        expect(input.messages[0].content).toEqual([{ type: "text", text: "[Prior conversation summary]\nagy summary" }])
+      }
+    })
+  })
+})
+
 describe("local titles", () => {
   test("an image- or file-only first user message gets a local 'Attachment' title", async () => {
     await withPluginHooks(async (hooks) => {
