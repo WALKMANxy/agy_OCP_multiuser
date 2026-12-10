@@ -143,6 +143,34 @@ describe("other models' auxiliary requests after agy compacted without tools", (
   })
 })
 
+describe("context hook for other models", () => {
+  test("keeps OpenCode's effort markers and other providers' compaction, rewrites only agy's", async () => {
+    await withPluginHooks(async (hooks) => {
+      const effort = { role: "system", content: [{ type: "effort", effort: "high", previous: "low" }] }
+      const native = { type: "compaction", provider: "openai", encrypted: "opaque-blob" }
+      const input: any = {
+        sessionID: "ses-ctx",
+        model: { providerID: "openai" },
+        agent: "build",
+        system: [],
+        tools: {},
+        messages: [
+          { role: "assistant", content: [native] },
+          { role: "assistant", content: [{ type: "compaction", provider: PROFILE, text: "agy summary" }] },
+          effort,
+          agyTurn(),
+          { role: "user", content: [{ type: "text", text: "go on" }] },
+        ],
+      }
+      await Effect.runPromise(hooks.get("context")!(input))
+      expect(input.messages[0].content).toEqual([native])
+      expect(input.messages[1].content).toEqual([{ type: "text", text: "[Prior conversation summary]\nagy summary" }])
+      expect(input.messages[2]).toEqual(effort)
+      expect(input.messages[3].content.every((p: any) => p.type === "text")).toBe(true)
+    })
+  })
+})
+
 describe("local titles", () => {
   test("an image- or file-only first user message gets a local 'Attachment' title", async () => {
     await withPluginHooks(async (hooks) => {

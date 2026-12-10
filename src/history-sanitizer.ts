@@ -112,7 +112,11 @@ export function sanitizeForNonAcpModel(
         continue
       }
 
-      if (part.type === "compaction") {
+      // Only agy's own compaction parts: another provider's (e.g. OpenAI's native, encrypted
+      // checkpoint) belongs to that provider, and a placeholder would lose everything it covered.
+      // Effort markers are OpenCode's own and stay: its Anthropic and OpenAI routes use them to
+      // keep a chat's reasoning effort, and with it the prompt cache, stable across effort changes.
+      if (part.type === "compaction" && acpProviderIds.has(String(part.provider ?? ""))) {
         changed = true
         nextContent.push({
           type: "text",
@@ -120,11 +124,6 @@ export function sanitizeForNonAcpModel(
             ? `[Prior conversation summary]\n${String(part.text)}`
             : "[Prior conversation checkpoint]",
         })
-        continue
-      }
-
-      if (part.type === "effort") {
-        changed = true
         continue
       }
 
