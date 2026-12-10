@@ -144,6 +144,9 @@ Integrated upstream PRs:
 - [system1970/opencode-antigravity-acp#6](https://github.com/system1970/opencode-antigravity-acp/pull/6): Reject late and queued MCP relay calls after a prompt settles.
 - [system1970/opencode-antigravity-acp#7](https://github.com/system1970/opencode-antigravity-acp/pull/7): Render native Antigravity tool cards, support an optional first-prompt preamble file, and add redacted opt-in tool diagnostics logging.
 - [system1970/opencode-antigravity-acp#8](https://github.com/system1970/opencode-antigravity-acp/pull/8): Guard shared Linux ACP conversations with `flock` and publish the startup hold after acquiring the lock.
+- [system1970/opencode-antigravity-acp#11](https://github.com/system1970/opencode-antigravity-acp/pull/11): Hide the `agy acp` console window on Windows (already covered by the `windowsHide` change above).
+- [system1970/opencode-antigravity-acp#12](https://github.com/system1970/opencode-antigravity-acp/pull/12): Rewrite agy's tool calls as text in other models' compaction, generate and title requests, keep titles the user set, give attachment-only first messages a local title, and accept `data:` URIs with extra parameters.
+- [system1970/opencode-antigravity-acp#13](https://github.com/system1970/opencode-antigravity-acp/pull/13): Start a new agy conversation only when the stored session itself is unknown or unreadable, accept empty `session/resume` results, and keep the cached model catalog when agy answers without models.
 
 ## Development
 
