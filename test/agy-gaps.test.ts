@@ -16,4 +16,23 @@ describe("session/resume time limit", () => {
       request.mockRestore()
     }
   })
+
+  test("the real client passes the reset's cancel signal to the resume request, which rejects with its reason", async () => {
+    const proc = Object.create(AcpProcess.prototype) as AcpProcess
+    // Just enough of a live process for request(): an open pipe that swallows the write.
+    Object.assign(proc as any, {
+      mapPath: (p: string) => p,
+      closed: false,
+      nextId: 1,
+      pending: new Map(),
+      write: () => true,
+      proc: { stdin: { write: () => true } },
+    })
+    const abort = new AbortController()
+    const resuming = proc.resumeSession({ sessionId: "acp-1", cwd: "/repo" }, abort.signal)
+    const reason = new Error("stale start")
+    abort.abort(reason)
+    await expect(resuming).rejects.toBe(reason)
+    expect((proc as any).pending.size).toBe(0)
+  })
 })

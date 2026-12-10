@@ -350,8 +350,7 @@ export default Plugin.define({
       // goes to their own hook. For another provider, agy's tool calls would otherwise stay tool
       // calls in the history it receives, which Anthropic Messages and OpenAI Chat can reject.
       // (Ported from upstream system1970/opencode-antigravity-acp#12.)
-      // Only histories that hold agy's tool calls: the sanitizer also rewrites `compaction` parts,
-      // which would break another provider's native (encrypted) compaction in a chat agy never used.
+      // Only histories that hold agy's own parts (a shortcut: the sanitizer touches nothing else).
       const sanitizeForOtherModel = (input: { readonly model: { readonly providerID: string }; messages: unknown[] }) => {
         if (runtimes.has(input.model.providerID)) return
         const ids = new Set(runtimes.keys())

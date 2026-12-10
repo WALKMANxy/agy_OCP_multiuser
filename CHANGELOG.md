@@ -21,7 +21,7 @@
 - agy's title suggestions now replace only OpenCode's placeholder title or the plugin's provisional title from your first message, never a title you set; a failed title update is retried. A chat whose first message is only an attachment gets a local "Attachment" title, and `data:` attachments with extra parameters are accepted. (Upstream #12.)
 - A `write_to_file` call without its content keeps agy's own card instead of an empty OpenCode write card, bash cards always get a description, and the opt-in tool debug log keeps its hard-link check on Windows. (Upstream #7.)
 - Requests to other models no longer lose OpenCode's reasoning-effort markers, which the Anthropic and OpenAI routes use to keep the prompt cache valid when you change effort mid-chat, and another provider's own (native) compaction is no longer replaced by a placeholder. Only agy's own parts are rewritten for other models.
-- `session/resume` gets two minutes instead of 20 seconds, and `/agy-reset`, the OpenCode tools switch and model-switch handoffs cut a slow resume short instead of waiting for it.
+- `session/resume` gets two minutes instead of 20 seconds, and `/agy-reset`, the OpenCode tools switch, model-switch handoffs and deleting the chat cut a slow resume short instead of waiting for it.
 - agy's title can still replace the plugin's provisional title after a restart, or when another agy profile named the chat.
 
 ## 0.3.1 (2026-12-05)
