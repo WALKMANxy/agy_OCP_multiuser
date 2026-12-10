@@ -92,6 +92,25 @@ const textOf = (parts: any[]) => parts.filter((p) => p.type === "text-delta").ma
 describe("session/resume results and errors", () => {
   afterEach(() => resetSharedCatalogForTests())
 
+  test("a resume that fails after the OpenCode tools switch changed retries as a stale start", async () => {
+    const holder: { bridge?: SessionBridgeManager } = {}
+    const made = makeResumeBridge(async (call) => {
+      if (call === 1) {
+        // Flipping the switch resets the session without bumping the start generation here.
+        const s = (holder.bridge as any).getOrCreateSession(SID, true)
+        s.codeModeEnabled = !s.codeModeEnabled
+        throw acpError(-32603, undefined, "Internal error (ACP code -32603)")
+      }
+      return {}
+    })
+    holder.bridge = made.bridge
+    const parts = await made.turn()
+    expect(textOf(parts)).not.toContain("Could not resume")
+    expect(made.calls.resume).toBe(2)
+    expect(made.calls.prompts).toEqual(["acp-stored"])
+    await made.bridge.disposeAll()
+  })
+
   test("an empty session/resume result keeps the stored session", async () => {
     for (const result of [{}, { sessionId: "" }, { sessionId: undefined }]) {
       const { bridge, store, calls, turn } = makeResumeBridge(async () => result)
@@ -145,7 +164,13 @@ describe("session/resume results and errors", () => {
       // A failed stream would make OpenCode retry the call, so the failure is a local status message.
       const parts = await turn()
       expect(textOf(parts)).toContain("Could not resume the Antigravity session")
-      expect(textOf(parts)).toContain("/agy-reset")
+      // /agy-reset wouldn't fix a sign-in problem, so that one asks for a new sign-in instead.
+      if (label.includes("-32000")) {
+        expect(textOf(parts)).toContain("Sign in to Antigravity again")
+        expect(textOf(parts)).not.toContain("/agy-reset")
+      } else {
+        expect(textOf(parts)).toContain("/agy-reset")
+      }
       expect(finishOf(parts)?.raw).toBe("resume_failed")
       expect(calls.resume).toBe(1)
       expect(calls.newSession).toBe(0)

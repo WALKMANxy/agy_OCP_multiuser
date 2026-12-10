@@ -152,9 +152,12 @@ function mayFallBackToNewSession(err: unknown): boolean {
  * status message rather than a failed stream, which OpenCode would retry.
  */
 class AcpResumeFailedError extends Error {
+  /** agy wants a new sign-in (-32000): /agy-reset wouldn't help. */
+  readonly signInRequired: boolean
   constructor(cause: unknown) {
     super(redactedErrorMessage(cause))
     this.name = "AcpResumeFailedError"
+    this.signInRequired = (cause as { acpCode?: unknown } | null | undefined)?.acpCode === -32000
   }
 }
 
@@ -2362,12 +2365,12 @@ export class SessionBridgeManager {
             }
           } catch (err) {
             if (err instanceof WslStartupError) throw err
-            if (s.startGeneration === startGeneration && !this.disposed && !mayFallBackToNewSession(err)) {
-              throw new AcpResumeFailedError(err)
-            }
+            // A start superseded meanwhile (reset, mode flip) retries instead of reporting this error.
+            throwIfStale()
+            if (!this.disposed && !mayFallBackToNewSession(err)) throw new AcpResumeFailedError(err)
             res = undefined
           }
-          if (s.startGeneration !== startGeneration) throw new StaleAcpStartError()
+          throwIfStale()
         }
 
         if (this.disposed) throw new PluginDisposedError()
@@ -4154,7 +4157,9 @@ export class SessionBridgeManager {
         }
         // A failed resume ends the turn with a status message: OpenCode would retry a failed stream.
         const resumeFailure = (err: AcpResumeFailedError) => {
-          const text = `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
+          const text = err.signInRequired
+            ? `Could not resume the Antigravity session: ${err.message}. Sign in to Antigravity again for this profile, then send another message.`
+            : `Could not resume the Antigravity session: ${err.message}. Send another message to try again, or run /agy-reset to start a fresh session.`
           s.lastError = text
           bridge.notifyChanged(sessionID)
           return { stream: bridge.createImmediateTextStream(text, "resume_failed") }
