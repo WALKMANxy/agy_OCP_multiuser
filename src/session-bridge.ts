@@ -4,6 +4,7 @@ import {
   isDaemonCommand,
   isFinalToolStatus,
   shellCommandOf,
+  stopPromptText,
   type RunningCommand,
 } from "./background.js"
 import { redactedErrorMessage, redactErrorInPlace, redactSecrets } from "./redact.js"
@@ -377,6 +378,8 @@ interface BridgeSession {
    * a background one outlives the turn that started it, until agy reports its end.
    */
   commands?: Map<string, RunningCommand>
+  /** The plugin's own prompt to agy (Stop or /bg without cancelling), while it runs. */
+  quiet?: { readonly releaseOn: ReadonlySet<string>; released: boolean }
 }
 
 interface WarmSpare {
@@ -1670,7 +1673,7 @@ export class SessionBridgeManager {
             return this.getState(sessionID)
           }
         }
-        await this.handleInterrupt(sessionID, "Session reset by user")
+        await this.handleInterrupt(sessionID, "Session reset by user", "cancelled", "force")
         if (s.proc) {
           const proc = s.proc
           const acpSid = s.acpSessionId
@@ -1770,7 +1773,7 @@ export class SessionBridgeManager {
             throw err
           }
         }
-        await this.handleInterrupt(sessionID, "Session reset for handoff")
+        await this.handleInterrupt(sessionID, "Session reset for handoff", "cancelled", "force")
         const settling = s.settlingPrompt
         if (settling) {
           let settleTimer: ReturnType<typeof setTimeout> | undefined
@@ -1833,14 +1836,26 @@ export class SessionBridgeManager {
     return this.getState(sessionID)
   }
 
+  /**
+   * Ends the chat's running turn. agy has one cancel, `session/cancel`, and it kills every command
+   * of the session, background ones too. So while background commands run, a turn is never
+   * cancelled: `stop` sends agy a prompt instead (it ends the running prompt at once) saying what
+   * to stop and what to leave; `supersede` sends nothing (the caller's own prompt supersedes it).
+   * `force` cancels regardless (reset, handoff: the session is closed anyway).
+   */
   async handleInterrupt(
     sessionID: string,
     reason = "Cancelled",
     subagentStatus: "cancelled" | "failed" = "cancelled",
+    mode: "stop" | "supersede" | "force" = "stop",
   ): Promise<void> {
     const s = this.sessions.get(sessionID)
     if (!s?.activeTurn) return
     const turn = s.activeTurn
+    const commands = [...(s.commands?.values() ?? [])]
+    const background = commands.filter((c) => c.background)
+    const waitedOn = commands.filter((c) => !c.background)
+    const spare = mode !== "force" && background.length > 0
     this.endSubagentActivity(s, turn, subagentStatus)
     // Cut short: steered messages OpenCode hasn't delivered yet stay marked as sent. agy has them
     // in its history (the cancelled prompt carried them), so OpenCode's later delivery sends nothing.
@@ -1875,12 +1890,19 @@ export class SessionBridgeManager {
     turn.dispatchedCallIds.clear()
 
     if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-      try {
-        await s.proc.cancel(s.acpSessionId)
-      } catch {}
+      if (!spare) {
+        try {
+          await s.proc.cancel(s.acpSessionId)
+        } catch {}
+      } else {
+        // Nothing was cancelled: agy takes the next prompt at once, so no follow-up waits for
+        // this one to settle (a wait that would end in replacing the process).
+        s.settlingPrompt = undefined
+        if (mode === "stop") this.sendQuietPrompt(s, stopPromptText(waitedOn, background), background.map((c) => c.id))
+      }
     }
     this.finishControllerWithError(turn, new Error(reason))
-    s.activeTurn = undefined
+    if (s.activeTurn === turn) s.activeTurn = undefined
     this.releaseTurnCommands(s)
     this.notifyChanged(sessionID)
   }
@@ -3186,6 +3208,29 @@ export class SessionBridgeManager {
   }
 
   /**
+   * A prompt that steers agy without cancelling (Stop or /bg while background work runs): agy
+   * ends the running prompt for it at once. Its own reply is not shown, until one of `releaseOn`
+   * (commands that were left running) ends: agy's report on that is the user's to see.
+   */
+  private sendQuietPrompt(s: BridgeSession, text: string, releaseOn: readonly string[]): void {
+    const proc = s.proc
+    const acpSessionId = s.acpSessionId
+    if (!proc || proc.isClosed || !acpSessionId) return
+    let pending: Promise<AcpPromptResult>
+    try {
+      pending = proc.prompt(acpSessionId, [{ type: "text", text }])
+    } catch {
+      return
+    }
+    const quiet = { releaseOn: new Set(releaseOn), released: false }
+    s.quiet = quiet
+    const done = () => {
+      if (s.quiet === quiet) s.quiet = undefined
+    }
+    pending.then(done, done)
+  }
+
+  /**
    * agy's shell commands, tracked per chat whether or not a turn is attached: a background one
    * outlives its turn, and agy reports its end with no prompt running. Commands inside agy's
    * subagents (`<conversation>:<call>`) are the subagent's, not tracked here.
@@ -3197,6 +3242,7 @@ export class SessionBridgeManager {
     if (!callId || callId.includes(":")) return
     const known = s.commands?.get(callId)
     if (isFinalToolStatus(update.status)) {
+      if (s.quiet?.releaseOn.has(callId)) s.quiet.released = true
       if (known) {
         s.commands!.delete(callId)
         this.publishCommands(s)
@@ -4154,7 +4200,7 @@ export class SessionBridgeManager {
         }
         if (existingTurn) {
           // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
-          await bridge.handleInterrupt(sessionID, "Superseded by new prompt")
+          await bridge.handleInterrupt(sessionID, "Superseded by new prompt", "cancelled", "supersede")
         }
         // A message already steered into agy and answered in its turn (e.g. switched to "queue",
         // so OpenCode delivers it only after that turn): nothing to send again.

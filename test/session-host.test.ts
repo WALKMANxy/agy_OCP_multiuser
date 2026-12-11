@@ -95,7 +95,8 @@ export const user = (text: string, id?: string) => ({
   content: [{ type: "text", text }],
   ...(id ? { providerOptions: { antigravityAcp: { messageId: id } } } : {}),
 })
-export const reply = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] })
+/** An earlier reply of this profile (agy's own turn, not another model's). */
+export const reply = (text: string) => ({ role: "assistant", content: [{ type: "text", text }], providerOptions: { "antigravity-acp": { acp: true } } })
 export const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
 export const command = (id: string, line: string, extra: Record<string, unknown> = {}) => ({
   sessionUpdate: "tool_call", toolCallId: id, name: "run_command", kind: "execute", status: "in_progress", title: line,
@@ -183,6 +184,90 @@ describe("commands belong to the chat", () => {
       expect(result?.isError).toBe(false)
       expect(result?.result?.status).toBe("background")
       expect(commandRows(bridge)).toEqual(["$ make all | Running in the background"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
+describe("Stop spares background work", () => {
+  test("Stop while a background command runs: no session/cancel, agy is told what to stop and what to leave", async () => {
+    const { bridge, prompts, cancels, update } = makeHost()
+    try {
+      const first = await step(bridge, [user("start the server", "msg_u1")])
+      update(command("c1", "npm run dev", { IsDaemon: true }))
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const second = await step(bridge, [user("start the server", "msg_u1"), reply("started"), user("now run the tests", "msg_u2")])
+      update(command("c2", "npm test"))
+      await bridge.handleInterrupt(SID, "Interrupted by user", "cancelled")
+      await second.done
+      expect(cancels).toEqual([])
+      expect(second.parts.some((p) => p.type === "error" && /Interrupted by user/.test(p.error.message))).toBe(true)
+      expect(prompts).toHaveLength(3)
+      expect(prompts[2].text).toContain("the user pressed Stop")
+      expect(prompts[2].text).toContain("`npm test`")
+      expect(prompts[2].text).toContain("Leave these background commands running")
+      expect(prompts[2].text).toContain("`npm run dev`")
+      expect(bridge.getActivity(SID).items.map((i) => i.label)).toEqual(["$ npm run dev", "$ npm test"])
+      // Nothing was cancelled, so the next message goes to agy at once (no settle wait, no new process).
+      const started = Date.now()
+      const third = await step(bridge, [user("start the server", "msg_u1"), reply("started"), user("now run the tests", "msg_u2"), user("status?", "msg_u3")])
+      await tick()
+      expect(Date.now() - started).toBeLessThan(1000)
+      expect(prompts.map((p) => p.text).at(-1)).toBe("status?")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await third.done
+      expect(finishes(third.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Stop with nothing in the background cancels as before", async () => {
+    const { bridge, prompts, cancels, update } = makeHost()
+    try {
+      const turn = await step(bridge, [user("run the tests", "msg_u1")])
+      update(command("c1", "npm test"))
+      await bridge.handleInterrupt(SID, "Interrupted by user", "cancelled")
+      await turn.done
+      expect(cancels).toEqual([ACP])
+      expect(prompts).toHaveLength(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a request superseding the turn while background work runs sends its prompt without cancelling", async () => {
+    const { bridge, prompts, cancels, update } = makeHost()
+    try {
+      const first = await step(bridge, [user("start the server", "msg_u1")])
+      update(command("c1", "npm run dev", { IsDaemon: true }))
+      // A new request that doesn't continue this turn.
+      const second = await step(bridge, [user("something else", "msg_u9")])
+      await first.done
+      await tick()
+      expect(cancels).toEqual([])
+      expect(prompts.map((p) => p.text)).toEqual(["start the server", "something else"])
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(bridge.getActivity(SID).items.map((i) => i.label)).toEqual(["$ npm run dev"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("Stop through the request's abort signal spares background work too", async () => {
+    const { bridge, prompts, cancels, update } = makeHost()
+    try {
+      const controller = new AbortController()
+      const turn = await step(bridge, [user("start the server", "msg_u1")], controller.signal)
+      update(command("c1", "npm run dev", { IsDaemon: true }))
+      controller.abort()
+      await turn.done
+      await tick()
+      expect(cancels).toEqual([])
+      expect(prompts.at(-1)?.text).toContain("the user pressed Stop")
     } finally {
       await bridge.disposeAll()
     }
