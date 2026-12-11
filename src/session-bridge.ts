@@ -4,7 +4,14 @@ import {
   isDaemonCommand,
   isFinalToolStatus,
   shellCommandOf,
+  isLocalCommand,
   isPluginUserText,
+  parseSideQuestion,
+  NOTHING_TO_MOVE_TEXT,
+  SIDE_NOT_RUNNING_TEXT,
+  SIDE_USAGE_TEXT,
+  sideAnswerText,
+  sidePromptText,
   stopPromptText,
   WAKE_TEXT,
   type RunningCommand,
@@ -263,6 +270,8 @@ interface ActiveTurn {
   activityTimer?: ReturnType<typeof setTimeout>
   /** Progress lines waiting for the current text/reasoning block to close. */
   progressQueue?: string[]
+  /** The plugin's own notes (side answers) waiting for a block boundary, with what to do once shown. */
+  notes?: Array<{ readonly text: string; readonly shown?: () => void }>
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
@@ -388,6 +397,12 @@ interface BridgeSession {
    * shown by the turn that wakes the chat for it, or at the top of the next reply.
    */
   idleOutput?: { text: string; wakeRequested: boolean; timer?: ReturnType<typeof setTimeout> }
+  /** Forks of agy's session answering side questions (/btw), by their ACP session ID: the answer so far. */
+  sideSessions?: Map<string, { text: string }>
+  /** /btw (and /bg) messages the plugin took with "send now", by inbox ID, until OpenCode delivers them. */
+  sideAnswers?: Map<string, SideAnswer>
+  /** When agy's session last reported anything (side questions say how long it has been quiet). */
+  lastOutputAt?: number
 }
 
 interface WarmSpare {
@@ -431,6 +446,17 @@ const STEER_ATTACH_MS = 15_000
 const MAX_STEER_IDS = 64
 /** How long agy's own output (with no turn attached) must be quiet before the chat is woken for it. */
 const WAKE_DELAY_MS = 1500
+/** How long a side question (/btw) may take before the chat stops waiting for it. */
+const SIDE_QUESTION_MS = 180_000
+/** How long a reply's end waits for side answers added to it before saying they're late. */
+const SIDE_APPEND_WAIT_MS = 20_000
+
+/** A side question (/btw) sent with "send now": asked at once, shown once. */
+interface SideAnswer {
+  readonly question: string
+  readonly answer: Promise<string>
+  shown: boolean
+}
 
 /** A CLI slash command such as `/compact` (not a path like `/src/x.ts`). */
 /** The request OpenCode runs for the plugin's wake-up message (that message is its last). */
@@ -808,6 +834,7 @@ export class SessionBridgeManager {
   private readonly compactionWaitMs: number
   private readonly steerAttachMs: number
   private readonly wakeDelayMs: number
+  private readonly sideQuestionMs: number
   /** Queues a message that starts a turn in an idle chat (OpenCode's synthetic input). */
   private readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
   private readonly profileId: string
@@ -857,6 +884,8 @@ export class SessionBridgeManager {
       readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
       /** How long agy's own output must be quiet before the chat is woken (tests). */
       readonly wakeDelayMs?: number
+      /** How long a side question (/btw) may take (tests). */
+      readonly sideQuestionMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -928,6 +957,7 @@ export class SessionBridgeManager {
     this.compactionWaitMs = options?.compactionWaitMs ?? COMPACTION_WAIT_MS
     this.steerAttachMs = options?.steerAttachMs ?? STEER_ATTACH_MS
     this.wakeDelayMs = options?.wakeDelayMs ?? WAKE_DELAY_MS
+    this.sideQuestionMs = options?.sideQuestionMs ?? SIDE_QUESTION_MS
     this.wakeSession = options?.wakeSession
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
@@ -2663,6 +2693,11 @@ export class SessionBridgeManager {
       (o) => o.kind === "reject_once" || o.kind === "reject_always" || o.optionId.includes("deny"),
     )
 
+    // A fork answering a side question (/btw) is only there to answer: it never runs or changes anything.
+    if (params.sessionId && s.sideSessions?.has(params.sessionId)) {
+      return denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" }
+    }
+
     const toolName = String(params.toolCall?.name ?? params.toolCall?.kind ?? "unknown")
     // Always allow the internal MCP relay inside ACP: OpenCode itself enforces real permissions when running the tool!
     if (isRelayMcpCall(toolName, params.toolCall?.rawInput)) {
@@ -2723,6 +2758,7 @@ export class SessionBridgeManager {
     s: BridgeSession,
     params: AcpElicitationRequestParams,
   ): Promise<AcpElicitationResponse> {
+    if (params.sessionId && s.sideSessions?.has(params.sessionId)) return { action: "decline" }
     let bridged
     try {
       bridged = elicitationToQuestions(params)
@@ -3216,6 +3252,29 @@ export class SessionBridgeManager {
       })
     }
     this.flushProgress(turn)
+    this.flushNotes(turn)
+  }
+
+  /** Adds the plugin's own note (a side answer) to the reply at the next block boundary. */
+  private addNote(turn: ActiveTurn, text: string, shown?: () => void): void {
+    ;(turn.notes ??= []).push({ text, shown })
+    if (!turn.openTextId && !turn.openReasoningId) this.flushNotes(turn)
+  }
+
+  /**
+   * Notes go only to a reply someone reads (a detached step keeps them for the next one). Marked
+   * so a handoff to another model leaves them out: they are not part of the conversation.
+   */
+  private flushNotes(turn: ActiveTurn): void {
+    if (!turn.notes?.length || !turn.controller || turn.openTextId || turn.openReasoningId) return
+    const meta = { providerMetadata: { [this.profileId]: { acp: true, pluginNote: true } } }
+    for (const note of turn.notes.splice(0)) {
+      const id = `n_${++turn.partSeq}`
+      this.emitPart(turn, { type: "text-start", id, ...meta })
+      this.emitPart(turn, { type: "text-delta", id, delta: note.text })
+      this.emitPart(turn, { type: "text-end", id, ...meta })
+      note.shown?.()
+    }
   }
 
   private finishControllerWithError(turn: ActiveTurn, error: Error): void {
@@ -3343,7 +3402,15 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate, _acpSessionId?: string): void {
+  private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate, acpSessionId?: string): void {
+    // A fork answering a side question: only its answer is kept; the chat never sees the rest.
+    const side = acpSessionId ? s.sideSessions?.get(acpSessionId) : undefined
+    if (side) {
+      const text = update.sessionUpdate === "agent_message_chunk" ? (update.content as { text?: unknown } | undefined)?.text : undefined
+      if (typeof text === "string") side.text += text
+      return
+    }
+    s.lastOutputAt = Date.now()
     this.trackCommand(s, update)
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
@@ -3749,6 +3816,7 @@ export class SessionBridgeManager {
    * turn if agy already ended it, else go on (pending relayed calls, steers still due).
    */
   private continueAttachedStep(s: BridgeSession, turn: ActiveTurn): void {
+    this.flushNotes(turn)
     if (turn.promptSettled) {
       if (turn.promptError) {
         this.finishControllerWithError(turn, turn.promptError)
@@ -3815,8 +3883,12 @@ export class SessionBridgeManager {
   steerSession(sessionID: string, id: string, text: string): boolean {
     const s = this.sessions.get(sessionID)
     const turn = s?.activeTurn
+    if (!s || !turn || isEphemeralSession(sessionID) || !text.trim()) return false
+    // /btw: asked at once beside the running turn, which carries on untouched.
+    const side = parseSideQuestion(text)
+    if (side !== null) return this.steerSideQuestion(s, turn, id, side)
     // A slash command (e.g. /compact) is a turn of its own for agy, never part of the running one.
-    if (!s || !turn || isEphemeralSession(sessionID) || !text.trim() || isSlashCommand(text)) return false
+    if (isSlashCommand(text)) return false
     if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
     // OpenCode admits every message through its inbox, the one that started this turn too, and
     // its event can arrive after the turn started: agy already has that one.
@@ -3839,6 +3911,165 @@ export class SessionBridgeManager {
     turn.watchPrompt(pending, id)
     this.handOver(s, turn)
     return true
+  }
+
+  /**
+   * /btw sent with "send now": asked at once on a fork; the answer joins the running reply between
+   * blocks as soon as it comes. If the turn ends first, OpenCode's delivery of the message shows it.
+   */
+  private steerSideQuestion(s: BridgeSession, turn: ActiveTurn, id: string, question: string): boolean {
+    if (s.sideAnswers?.has(id)) return true
+    if (!s.proc || s.proc.isClosed || !s.acpSessionId) return false
+    const entry: SideAnswer = {
+      question,
+      answer: question ? this.askSide(s, question) : Promise.resolve(SIDE_USAGE_TEXT),
+      shown: false,
+    }
+    const answers = (s.sideAnswers ??= new Map())
+    answers.set(id, entry)
+    if (answers.size > MAX_STEER_IDS) answers.delete(answers.keys().next().value!)
+    void entry.answer.then((answer) => {
+      if (entry.shown || s.activeTurn !== turn) return
+      this.addNote(turn, sideAnswerText(question, answer, true), () => {
+        entry.shown = true
+      })
+    })
+    return true
+  }
+
+  /**
+   * A side question (/btw) answered on a fork of the chat's live agy session: same process, the
+   * shared history, and the main session, its prompt and its commands untouched (probed). The fork
+   * is told what it can't see (what runs right now), refused every approval, and closed after.
+   */
+  private async askSide(s: BridgeSession, question: string): Promise<string> {
+    const proc = s.proc
+    const main = s.acpSessionId
+    if (!proc || proc.isClosed || !main || s.resetLock) return SIDE_NOT_RUNNING_TEXT
+    const running = [...(s.commands?.values() ?? [])]
+    const silentMs = s.activeTurn && s.lastOutputAt !== undefined ? Date.now() - s.lastOutputAt : undefined
+    const collected = { text: "" }
+    let fork: string | undefined
+    try {
+      const res = await proc.forkSession({ sessionId: main, cwd: s.cwd })
+      if (!res?.sessionId) throw new Error("agy returned no forked session")
+      fork = String(res.sessionId)
+      ;(s.sideSessions ??= new Map()).set(fork, collected)
+      // The fork may inherit Auto mode: in Ask mode it asks before any command or edit, and the
+      // plugin refuses whatever a fork asks.
+      await proc.setMode(fork, "default")
+      if (s.lastModelId) await proc.setModel(fork, s.lastModelId).catch(() => {})
+      await proc.prompt(fork, [{ type: "text", text: sidePromptText(question, running, silentMs) }], { timeoutMs: this.sideQuestionMs })
+      return collected.text.trim() || "Antigravity gave no answer."
+    } catch (err) {
+      return collected.text.trim() || `Couldn't ask Antigravity: ${redactedErrorMessage(err)}`
+    } finally {
+      if (fork !== undefined) {
+        s.sideSessions?.delete(fork)
+        void proc.closeSession(fork).catch(() => {})
+      }
+    }
+  }
+
+  /**
+   * /btw and /bg in a request: the plugin answers them, agy never gets them. Undefined when the
+   * request has none; else the request without them, the answers to show, and whether nothing
+   * else is in it (then the answers are the whole reply and agy's turn is not involved).
+   */
+  private takeLocalCommands(
+    s: BridgeSession,
+    options: LanguageModelV3CallOptions,
+  ): { readonly prompt: LanguageModelV3CallOptions["prompt"]; readonly answers: Array<{ readonly question: string; readonly answer: Promise<string> }>; readonly only: boolean } | undefined {
+    const prompt = options.prompt
+    const isLocal = (m: (typeof prompt)[number]) => m.role === "user" && isLocalCommand(plainMessageText(m))
+    const boundary = prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool")
+    const tail = prompt.slice(boundary + 1)
+    if (!tail.some(isLocal)) return undefined
+    const cleaned = prompt.filter((m, i) => i <= boundary || !isLocal(m))
+    const turn = s.activeTurn
+    // A step of a running turn (tool results, a steered message's delivery) goes on either way.
+    const continuation = !!turn && !turn.controller &&
+      (extractToolResultsFromPrompt(cleaned, turn.dispatchedCallIds).size > 0 || this.continuesSteeredTurn(turn, { ...options, prompt: cleaned }))
+    const answers: Array<{ readonly question: string; readonly answer: Promise<string> }> = []
+    for (const message of tail) {
+      if (!isLocal(message)) continue
+      const id = (message.providerOptions as any)?.antigravityAcp?.messageId
+      const taken = typeof id === "string" ? s.sideAnswers?.get(id) : undefined
+      if (taken) {
+        // Taken with "send now": the running turn shows it; otherwise here, unless it was shown.
+        if (continuation) continue
+        s.sideAnswers!.delete(id)
+        if (taken.shown) continue
+        taken.shown = true
+        answers.push({ question: taken.question, answer: taken.answer })
+        continue
+      }
+      const question = parseSideQuestion(plainMessageText(message))
+      if (question === null) answers.push({ question: "", answer: Promise.resolve(NOTHING_TO_MOVE_TEXT) })
+      else answers.push({ question, answer: question ? this.askSide(s, question) : Promise.resolve(SIDE_USAGE_TEXT) })
+    }
+    const others = tail.filter((m) => m.role === "user" && !isLocal(m))
+    return { prompt: cleaned, answers, only: others.length === 0 && !continuation }
+  }
+
+  /** The plugin's own reply (side answers): not part of the conversation, never seen by agy. */
+  private createSideReplyStream(answers: ReadonlyArray<{ readonly question: string; readonly answer: Promise<string> }>): ReadableStream<LanguageModelV3StreamPart> {
+    const meta = { providerMetadata: { [this.profileId]: { localStatus: true } } }
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      start: async (controller) => {
+        controller.enqueue({ type: "stream-start", warnings: [] })
+        const quote = answers.length > 1
+        const texts = await Promise.all(answers.map(async (a) => sideAnswerText(a.question, await a.answer, quote && a.question !== "")))
+        try {
+          if (texts.length > 0) {
+            controller.enqueue({ type: "text-start", id: "t_side", ...meta })
+            controller.enqueue({ type: "text-delta", id: "t_side", delta: texts.join("\n\n") })
+            controller.enqueue({ type: "text-end", id: "t_side", ...meta })
+          }
+          controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: texts.length ? "side_question" : "side_question_shown" }, usage: buildUsage(), ...meta })
+          controller.close()
+        } catch {
+          // Cancelled while waiting: nobody reads it any more.
+        }
+      },
+    })
+  }
+
+  /** Adds side answers to a reply, before its finish (one still out after a bound says so instead of holding the reply). */
+  private appendNotes(
+    source: ReadableStream<LanguageModelV3StreamPart>,
+    answers: Array<{ readonly question: string; readonly answer: Promise<string> }>,
+  ): ReadableStream<LanguageModelV3StreamPart> {
+    const reader = source.getReader()
+    const meta = { providerMetadata: { [this.profileId]: { acp: true, pluginNote: true } } }
+    let n = 0
+    return new ReadableStream<LanguageModelV3StreamPart>({
+      pull: async (controller) => {
+        const { done, value } = await reader.read()
+        if (done) {
+          controller.close()
+          return
+        }
+        if (value.type === "finish") {
+          for (const a of answers.splice(0)) {
+            let late: ReturnType<typeof setTimeout> | undefined
+            const text = await Promise.race([
+              a.answer,
+              new Promise<string>((resolve) => {
+                late = setTimeout(() => resolve("Antigravity hasn't answered this side question yet. Ask again in a moment."), SIDE_APPEND_WAIT_MS)
+              }),
+            ])
+            clearTimeout(late)
+            const id = `n_side_${++n}`
+            controller.enqueue({ type: "text-start", id, ...meta })
+            controller.enqueue({ type: "text-delta", id, delta: sideAnswerText(a.question, text, a.question !== "") })
+            controller.enqueue({ type: "text-end", id, ...meta })
+          }
+        }
+        controller.enqueue(value)
+      },
+      cancel: (reason) => reader.cancel(reason),
+    })
   }
 
   /**
@@ -4200,6 +4431,14 @@ export class SessionBridgeManager {
         }
 
         const s = bridge.getOrCreateSession(sessionID, true)
+
+        // /btw and /bg are answered by the plugin and never reach agy's conversation.
+        const local = bridge.takeLocalCommands(s, options)
+        if (local) {
+          if (local.only) return { stream: bridge.createSideReplyStream(local.answers) }
+          const inner = await this.doStream({ ...options, prompt: local.prompt })
+          return local.answers.length > 0 ? { ...inner, stream: bridge.appendNotes(inner.stream, local.answers) } : inner
+        }
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn

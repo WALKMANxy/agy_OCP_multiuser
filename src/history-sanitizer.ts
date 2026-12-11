@@ -970,10 +970,23 @@ function startsLikeCheckpoint(msg: LanguageModelV3Prompt[number]): boolean {
   return false
 }
 
+/** The plugin's own note in an agy reply (a side answer, a watchdog notice): not conversation. */
+function isPluginNotePart(part: any): boolean {
+  for (const key of ["providerOptions", "providerMetadata"]) {
+    const byProvider = part?.[key]
+    if (!byProvider || typeof byProvider !== "object") continue
+    for (const meta of Object.values(byProvider)) {
+      if (meta && typeof meta === "object" && (meta as any).pluginNote === true) return true
+    }
+  }
+  return false
+}
+
 function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
   const chunks: string[] = []
   for (const part of msg.content) {
     if (!part || typeof part !== "object") continue
+    if (isPluginNotePart(part)) continue
     if (part.type === "text" && typeof (part as any).text === "string") {
       const text = stripCheckpointAnnotations((part as any).text).trim()
       if (text) chunks.push(text)

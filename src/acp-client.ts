@@ -1012,6 +1012,14 @@ export class AcpProcess {
     return this.request("session/resume", payload, RESUME_TIMEOUT_MS, signal)
   }
 
+  /**
+   * A copy of a session with its history (`session/fork`, advertised in `sessionCapabilities`):
+   * same process, and the original session, its prompt and its commands carry on untouched.
+   */
+  forkSession(params: { readonly sessionId: string; readonly cwd: string }): Promise<any> {
+    return this.request("session/fork", { sessionId: params.sessionId, cwd: this.mapPath(params.cwd), mcpServers: [] }, 30_000)
+  }
+
   setModel(sessionId: string, modelId: string): Promise<any> {
     return this.request("session/set_model", { sessionId, modelId }, 10_000)
   }
