@@ -4,9 +4,13 @@ import {
   isDaemonCommand,
   isFinalToolStatus,
   shellCommandOf,
+  backgroundPromptText,
   isLocalCommand,
+  isMoveToBackground,
   isPluginUserText,
+  movedNotice,
   parseSideQuestion,
+  silenceNotice,
   NOTHING_TO_MOVE_TEXT,
   SIDE_NOT_RUNNING_TEXT,
   SIDE_USAGE_TEXT,
@@ -272,6 +276,10 @@ interface ActiveTurn {
   progressQueue?: string[]
   /** The plugin's own notes (side answers) waiting for a block boundary, with what to do once shown. */
   notes?: Array<{ readonly text: string; readonly shown?: () => void }>
+  /** Checks whether agy has gone silent (see armWatchdog). */
+  watchdog?: ReturnType<typeof setTimeout>
+  /** The silence the last notice was about (agy's last output then): one notice per silence. */
+  noticedSilence?: number
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
@@ -403,6 +411,8 @@ interface BridgeSession {
   sideAnswers?: Map<string, SideAnswer>
   /** When agy's session last reported anything (side questions say how long it has been quiet). */
   lastOutputAt?: number
+  /** Approval prompts waiting for the user: a turn waiting on one is not silent. */
+  approvalsWaiting?: number
 }
 
 interface WarmSpare {
@@ -450,6 +460,8 @@ const WAKE_DELAY_MS = 1500
 const SIDE_QUESTION_MS = 180_000
 /** How long a reply's end waits for side answers added to it before saying they're late. */
 const SIDE_APPEND_WAIT_MS = 20_000
+/** How long a turn may go without output from agy before the reply gets a notice (nothing is stopped). */
+const SILENCE_NOTICE_MS = 5 * 60_000
 
 /** A side question (/btw) sent with "send now": asked at once, shown once. */
 interface SideAnswer {
@@ -835,6 +847,7 @@ export class SessionBridgeManager {
   private readonly steerAttachMs: number
   private readonly wakeDelayMs: number
   private readonly sideQuestionMs: number
+  private readonly silenceNoticeMs: number
   /** Queues a message that starts a turn in an idle chat (OpenCode's synthetic input). */
   private readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
   private readonly profileId: string
@@ -886,6 +899,8 @@ export class SessionBridgeManager {
       readonly wakeDelayMs?: number
       /** How long a side question (/btw) may take (tests). */
       readonly sideQuestionMs?: number
+      /** How long a silent turn goes before its reply gets a notice (tests). */
+      readonly silenceNoticeMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -958,6 +973,7 @@ export class SessionBridgeManager {
     this.steerAttachMs = options?.steerAttachMs ?? STEER_ATTACH_MS
     this.wakeDelayMs = options?.wakeDelayMs ?? WAKE_DELAY_MS
     this.sideQuestionMs = options?.sideQuestionMs ?? SIDE_QUESTION_MS
+    this.silenceNoticeMs = options?.silenceNoticeMs ?? SILENCE_NOTICE_MS
     this.wakeSession = options?.wakeSession
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
@@ -1967,9 +1983,9 @@ export class SessionBridgeManager {
     turn: ActiveTurn,
     text: string,
     rawFinish: string,
-    local = false,
+    local: boolean | "note" = false,
   ): void {
-    this.endSubagentActivity(s, turn, rawFinish === "plugin_unloaded" ? "cancelled" : "failed")
+    this.endSubagentActivity(s, turn, rawFinish === "plugin_unloaded" || rawFinish === "background" ? "cancelled" : "failed")
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -1998,9 +2014,11 @@ export class SessionBridgeManager {
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(s, turn)
     const textId = `t_${++turn.partSeq}`
-    const meta = local
-      ? { providerMetadata: { [this.profileId]: { localStatus: true } } }
-      : { providerMetadata: { [this.profileId]: { acp: true } } }
+    const meta = local === "note"
+      ? { providerMetadata: { [this.profileId]: { acp: true, pluginNote: true } } }
+      : local
+        ? { providerMetadata: { [this.profileId]: { localStatus: true } } }
+        : { providerMetadata: { [this.profileId]: { acp: true } } }
     this.emitPart(turn, {
       type: "text-start",
       id: textId,
@@ -2725,6 +2743,7 @@ export class SessionBridgeManager {
     if (resources.length === 0) resources.push(title)
     const approvalId = randomUUID()
 
+    s.approvalsWaiting = (s.approvalsWaiting ?? 0) + 1
     try {
       await Effect.runPromise(
         this.ctx.permission.assert({
@@ -2751,6 +2770,8 @@ export class SessionBridgeManager {
       return denyOpt
         ? { outcome: "selected", optionId: denyOpt.optionId }
         : { outcome: "cancelled" }
+    } finally {
+      s.approvalsWaiting = Math.max(0, (s.approvalsWaiting ?? 1) - 1)
     }
   }
 
@@ -3887,6 +3908,8 @@ export class SessionBridgeManager {
     // /btw: asked at once beside the running turn, which carries on untouched.
     const side = parseSideQuestion(text)
     if (side !== null) return this.steerSideQuestion(s, turn, id, side)
+    // /bg: stop waiting for the commands agy waits on (they keep running).
+    if (isMoveToBackground(text)) return this.moveToBackground(s, turn, id)
     // A slash command (e.g. /compact) is a turn of its own for agy, never part of the running one.
     if (isSlashCommand(text)) return false
     if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
@@ -3935,6 +3958,73 @@ export class SessionBridgeManager {
       })
     })
     return true
+  }
+
+  /**
+   * /bg with "send now": the commands agy waits on keep running, but nothing waits for them any
+   * more. agy is told so in a prompt (it ends the running one at once; probed), their cards close,
+   * and OpenCode's turn ends now with a note. agy's follow-up when they end comes as a wake-up.
+   */
+  private moveToBackground(s: BridgeSession, turn: ActiveTurn, id: string): boolean {
+    if (s.sideAnswers?.has(id)) return true
+    const answers = (s.sideAnswers ??= new Map())
+    const remember = (entry: SideAnswer) => {
+      answers.set(id, entry)
+      if (answers.size > MAX_STEER_IDS) answers.delete(answers.keys().next().value!)
+    }
+    const waited = [...(s.commands?.values() ?? [])].filter((c) => !c.background)
+    const proc = s.proc
+    if (!waited.length || !turn.promptSent || turn.promptSettled || turn.compacting || !proc || proc.isClosed || !s.acpSessionId) {
+      const entry: SideAnswer = { question: "", answer: Promise.resolve(NOTHING_TO_MOVE_TEXT), shown: false }
+      remember(entry)
+      this.addNote(turn, NOTHING_TO_MOVE_TEXT, () => {
+        entry.shown = true
+      })
+      return true
+    }
+    for (const command of waited) command.background = true
+    this.publishCommands(s)
+    // agy takes the prompt at once; nothing was cancelled, so nothing needs to settle first.
+    s.settlingPrompt = undefined
+    this.sendQuietPrompt(s, backgroundPromptText(waited), waited.map((c) => c.id))
+    const note = movedNotice(waited)
+    remember({ question: "", answer: Promise.resolve(note), shown: true })
+    clearTimeout(turn.steerAttachTimer)
+    this.closeOpenBlocks(turn)
+    for (const command of waited) {
+      this.settleNativeTool(turn, command.id, { status: "background", message: "Moved to the background. It shows in Running now until it ends." })
+    }
+    this.finishTurnCleanStop(s, turn, note, "background", "note")
+    this.notifyChanged(s.sessionID)
+    return true
+  }
+
+  /**
+   * Watches a running turn for silence: after `silenceNoticeMs` without output from agy (and not
+   * waiting on the user or on OpenCode), the reply gets one notice saying what runs and what the
+   * user can do. Nothing is stopped. The next notice needs agy to have spoken since.
+   */
+  private armWatchdog(s: BridgeSession, turn: ActiveTurn, delay = this.silenceNoticeMs): void {
+    clearTimeout(turn.watchdog)
+    turn.watchdog = setTimeout(() => this.checkSilence(s, turn), Math.max(1, delay))
+    turn.watchdog.unref?.()
+  }
+
+  private checkSilence(s: BridgeSession, turn: ActiveTurn): void {
+    turn.watchdog = undefined
+    if (s.activeTurn !== turn || turn.promptSettled || turn.abortedOnApiError || this.disposed) return
+    const last = s.lastOutputAt ?? Date.now()
+    const silentMs = Date.now() - last
+    if (silentMs < this.silenceNoticeMs) return this.armWatchdog(s, turn, this.silenceNoticeMs - silentMs)
+    const waitingOnUser = (s.approvalsWaiting ?? 0) > 0 || turn.dispatchedCallIds.size > 0 ||
+      [...turn.pendingMcpCalls.values()].some((c) => c.userQuestion || c.emittedToOpenCode)
+    if (!waitingOnUser && turn.noticedSilence !== last) {
+      turn.noticedSilence = last
+      // Shown now: a block agy left open would hold it back for as long as agy stays silent.
+      this.closeOpenBlocks(turn)
+      this.addNote(turn, silenceNotice([...(s.commands?.values() ?? [])], silentMs))
+    }
+    this.armWatchdog(s, turn)
   }
 
   /**
@@ -4836,6 +4926,8 @@ export class SessionBridgeManager {
             void bridge.runPreambleDeliveredSet(s.sessionID, acpSessionId)
           }
           turn.promptSent = true
+          s.lastOutputAt = Date.now()
+          bridge.armWatchdog(s, turn)
           watchPrompt(proc.prompt(acpSessionId, promptBlocks))
         }
         /**
