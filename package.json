@@ -1,6 +1,6 @@
 {
   "name": "agy-opencode-multiuser",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Run multiple isolated Google Antigravity accounts in OpenCode 2 via agy acp (native and WSL2 on Windows), with OpenCode approvals and quota tracking.",
   "author": "WALKMANxy (forked from system1970)",
   "license": "MIT",

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.2 (2026-12-11)
 
 ### Added
 - Send now: a text message sent while agy is working goes to agy at once, and agy picks it up in the same turn without stopping its work. The message shows in the chat where agy read it. Slash commands and messages with files, skills or agents wait for OpenCode's usual delivery.
