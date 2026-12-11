@@ -1,5 +1,11 @@
 import { removeSessionAttachments, saveSessionAttachment } from "./attachment-store.js"
 import { formatActivityElapsed, type AcpActivityChanged, type AcpActivityItem, type AcpActivitySnapshot } from "./activity.js"
+import {
+  isDaemonCommand,
+  isFinalToolStatus,
+  shellCommandOf,
+  type RunningCommand,
+} from "./background.js"
 import { redactedErrorMessage, redactErrorInPlace, redactSecrets } from "./redact.js"
 import { randomUUID } from "node:crypto"
 import type {
@@ -366,6 +372,11 @@ interface BridgeSession {
   compactedCheckpoint?: string
   /** Inbox IDs of messages steered into agy (bounded): a request for one never re-sends it. */
   steeredMessages?: Set<string>
+  /**
+   * agy's shell commands still running, by tool call ID. They belong to the chat, not to a turn:
+   * a background one outlives the turn that started it, until agy reports its end.
+   */
+  commands?: Map<string, RunningCommand>
 }
 
 interface WarmSpare {
@@ -1354,8 +1365,8 @@ export class SessionBridgeManager {
       const proc = this.createProcFn({
         cwd: this.defaultCwd,
         dangerouslySkipPermissions: false,
-        onUpdate: (_sid, update) => {
-          if (holder.owner) this.handleAcpUpdate(holder.owner, update)
+        onUpdate: (sid, update) => {
+          if (holder.owner) this.handleAcpUpdate(holder.owner, update, sid)
         },
         onPermissionRequest: (params) =>
           holder.owner
@@ -1670,6 +1681,7 @@ export class SessionBridgeManager {
           await proc.dispose()
           this.activeProcs.delete(proc)
         }
+        this.dropCommands(s)
         // A start that was in flight when the reset began (and so skipped its own revoke once
         // the generation moved on) may have minted a token since the revoke above.
         this.mcpRelay.revokeSession(sessionID)
@@ -1793,6 +1805,8 @@ export class SessionBridgeManager {
             await s.proc.closeSession(s.acpSessionId)
           } catch {}
         }
+        // Closing agy's session ended every command it ran.
+        this.dropCommands(s)
         // A start that was in flight when the reset began may have minted a token since the
         // revoke above: revoke again so the next session never shares it.
         this.mcpRelay.revokeSession(sessionID)
@@ -1867,6 +1881,7 @@ export class SessionBridgeManager {
     }
     this.finishControllerWithError(turn, new Error(reason))
     s.activeTurn = undefined
+    this.releaseTurnCommands(s)
     this.notifyChanged(sessionID)
   }
 
@@ -1904,7 +1919,7 @@ export class SessionBridgeManager {
     turn.dispatchedCallIds.clear()
 
     this.closeOpenBlocks(turn)
-    this.finishUnconfirmedNativeTools(turn)
+    this.finishUnconfirmedNativeTools(s, turn)
     const textId = `t_${++turn.partSeq}`
     const meta = local
       ? { providerMetadata: { [this.profileId]: { localStatus: true } } }
@@ -1962,6 +1977,8 @@ export class SessionBridgeManager {
     }
     const snapshot = [...this.sessions.values()]
     for (const s of snapshot) {
+      // Every agy process goes below, and with it every command it ran.
+      this.dropCommands(s)
       if (s.activeTurn) {
         this.finishTurnCleanStop(
           s,
@@ -2129,6 +2146,7 @@ export class SessionBridgeManager {
     s.lastModelId = undefined
     s.lastModeApplied = undefined
     await proc.closeSession(staleId).catch(() => {})
+    this.dropCommands(s)
     this.mcpRelay.revokeSession(s.sessionID)
     if (superseded()) return undefined
     try {
@@ -2333,7 +2351,7 @@ export class SessionBridgeManager {
           cwd: s.cwd,
           lockHold: hold,
           dangerouslySkipPermissions: false,
-          onUpdate: (_sid, update) => this.handleAcpUpdate(s, update),
+          onUpdate: (sid, update) => this.handleAcpUpdate(s, update, sid),
           onPermissionRequest: (params) => this.handlePermissionRequest(s, params),
           onElicitation: (params) => this.handleElicitation(s, params),
           onExit: (code, signal, tail, error) => {
@@ -2546,6 +2564,7 @@ export class SessionBridgeManager {
     s.lastModeApplied = undefined
     s.settlingPrompt = undefined
     s.pendingFreshHandoff = undefined
+    this.dropCommands(s)
     if (s.activeTurn) {
       const turn = s.activeTurn
       this.endSubagentActivity(s, turn, "failed")
@@ -3000,8 +3019,21 @@ export class SessionBridgeManager {
   }
 
   getActivity(sessionID: string): AcpActivitySnapshot {
-    const subagents = this.sessions.get(sessionID)?.activeTurn?.subagents
-    return { items: subagents && !isEphemeralSession(sessionID) ? [...subagents.values()] : [] }
+    if (isEphemeralSession(sessionID)) return { items: [] }
+    const s = this.sessions.get(sessionID)
+    const items: AcpActivityItem[] = [...(s?.activeTurn?.subagents?.values() ?? [])]
+    for (const command of s?.commands?.values() ?? []) {
+      items.push({
+        id: `cmd:${command.id}`,
+        kind: "command",
+        label: activityLine(`$ ${command.command}`, 100),
+        description: activityLine(command.command, 160),
+        startedAt: command.startedAt,
+        toolCount: 0,
+        lastAction: command.background ? "Running in the background" : "Antigravity is waiting for it",
+      })
+    }
+    return { items }
   }
 
   private publishActivity(s: BridgeSession, turn: ActiveTurn): void {
@@ -3153,7 +3185,59 @@ export class SessionBridgeManager {
     } catch {}
   }
 
-  private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate): void {
+  /**
+   * agy's shell commands, tracked per chat whether or not a turn is attached: a background one
+   * outlives its turn, and agy reports its end with no prompt running. Commands inside agy's
+   * subagents (`<conversation>:<call>`) are the subagent's, not tracked here.
+   */
+  private trackCommand(s: BridgeSession, update: AcpSessionUpdate): void {
+    const kind = update.sessionUpdate
+    if (kind !== "tool_call" && kind !== "tool_call_update") return
+    const callId = String(update.toolCallId ?? "")
+    if (!callId || callId.includes(":")) return
+    const known = s.commands?.get(callId)
+    if (isFinalToolStatus(update.status)) {
+      if (known) {
+        s.commands!.delete(callId)
+        this.publishCommands(s)
+      }
+      return
+    }
+    if (known || kind !== "tool_call") return
+    const rawInput = update.rawInput ?? update.args
+    const command = shellCommandOf(update.name, rawInput, update.title)
+    if (command === undefined) return
+    ;(s.commands ??= new Map()).set(callId, { id: callId, command, startedAt: Date.now(), background: isDaemonCommand(rawInput) })
+    this.publishCommands(s)
+  }
+
+  /** Commands still running are nobody's to wait for once their turn ends: they run in the background. */
+  private releaseTurnCommands(s: BridgeSession): void {
+    let changed = false
+    for (const command of s.commands?.values() ?? []) {
+      if (command.background) continue
+      command.background = true
+      changed = true
+    }
+    if (changed) this.publishCommands(s)
+  }
+
+  /** agy's session (and with it every command it ran) is gone. */
+  private dropCommands(s: BridgeSession): void {
+    if (!s.commands?.size) return
+    s.commands.clear()
+    this.publishCommands(s)
+  }
+
+  private publishCommands(s: BridgeSession): void {
+    if (!this.onActivityChanged || isEphemeralSession(s.sessionID)) return
+    try {
+      this.onActivityChanged({ profileId: this.profileId, sessionID: s.sessionID, ...this.getActivity(s.sessionID) })
+    } catch {}
+  }
+
+  private handleAcpUpdate(s: BridgeSession, update: AcpSessionUpdate, _acpSessionId?: string): void {
+    this.trackCommand(s, update)
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
@@ -3265,6 +3349,7 @@ export class SessionBridgeManager {
               proc.killImmediate()
             }
           }
+          this.dropCommands(s)
 
           this.finishTurnCleanStop(
             s,
@@ -3385,6 +3470,13 @@ export class SessionBridgeManager {
           providerExecuted: true,
           providerMetadata: { [this.profileId]: { acp: true } },
         })
+        // A background command never holds the turn (a steered message's hand-over, relayed
+        // calls, the turn's end): its card closes now, and Running now follows it until it ends.
+        if (s.commands?.get(callId)?.background && !isFinalToolStatus(status)) {
+          this.settleNativeTool(turn, callId, { status: "background", message: "Started in the background. It shows in Running now until it ends." })
+          this.handOver(s, turn)
+          return
+        }
       }
 
       if (status === "completed" || status === "failed" || status === "error" || status === "cancelled") {
@@ -3445,8 +3537,20 @@ export class SessionBridgeManager {
     })
   }
 
-  private finishUnconfirmedNativeTools(turn: ActiveTurn): void {
+  private finishUnconfirmedNativeTools(s: BridgeSession, turn: ActiveTurn): void {
     for (const [toolCallId, toolName] of turn.activeNativeTools) {
+      // A command agy still runs as its turn ends is not lost: it carries on in the background.
+      if (s.commands?.has(toolCallId)) {
+        this.emitPart(turn, {
+          type: "tool-result",
+          toolCallId: nativeToolPartId(toolCallId),
+          toolName,
+          result: { status: "background", message: "Still running in the background. It shows in Running now until it ends." },
+          isError: false,
+          providerMetadata: { [this.profileId]: { acp: true } },
+        })
+        continue
+      }
       this.emitPart(turn, {
         type: "tool-result",
         toolCallId: nativeToolPartId(toolCallId),
@@ -3460,6 +3564,7 @@ export class SessionBridgeManager {
       })
     }
     turn.activeNativeTools.clear()
+    this.releaseTurnCommands(s)
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
@@ -3489,7 +3594,7 @@ export class SessionBridgeManager {
     turn.dispatchedCallIds.clear()
 
     this.closeOpenBlocks(turn)
-    this.finishUnconfirmedNativeTools(turn)
+    this.finishUnconfirmedNativeTools(s, turn)
 
     const stopReason = turn.promptResult?.stopReason
     const unified: LanguageModelV3FinishReason["unified"] =
@@ -4506,6 +4611,7 @@ export class SessionBridgeManager {
                   s.lastModeApplied = undefined
                   s.settlingPrompt = undefined
                   proc.killImmediate()
+                  bridge.dropCommands(s)
                   bridge.finishTurnCleanStop(
                     s,
                     turn,
@@ -4555,7 +4661,10 @@ export class SessionBridgeManager {
 
               s.lastError = error.message
               bridge.finishControllerWithError(turn, error)
-              if (s.activeTurn === turn) s.activeTurn = undefined
+              if (s.activeTurn === turn) {
+                s.activeTurn = undefined
+                bridge.releaseTurnCommands(s)
+              }
               bridge.notifyChanged(sessionID)
             })
         }

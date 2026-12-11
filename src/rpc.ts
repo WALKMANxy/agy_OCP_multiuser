@@ -128,7 +128,7 @@ const activityItemsSchema = {
     type: "object",
     properties: {
       id: { type: "string" },
-      kind: { type: "string", enum: ["subagent"] },
+      kind: { type: "string", enum: ["subagent", "command"] },
       label: { type: "string" },
       description: { type: "string" },
       startedAt: { type: "number" },

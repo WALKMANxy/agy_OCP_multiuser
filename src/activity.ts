@@ -1,6 +1,7 @@
 export interface AcpActivityItem {
   readonly id: string
-  readonly kind: "subagent"
+  /** An agy subagent, or a shell command agy started (shown until agy reports its end). */
+  readonly kind: "subagent" | "command"
   readonly label: string
   readonly description: string
   readonly startedAt: number

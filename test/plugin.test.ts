@@ -618,19 +618,21 @@ describe("SessionBridgeManager native ACP tool results", () => {
   })
 
   test("marks an unfinished tool as unknown with its original name when the turn ends", async () => {
+    // Not a shell command: a command still running carries on in the background (session-host tests).
     const parts = await streamToolUpdates([
-      { sessionUpdate: "tool_call", toolCallId: "run", name: "run_command", status: "pending", rawInput: { CommandLine: "pwd" } },
-      { sessionUpdate: "tool_call_update", toolCallId: "run", status: "in_progress", kind: "execute" },
+      { sessionUpdate: "tool_call", toolCallId: "web", name: "search_web", kind: "fetch", status: "pending", rawInput: { query: "x" } },
+      { sessionUpdate: "tool_call_update", toolCallId: "web", status: "in_progress", kind: "fetch" },
     ])
 
     const results = parts.filter((p) => p.type === "tool-result")
     expect(results).toHaveLength(1)
     expect(results[0]).toMatchObject({
-      toolCallId: "agy_run",
-      toolName: "bash",
+      toolCallId: "agy_web",
       result: { status: "unknown" },
       isError: true,
     })
+    const call = parts.find((p) => p.type === "tool-call")
+    expect(results[0].toolName).toBe(call.toolName)
     expect(parts.at(-1)?.finishReason?.unified).toBe("stop")
   })
 
