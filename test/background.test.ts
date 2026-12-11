@@ -20,8 +20,11 @@ describe("/bg: move a hung command out of the way", () => {
       const turn = await step(bridge, [user("run the tests", "msg_u1")])
       update(chunk("Running the tests."))
       update(command("c1", "npm test"))
+      // agy waits for it with a timer of its own.
+      update({ sessionUpdate: "tool_call", toolCallId: "t1", name: "schedule", kind: "other", status: "in_progress", rawInput: { DurationSeconds: 60 } })
       expect(bridge.steerSession(SID, "msg_g1", "/bg")).toBe(true)
       await turn.done
+      expect(turn.parts.filter((p) => p.type === "tool-result").map((p) => [p.result.status, p.isError])).toEqual([["background", false], ["left", false]])
       expect(cancels).toEqual([])
       expect(prompts.map((p) => p.text)[1]).toContain("moved this command to the background: `npm test`")
       expect(finishes(turn.parts)).toEqual(["background"])

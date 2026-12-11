@@ -3994,6 +3994,10 @@ export class SessionBridgeManager {
     for (const command of waited) {
       this.settleNativeTool(turn, command.id, { status: "background", message: "Moved to the background. It shows in Running now until it ends." })
     }
+    // What agy was waiting with (a schedule timer, a status check) is no longer this turn's.
+    for (const toolCallId of [...turn.activeNativeTools.keys()]) {
+      this.settleNativeTool(turn, toolCallId, { status: "left", message: "Antigravity stopped waiting here: the command moved to the background." })
+    }
     this.finishTurnCleanStop(s, turn, note, "background", "note")
     this.notifyChanged(s.sessionID)
     return true
