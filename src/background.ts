@@ -54,6 +54,11 @@ export function isLocalCommand(text: string): boolean {
 /** The queued message that wakes an idle chat to show what agy did on its own. */
 export const WAKE_TEXT = "Antigravity reported on background work. Its follow-up is below."
 
+/** A user message the plugin wrote (a wake-up) or answers itself (/btw, /bg): never agy's input. */
+export function isPluginUserText(text: string): boolean {
+  return text.trim() === WAKE_TEXT || isLocalCommand(text)
+}
+
 export const SIDE_USAGE_TEXT =
   "Ask with /btw followed by your question. It's answered beside the conversation, without interrupting Antigravity."
 export const SIDE_NOT_RUNNING_TEXT =

@@ -273,3 +273,84 @@ describe("Stop spares background work", () => {
     }
   })
 })
+
+describe("wake-ups", () => {
+  const WAKE = "Antigravity reported on background work. Its follow-up is below."
+
+  test("agy reporting a background command's end with no turn wakes the chat; the woken turn shows it without prompting agy", async () => {
+    const { bridge, prompts, update, wakes } = makeHost({ wakeDelayMs: 5 })
+    try {
+      const turn = await step(bridge, [user("start the server", "msg_u1")])
+      update(command("c1", "npm run dev", { IsDaemon: true }))
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await turn.done
+      update(commandEnd("c1", "npm run dev"))
+      update(chunk("The dev server "))
+      update(chunk("exited with code 0."))
+      expect(wakes).toEqual([])
+      await tick(30)
+      expect(wakes).toEqual([`${SID}:${WAKE}`])
+      const woken = await step(bridge, [user("start the server", "msg_u1"), reply("started"), user(WAKE, "msg_w1")])
+      await woken.done
+      expect(texts(woken.parts)).toEqual(["The dev server exited with code 0."])
+      expect(woken.parts.find((p) => p.type === "finish")?.providerMetadata?.["antigravity-acp"]).toEqual({ acp: true })
+      expect(prompts).toHaveLength(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("the user's own message coming first: agy's report opens that reply", async () => {
+    const { bridge, prompts, update } = makeHost({ wakeDelayMs: 10_000 })
+    try {
+      const turn = await step(bridge, [user("start the server", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await turn.done
+      update(chunk("The dev server exited."))
+      const next = await step(bridge, [user("start the server", "msg_u1"), reply("started"), user("what now?", "msg_u2")])
+      update(chunk("Restart it."))
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await next.done
+      expect(prompts.map((p) => p.text)).toEqual(["start the server", "what now?"])
+      expect(texts(next.parts)).toEqual(["The dev server exited.", "Restart it."])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("the reply to the plugin's Stop prompt isn't shown; a background command ending after it is", async () => {
+    const { bridge, prompts, update, wakes } = makeHost({ wakeDelayMs: 5 })
+    try {
+      const turn = await step(bridge, [user("start the server", "msg_u1")])
+      update(command("c1", "npm run dev", { IsDaemon: true }))
+      await bridge.handleInterrupt(SID, "Interrupted by user", "cancelled")
+      await turn.done
+      update(chunk("Stopped."))
+      await tick(30)
+      expect(wakes).toEqual([])
+      update(commandEnd("c1", "npm run dev"))
+      update(chunk("The dev server exited."))
+      await tick(30)
+      expect(wakes).toHaveLength(1)
+      prompts[1].resolve({ stopReason: "end_turn" })
+      const woken = await step(bridge, [user("start the server", "msg_u1"), user(WAKE, "msg_w1")])
+      await woken.done
+      expect(texts(woken.parts)).toEqual(["The dev server exited."])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("the wake-up message and /btw never reach agy in a handoff's history", async () => {
+    const { buildTextOnlyHandoffPromptBlocks } = await import("../src/history-sanitizer.js")
+    const blocks = buildTextOnlyHandoffPromptBlocks([
+      user("build it"), user(WAKE), user("/btw is it done?"), user("/bg"), user("next step"),
+    ] as any)
+    const text = blocks.map((b: any) => b.text).join("\n")
+    expect(text).toContain("build it")
+    expect(text).toContain("next step")
+    expect(text).not.toContain(WAKE)
+    expect(text).not.toContain("/btw")
+    expect(text).not.toContain("/bg")
+  })
+})

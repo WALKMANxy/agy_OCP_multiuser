@@ -1,3 +1,4 @@
+import { isPluginUserText } from "./background.js"
 import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
@@ -857,7 +858,7 @@ export function findUnansweredForeignCheckpoint(messages: readonly any[], provid
 }
 
 /** Plain text of a message in either OpenCode's or the AI SDK's shape (text parts only). */
-function plainMessageText(msg: any): string {
+export function plainMessageText(msg: any): string {
   if (typeof msg?.content === "string") return msg.content.trim()
   if (!Array.isArray(msg?.content)) return ""
   return msg.content
@@ -1022,6 +1023,8 @@ export function buildTextOnlyHandoffPromptBlocks(
     // Local plugin status/cooldown notices are harness output, not conversation
     // history — never send them upstream as `[Historical assistant]` lines.
     if (isLocalStatusMessage(msg as any)) continue
+    // Nor the plugin's own messages (a wake-up) or ones it answers itself (/btw, /bg).
+    if (msg.role === "user" && isPluginUserText(plainMessageText(msg))) continue
     const collecting = collected <= budget
     if (!collecting && !startsLikeCheckpoint(msg)) continue
     const text = extractHistoryText(msg)

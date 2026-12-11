@@ -4,7 +4,9 @@ import {
   isDaemonCommand,
   isFinalToolStatus,
   shellCommandOf,
+  isPluginUserText,
   stopPromptText,
+  WAKE_TEXT,
   type RunningCommand,
 } from "./background.js"
 import { redactedErrorMessage, redactErrorInPlace, redactSecrets } from "./redact.js"
@@ -51,6 +53,7 @@ import {
   findForeignCheckpointAnnotation,
   findOwnCheckpointAnnotation,
   isCheckpointMessage,
+  plainMessageText,
   type AttachmentOptions,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
@@ -380,6 +383,11 @@ interface BridgeSession {
   commands?: Map<string, RunningCommand>
   /** The plugin's own prompt to agy (Stop or /bg without cancelling), while it runs. */
   quiet?: { readonly releaseOn: ReadonlySet<string>; released: boolean }
+  /**
+   * What agy said while no turn was attached (it reports a background command's end on its own):
+   * shown by the turn that wakes the chat for it, or at the top of the next reply.
+   */
+  idleOutput?: { text: string; wakeRequested: boolean; timer?: ReturnType<typeof setTimeout> }
 }
 
 interface WarmSpare {
@@ -421,8 +429,16 @@ const SETTLING_PROMPT_TIMEOUT_MS = 2000
 const STEER_ATTACH_MS = 15_000
 /** Steered message IDs remembered per chat. */
 const MAX_STEER_IDS = 64
+/** How long agy's own output (with no turn attached) must be quiet before the chat is woken for it. */
+const WAKE_DELAY_MS = 1500
 
 /** A CLI slash command such as `/compact` (not a path like `/src/x.ts`). */
+/** The request OpenCode runs for the plugin's wake-up message (that message is its last). */
+function isWakeRequest(prompt: LanguageModelV3CallOptions["prompt"]): boolean {
+  const last = prompt.filter((m) => m.role !== "system").at(-1)
+  return last?.role === "user" && plainMessageText(last).trim() === WAKE_TEXT
+}
+
 function isSlashCommand(text: string): boolean {
   return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
 }
@@ -791,6 +807,9 @@ export class SessionBridgeManager {
   private readonly relayNativeWaitMs: number
   private readonly compactionWaitMs: number
   private readonly steerAttachMs: number
+  private readonly wakeDelayMs: number
+  /** Queues a message that starts a turn in an idle chat (OpenCode's synthetic input). */
+  private readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
   private readonly profileId: string
   private readonly wslInterop: {
     readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -834,6 +853,10 @@ export class SessionBridgeManager {
       readonly compactionWaitMs?: number
       /** How long a step ended for a steered message waits for OpenCode's next request (tests). */
       readonly steerAttachMs?: number
+      /** Wakes an idle chat with a queued message, to show what agy did on its own. */
+      readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
+      /** How long agy's own output must be quiet before the chat is woken (tests). */
+      readonly wakeDelayMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -904,6 +927,8 @@ export class SessionBridgeManager {
     this.relayNativeWaitMs = options?.relayNativeWaitMs ?? RELAY_NATIVE_WAIT_MS
     this.compactionWaitMs = options?.compactionWaitMs ?? COMPACTION_WAIT_MS
     this.steerAttachMs = options?.steerAttachMs ?? STEER_ATTACH_MS
+    this.wakeDelayMs = options?.wakeDelayMs ?? WAKE_DELAY_MS
+    this.wakeSession = options?.wakeSession
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
       this.catalog = slot.catalog
@@ -3275,6 +3300,42 @@ export class SessionBridgeManager {
     this.publishCommands(s)
   }
 
+  /**
+   * agy speaks with no turn attached: it reports a background command's end on its own. The text
+   * is kept and, once agy is quiet, the chat is woken to show it. The reply to the plugin's own
+   * Stop prompt is not kept (until a command it left running ends).
+   */
+  private collectIdleOutput(s: BridgeSession, update: AcpSessionUpdate): void {
+    if (update.sessionUpdate !== "agent_message_chunk" || isEphemeralSession(s.sessionID) || this.disposed) return
+    const text = (update.content as { text?: unknown } | undefined)?.text
+    if (typeof text !== "string" || text.length === 0) return
+    if (s.quiet && !s.quiet.released) return
+    const idle = (s.idleOutput ??= { text: "", wakeRequested: false })
+    idle.text += text
+    clearTimeout(idle.timer)
+    idle.timer = setTimeout(() => this.requestWake(s), this.wakeDelayMs)
+    idle.timer.unref?.()
+  }
+
+  private requestWake(s: BridgeSession): void {
+    const idle = s.idleOutput
+    if (!idle || idle.wakeRequested || !idle.text.trim() || s.activeTurn || this.disposed || !this.wakeSession) return
+    idle.wakeRequested = true
+    // A wake that failed is asked for again on agy's next output.
+    this.wakeSession(s.sessionID, WAKE_TEXT).catch(() => {
+      if (s.idleOutput === idle) idle.wakeRequested = false
+    })
+  }
+
+  /** Takes what agy said while no turn was attached (once). */
+  private takeIdleOutput(s: BridgeSession): string {
+    const idle = s.idleOutput
+    if (!idle) return ""
+    clearTimeout(idle.timer)
+    s.idleOutput = undefined
+    return idle.text.trim()
+  }
+
   private publishCommands(s: BridgeSession): void {
     if (!this.onActivityChanged || isEphemeralSession(s.sessionID)) return
     try {
@@ -3330,7 +3391,11 @@ export class SessionBridgeManager {
     }
 
     const turn = s.activeTurn
-    if (!turn || turn.abortedOnApiError || turn.compacting) return
+    if (!turn) {
+      this.collectIdleOutput(s, update)
+      return
+    }
+    if (turn.abortedOnApiError || turn.compacting) return
 
     if (kind === "agent_thought_chunk") {
       const text = (update.content as any)?.text
@@ -3701,7 +3766,7 @@ export class SessionBridgeManager {
   private createImmediateTextStream(
     text: string,
     rawFinish: string,
-    kind: "local" | "digest" = "local",
+    kind: "local" | "digest" | "agy" = "local",
   ): ReadableStream<LanguageModelV3StreamPart> {
     // Local harness statuses (cooldown blocks, restarts, missing CLI), not
     // turns that ran through `agy acp`. Tagged with a localStatus marker so
@@ -3712,7 +3777,7 @@ export class SessionBridgeManager {
     const id = "t_1"
     const localMeta = {
       providerMetadata: {
-        [this.profileId]: kind === "digest" ? { acp: true, compactionDigest: true } : { localStatus: true },
+        [this.profileId]: kind === "digest" ? { acp: true, compactionDigest: true } : kind === "agy" ? { acp: true } : { localStatus: true },
       },
     } as const
     return new ReadableStream<LanguageModelV3StreamPart>({
@@ -3875,7 +3940,8 @@ export class SessionBridgeManager {
     if (own < 0) return
     const fresh = prompt.slice(own + 1).filter((message) => {
       const id = tagged(message)
-      return id !== undefined && !s.steeredMessages?.has(id) && !turn.deliveredSteers?.has(id) && !isCheckpointMessage(message)
+      return id !== undefined && !s.steeredMessages?.has(id) && !turn.deliveredSteers?.has(id) && !isCheckpointMessage(message) &&
+        !isPluginUserText(plainMessageText(message))
     })
     if (fresh.length === 0) return
     const attachments = this.attachmentOptions(s.sessionID, proc)
@@ -4197,6 +4263,11 @@ export class SessionBridgeManager {
             bridge.continueAttachedStep(s, existingTurn)
           })
           return { stream }
+        }
+        // The chat woken to show what agy said on its own: shown as agy's turn, nothing is sent.
+        if (isWakeRequest(options.prompt)) {
+          const said = bridge.takeIdleOutput(s)
+          return { stream: said ? bridge.createImmediateTextStream(said, "background_report", "agy") : bridge.createEmptyStream("background_report") }
         }
         if (existingTurn) {
           // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn
@@ -4718,6 +4789,14 @@ export class SessionBridgeManager {
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           if (options.abortSignal?.aborted) return
+          // What agy said on its own since the last turn opens this reply (the wake-up didn't come first).
+          const said = bridge.takeIdleOutput(s)
+          if (said) {
+            const id = `t_${++turn.partSeq}`
+            bridge.emitPart(turn, { type: "text-start", id, providerMetadata: { [bridge.profileId]: { acp: true } } })
+            bridge.emitPart(turn, { type: "text-delta", id, delta: said })
+            bridge.emitPart(turn, { type: "text-end", id, providerMetadata: { [bridge.profileId]: { acp: true } } })
+          }
           s.pendingFreshHandoff = undefined
           if (compactFor === undefined) return sendPrompt()
           void bridge.compactForCheckpoint(s, turn, proc, acpSessionId, compactFor).then(() => {
