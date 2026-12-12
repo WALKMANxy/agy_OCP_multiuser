@@ -16,6 +16,8 @@ export interface AcpSessionState {
   readonly relayedToolCount: number
   readonly lastError: string | null
   readonly cooldownUntil: number | null
+  /** Only from resetSession / setCodeMode: agy's commands that closing its session stopped. */
+  readonly stoppedCommands?: readonly string[]
 }
 
 /**
@@ -155,6 +157,7 @@ const stateSchema = {
     relayedToolCount: { type: "number" },
     lastError: { anyOf: [{ type: "string" }, { type: "null" }] },
     cooldownUntil: { anyOf: [{ type: "number" }, { type: "null" }] },
+    stoppedCommands: { type: "array", items: { type: "string" } },
   },
   required: [
     "sessionID",
@@ -323,6 +326,20 @@ export const AcpRpc = Rpc.define({
         additionalProperties: false,
       },
       output: usageSchema,
+    },
+    stopCommand: {
+      input: {
+        type: "object",
+        properties: { sessionID: { type: "string" }, profileId: { type: "string" }, id: { type: "string" } },
+        required: ["sessionID", "profileId", "id"],
+        additionalProperties: false,
+      },
+      output: {
+        type: "object",
+        properties: { asked: { type: "boolean" } },
+        required: ["asked"],
+        additionalProperties: false,
+      },
     },
     getActivity: {
       input: { ...sessionIdSchema, required: ["sessionID", "profileId"] },

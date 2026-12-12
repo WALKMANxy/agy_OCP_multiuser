@@ -489,6 +489,10 @@ export default Plugin.define({
           const { force, profileId } = (input ?? {}) as { force?: boolean; profileId?: string }
           return Effect.promise(() => resolveRuntime(profileId).getUsage(Boolean(force)))
         },
+        stopCommand: (input) => {
+          const { sessionID, profileId, id } = input as { sessionID: string; profileId: string; id: string }
+          return Effect.sync(() => ({ asked: runtimes.get(profileId)?.bridge.stopCommand(sessionID, id) ?? false }))
+        },
         getActivity: (input) => {
           const { sessionID, profileId } = input as { sessionID: string; profileId: string }
           return Effect.sync(() => runtimes.get(profileId)?.bridge.getActivity(sessionID) ?? { items: [] })

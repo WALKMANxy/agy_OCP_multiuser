@@ -17,9 +17,12 @@ import {
   SIDE_USAGE_TEXT,
   sideAnswerText,
   sidePromptText,
+  stopCommandPromptText,
+  stoppedCommandsNotice,
   stopPromptText,
   WAKE_TEXT,
   type RunningCommand,
+  type StopCause,
 } from "./background.js"
 import { redactedErrorMessage, redactErrorInPlace, redactSecrets } from "./redact.js"
 import { randomUUID } from "node:crypto"
@@ -226,6 +229,8 @@ export interface SessionPublicState {
   readonly relayedToolCount: number
   readonly lastError: string | null
   readonly cooldownUntil: number | null
+  /** Only from a reset or a Code Mode switch: the commands of agy's it stopped (shown as a warning). */
+  readonly stoppedCommands?: readonly string[]
 }
 
 interface PendingMcpCall {
@@ -408,6 +413,8 @@ interface BridgeSession {
    * shown by the turn that wakes the chat for it, or at the top of the next reply.
    */
   idleOutput?: { text: string; wakeRequested: boolean; timer?: ReturnType<typeof setTimeout> }
+  /** The commands a reset, Code Mode switch or handoff stopped: noted at the top of the next reply. */
+  stoppedNotice?: string
   /** Forks of agy's session answering side questions (/btw), by their ACP session ID: the answer so far. */
   sideSessions?: Map<string, { text: string }>
   /** /btw (and /bg) messages the plugin took with "send now", by inbox ID, until OpenCode delivers them. */
@@ -463,6 +470,8 @@ const MAX_STEER_IDS = 64
 const WAKE_DELAY_MS = 1500
 /** How long a side question (/btw) may take before the chat stops waiting for it. */
 const SIDE_QUESTION_MS = 180_000
+/** Stop on the same command again within this is not sent again (agy is still on it). */
+const STOP_REASK_MS = 15_000
 /** How long a reply's end waits for side answers added to it before saying they're late. */
 const SIDE_APPEND_WAIT_MS = 20_000
 /** How long a turn may go without output from agy before the reply gets a notice (nothing is stopped). */
@@ -498,6 +507,11 @@ function wakeTail(
     return typeof id !== "string" || !answered?.has(id)
   })
   return fresh.length === 0 ? "only" : "mixed"
+}
+
+/** A reset's state, with the commands it stopped when there were any (the GUI warns with them). */
+function withStopped(state: SessionPublicState, stopped: readonly string[]): SessionPublicState {
+  return stopped.length ? { ...state, stoppedCommands: [...stopped] } : state
 }
 
 function isSlashCommand(text: string): boolean {
@@ -1695,8 +1709,8 @@ export class SessionBridgeManager {
       }
     }
     // Reset ACP session so agy re-fetches MCP tools/list cleanly on next turn
-    await this.resetSession(sessionID)
-    return this.getState(sessionID)
+    const reset = await this.resetSession(sessionID, "codeMode")
+    return withStopped(this.getState(sessionID), reset.stoppedCommands ?? [])
   }
 
   private async claimReset(s: BridgeSession): Promise<(() => void) | undefined> {
@@ -1721,10 +1735,11 @@ export class SessionBridgeManager {
     }
   }
 
-  async resetSession(sessionID: string): Promise<SessionPublicState> {
+  async resetSession(sessionID: string, cause: StopCause = "reset"): Promise<SessionPublicState> {
     // The replaced agy session must not keep calling OpenCode tools with its token.
     this.mcpRelay.revokeSession(sessionID)
     const s = this.sessions.get(sessionID)
+    let stopped: string[] = []
     if (s) {
       if (s.activeTurn) this.endSubagentActivity(s, s.activeTurn, "cancelled")
       let claim = s.hold?.ref()
@@ -1771,6 +1786,7 @@ export class SessionBridgeManager {
             return this.getState(sessionID)
           }
         }
+        stopped = this.noteStoppedCommands(s, cause)
         await this.handleInterrupt(sessionID, "Session reset by user", "cancelled", "force")
         if (s.proc) {
           const proc = s.proc
@@ -1806,7 +1822,17 @@ export class SessionBridgeManager {
       }
     }
     this.notifyChanged(sessionID)
-    return this.getState(sessionID)
+    return withStopped(this.getState(sessionID), stopped)
+  }
+
+  /**
+   * Closing agy's session ends every command it runs (probe 8). Records them so the next reply
+   * says so (and returns them for the GUI's warning).
+   */
+  private noteStoppedCommands(s: BridgeSession, cause: StopCause): string[] {
+    const names = [...(s.commands?.values() ?? [])].map((c) => c.command)
+    if (names.length) s.stoppedNotice = stoppedCommandsNotice(names, cause)
+    return names
   }
 
   async deleteSession(sessionID: string): Promise<void> {
@@ -1871,6 +1897,7 @@ export class SessionBridgeManager {
             throw err
           }
         }
+        this.noteStoppedCommands(s, "handoff")
         await this.handleInterrupt(sessionID, "Session reset for handoff", "cancelled", "force")
         const settling = s.settlingPrompt
         if (settling) {
@@ -3169,7 +3196,12 @@ export class SessionBridgeManager {
         description: activityLine(command.command, 160),
         startedAt: command.startedAt,
         toolCount: 0,
-        lastAction: command.background ? "Running in the background" : "Antigravity is waiting for it",
+        lastAction:
+          command.stopAskedAt !== undefined
+            ? "Asked Antigravity to stop it"
+            : command.background
+              ? "Running in the background"
+              : "Antigravity is waiting for it",
       })
     }
     return { items }
@@ -3352,15 +3384,15 @@ export class SessionBridgeManager {
    * ends the running prompt for it at once. Its own reply is not shown, until one of `releaseOn`
    * (commands that were left running) ends: agy's report on that is the user's to see.
    */
-  private sendQuietPrompt(s: BridgeSession, text: string, releaseOn: readonly string[], quietReply = true): void {
+  private sendQuietPrompt(s: BridgeSession, text: string, releaseOn: readonly string[], quietReply = true): boolean {
     const proc = s.proc
     const acpSessionId = s.acpSessionId
-    if (!proc || proc.isClosed || !acpSessionId) return
+    if (!proc || proc.isClosed || !acpSessionId) return false
     let pending: Promise<AcpPromptResult>
     try {
       pending = proc.prompt(acpSessionId, [{ type: "text", text }])
     } catch {
-      return
+      return false
     }
     const quiet = { releaseOn: new Set(releaseOn), released: !quietReply }
     s.quiet = quiet
@@ -3368,6 +3400,41 @@ export class SessionBridgeManager {
       if (s.quiet === quiet) s.quiet = undefined
     }
     pending.then(done, done)
+    return true
+  }
+
+  /**
+   * Stop on one command in Running now. ACP can't kill a single command (session/cancel kills
+   * them all), so agy is asked to, as Stop does: best effort. With no turn running, in a prompt
+   * of its own whose reply isn't shown; in a running turn, the turn carries on in that prompt
+   * (agy ends the running one for it, probe 2). False when agy can't be asked now.
+   */
+  stopCommand(sessionID: string, entryId: string): boolean {
+    const s = this.sessions.get(sessionID)
+    const target = s?.commands?.get(entryId.startsWith("cmd:") ? entryId.slice(4) : entryId)
+    if (!s || !target || isEphemeralSession(sessionID) || s.resetLock) return false
+    const proc = s.proc
+    const acpSessionId = s.acpSessionId
+    if (!proc || proc.isClosed || !acpSessionId) return false
+    const now = Date.now()
+    if (target.stopAskedAt !== undefined && now - target.stopAskedAt < STOP_REASK_MS) return true
+    const others = [...s.commands!.values()].filter((c) => c !== target)
+    const turn = s.activeTurn
+    if (turn) {
+      if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
+      let pending: Promise<AcpPromptResult>
+      try {
+        pending = proc.prompt(acpSessionId, [{ type: "text", text: stopCommandPromptText(target, others, true, now) }])
+      } catch {
+        return false
+      }
+      turn.watchPrompt(pending)
+    } else if (!this.sendQuietPrompt(s, stopCommandPromptText(target, others, false, now), others.map((c) => c.id))) {
+      return false
+    }
+    target.stopAskedAt = now
+    this.publishCommands(s)
+    return true
   }
 
   /** `session/cancel`, unless background commands run: it would kill them too (the prompt ends anyway). */
@@ -5228,6 +5295,10 @@ export class SessionBridgeManager {
 
         const stream = bridge.createBoundStream(s, turn, options.abortSignal, () => {
           if (options.abortSignal?.aborted) return
+          // Commands a reset, Code Mode switch or handoff stopped: said first, as the plugin's note.
+          const stoppedNotice = s.stoppedNotice
+          s.stoppedNotice = undefined
+          if (stoppedNotice) bridge.addNote(turn, stoppedNotice)
           // What agy said on its own since the last turn opens this reply (the wake-up didn't come first).
           const said = bridge.takeIdleOutput(s)
           if (said) {

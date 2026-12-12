@@ -36,6 +36,7 @@ import {
 } from "./rpc.js"
 import {
   formatActivityElapsed,
+  stoppedCommandsText,
   type AcpActivityChanged,
   type AcpActivitySnapshot,
 } from "./activity.js"
@@ -395,6 +396,11 @@ const css = `
   font-family: var(--font-mono, monospace);
 }
 
+.agy-activity-stop {
+  grid-column: 1 / -1;
+  justify-self: end;
+}
+
 .agy-mode-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -447,6 +453,10 @@ const css = `
   font-size: 11.5px;
   line-height: 15px;
   color: var(--v2-text-text-muted, #9a9a9a);
+}
+
+.agy-hint-warn {
+  color: var(--v2-text-text-warning, #d9a13b);
 }
 
 .agy-switch-row {
@@ -869,6 +879,10 @@ interface AcpRpcClient {
     input: { readonly sessionID: string; readonly profileId: string },
     options?: RpcCallOptions,
   ): Promise<AcpActivitySnapshot>
+  stopCommand(
+    input: { readonly sessionID: string; readonly profileId: string; readonly id: string },
+    options?: RpcCallOptions,
+  ): Promise<{ readonly asked: boolean }>
   listProfiles(
     input: Record<string, never>,
     options?: RpcCallOptions,
@@ -1821,6 +1835,8 @@ export default Plugin.define({
       })
       const activityIds = () => [...activityById().keys()]
       const hasActivity = createMemo(() => activityById().size > 0)
+      // agy's commands: switching OpenCode tools closes agy's session, which stops them all.
+      const runningCommandCount = createMemo(() => [...activityById().values()].filter((i) => i.kind === "command").length)
       // Folded until opened; the elapsed clock ticks only while the open list shows anything.
       const [runningOpen, setRunningOpen] = createSignal(false)
       const ticking = createMemo(() => hasActivity() && runningOpen())
@@ -1980,17 +1996,43 @@ export default Plugin.define({
           )
           updateSessionState(sid, pid, next, gen)
           if (pluginDefaults().rememberLast) void refreshPluginDefaults(dir)
+          const stopped = stoppedCommandsText(next.stoppedCommands)
           ctx.toast.show({
             title: nextCodeMode ? "OpenCode tools on" : "OpenCode tools off",
-            description: nextCodeMode
-              ? "OpenCode subagents, execute, web tools and MCP are relayed to agy. This chat continues in a fresh agy session with a text handoff of the conversation."
-              : "agy keeps only its own tools (questions still work). This chat continues in a fresh agy session with a text handoff of the conversation.",
-            variant: "success",
+            description:
+              (nextCodeMode
+                ? "OpenCode subagents, execute, web tools and MCP are relayed to agy. This chat continues in a fresh agy session with a text handoff of the conversation."
+                : "agy keeps only its own tools (questions still work). This chat continues in a fresh agy session with a text handoff of the conversation.") +
+              (stopped ? ` ${stopped}` : ""),
+            variant: stopped ? "default" : "success",
+            ...(stopped ? { duration: 10_000 } : {}),
           })
         } catch (err) {
           setActionError(fmtErr(err))
         } finally {
           setCodeModeSaving(false)
+        }
+      }
+
+      const handleStopCommand = async (id: string) => {
+        setActionError(null)
+        try {
+          const res = await getRpc().stopCommand({ sessionID: sessionID(), profileId: profileId(), id }, buildOpts(directory()))
+          ctx.toast.show(
+            res.asked
+              ? {
+                  title: "Asked Antigravity to stop this command",
+                  description: "Not guaranteed: agy stops it with its own task tool. The row goes away once the command ends.",
+                  variant: "default",
+                }
+              : {
+                  title: "Antigravity can't be asked right now",
+                  description: "The command may have ended, or agy is between steps. Try again in a moment.",
+                  variant: "error",
+                },
+          )
+        } catch (err) {
+          setActionError(fmtErr(err))
         }
       }
 
@@ -2084,6 +2126,16 @@ export default Plugin.define({
                       <Show when={item()?.lastAction}>
                         {(action) => <span class="agy-activity-action" title={action()}>{action()}</span>}
                       </Show>
+                      <Show when={item()?.kind === "command"}>
+                        <button
+                          type="button"
+                          class="agy-usage-refresh agy-activity-stop"
+                          title="Ask Antigravity to stop this command (not guaranteed); its other commands keep running"
+                          onClick={() => void handleStopCommand(id)}
+                        >
+                          Stop
+                        </button>
+                      </Show>
                     </div>
                   )
                 }}
@@ -2144,6 +2196,11 @@ export default Plugin.define({
                 <span id={bridgeHintId} class="agy-hint">
                   {OPENCODE_TOOLS_HINT}
                 </span>
+                <Show when={runningCommandCount() > 0}>
+                  <span class="agy-hint agy-hint-warn" role="note">
+                    {`Switching stops the ${runningCommandCount() === 1 ? "command" : `${runningCommandCount()} commands`} Antigravity is running (see Running now).`}
+                  </span>
+                </Show>
               </div>
               <AgySwitch
                 checked={codeModeEnabled()}
@@ -2388,7 +2445,12 @@ export default Plugin.define({
             buildOpts(target.directory),
           )
           updateSessionState(target.sessionID, pid, next, gen)
-          ctx.toast.show({ title: "Antigravity ACP session reset", variant: "success" })
+          const stopped = stoppedCommandsText(next.stoppedCommands)
+          ctx.toast.show(
+            stopped
+              ? { title: "Antigravity ACP session reset", description: stopped, variant: "default", duration: 10_000 }
+              : { title: "Antigravity ACP session reset", variant: "success" },
+          )
         },
       }),
     )

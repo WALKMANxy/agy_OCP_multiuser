@@ -9,6 +9,8 @@ export interface RunningCommand {
   readonly daemon: boolean
   /** A daemon, started with no turn attached, still running when its turn ended, or moved (/bg). */
   background: boolean
+  /** When the user last asked agy to stop it (Stop in Running now). */
+  stopAskedAt?: number
 }
 
 function oneLine(text: string, limit: number): string {
@@ -127,6 +129,31 @@ export function silenceNotice(running: readonly RunningCommand[], silentMs: numb
     `No output from Antigravity for ${formatActivityElapsed(silentMs)}.${what} Nothing was stopped. ` +
     `To ask without interrupting, send /btw with your question with Send now.${bg} To end this answer, press Stop.`
   )
+}
+
+/**
+ * The prompt for Stop on one command in Running now: agy has no ACP method to kill one command,
+ * so it is asked to (manage_task). In a running turn agy carries on afterwards.
+ */
+export function stopCommandPromptText(target: RunningCommand, others: readonly RunningCommand[], inTurn: boolean, now = Date.now()): string {
+  const keep = others.length ? ` Leave the other commands running, do not kill or check them: ${describe(others, now)}.` : ""
+  const then = inTurn ? " Then carry on with the current request." : " Then end your turn with one short sentence."
+  return `[OpenCode: the user pressed Stop on one command.] Kill only this command with manage_task: ${describe([target], now)}.${keep}${then}`
+}
+
+/** Why agy's commands were stopped, in the words of the notice the next reply gets. */
+export type StopCause = "reset" | "codeMode" | "handoff"
+
+const STOP_CAUSES: Record<StopCause, string> = {
+  reset: "the Antigravity session was reset",
+  codeMode: "switching OpenCode tools starts a fresh Antigravity session",
+  handoff: "this chat continues in a fresh Antigravity session after another model's turn",
+}
+
+/** The notice a reply gets when a reset, a Code Mode switch or a handoff stopped agy's commands. */
+export function stoppedCommandsNotice(commands: readonly string[], cause: StopCause): string {
+  const list = commands.map((c) => `\`${oneLine(c, 160)}\``).join(", ")
+  return `Stopped ${commands.length === 1 ? "a command" : `${commands.length} commands`} Antigravity was running, because ${STOP_CAUSES[cause]}: ${list}. Ask Antigravity to start ${commands.length === 1 ? "it" : "them"} again if needed.`
 }
 
 /** A side question's answer as shown in the chat (with the question when it isn't right below it). */
