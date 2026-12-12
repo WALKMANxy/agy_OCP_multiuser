@@ -62,8 +62,9 @@ outside. Scripts and logs: `D:\coding\wt\probes\agy` (not part of the repo).
 ### 3.1 Commands are the chat's, not the turn's
 Every `run_command` agy starts is tracked per chat (`BridgeSession.commands`) from its
 `tool_call` to its final `tool_call_update`, whether or not a turn is attached. A command is
-**background** when agy started it as a daemon (`IsDaemon`), when it was still running as its
-turn ended, or when the user moved it (`/bg`). Running now lists commands next to subagents and
+**background** when agy started it as a daemon (`IsDaemon`), when agy started it with no turn
+attached (its own report turn), when it was still running as its turn ended, or when the user
+moved it (`/bg`). Only commands the running turn has open count as "waited on". Running now lists commands next to subagents and
 keeps background ones after the turn, until agy reports their end.
 
 A background command's card closes at once ("Started in the background"): it no longer holds
@@ -79,13 +80,22 @@ the step for a steered message, relayed OpenCode calls, or the turn's end.
 - A new request superseding a running turn sends nothing extra when background work runs: its
   own prompt supersedes the old one natively. The 2-second "settle" wait (which could end in
   killing the process) is skipped, since nothing was cancelled.
-- "OpenCode finished without continuing" and the steer-continuation bound use the same rule.
+- "OpenCode finished without continuing" and the steer-continuation bound use the same rule
+  (their prompt says "OpenCode stopped this request", not "the user pressed Stop").
+- Quota errors end the turn the same way: with background work running there is no cancel.
+
+**Held-open turns.** A prompt sent while a non-daemon command lives (the Stop prompt, the `/bg`
+prompt, or the user's next message) stays open in agy until that command ends (probes 2, 8).
+So a turn ends on its own once the commands it holds open are background, nothing of its own is
+open, and agy has been quiet for 15 s. agy's later output for it arrives as a wake-up.
 
 ### 3.3 Wake-ups
 Output agy produces while no turn is attached is collected per chat. After a short quiet
 spell the chat is woken with a queued synthetic message (`ctx.session.synthetic`, as the
 Claude plugin does); the woken turn shows the output and sends nothing to agy. If the user's
-own message comes first, the output opens that reply instead. Output of the plugin's own Stop
+own message comes first, or is queued with the wake-up, the output opens that reply and the
+user's message is sent; messages an earlier turn already sent (a Stop with no reply yet) are
+not sent again. Output of the plugin's own Stop
 prompt is dropped, until a background command ends.
 
 ### 3.4 `/btw <question>`: ask without interrupting
@@ -93,6 +103,8 @@ prompt is dropped, until a background command ends.
   same model, `default` mode; every approval or question from the fork is refused), with the
   live state the fork can't see (the commands running, for how long, quiet for how long). The
   fork is closed afterwards. The main conversation never sees the question or the answer.
+  Updates, approvals and questions from any session other than the chat's own (a fork that
+  timed out, before its close lands) are dropped or refused.
 - Sent with **Send now** during a turn: asked at once; the answer is added to the running reply
   between blocks as soon as it comes. As a normal message (idle, or queued): answered as a local
   reply. The `/btw` message never reaches agy's main conversation, and side answers and notices
@@ -102,8 +114,10 @@ prompt is dropped, until a background command ends.
 ### 3.5 `/bg`: move a hung command out of the way
 Sent with **Send now** while agy waits on a command: the commands the turn waits on become
 background, agy gets a prompt saying not to wait for them (carry on or end the turn; it will be
-told when they end), and OpenCode's turn ends at once with a note naming them. agy's follow-up
-when they end comes as a wake-up. Otherwise the reply says there is nothing to move.
+told when they end), and OpenCode's turn ends at once with a note naming them. agy's reply to
+that prompt and its follow-up when they end come as wake-ups. With no stream attached (OpenCode
+detached) `/bg` is not taken, so it is delivered as a message and answered by a local reply: ask
+again if the commands are still waited on, otherwise nothing to move.
 
 ### 3.6 Watchdog notice
 A turn with no output from agy for 5 minutes (not waiting on an approval or on OpenCode) gets
@@ -115,13 +129,42 @@ one notice in the reply: what runs and for how long, that nothing was stopped, a
 Each phase: its own commits on `feat/session-host`, tests that fail on the old code where
 behaviour changes, a fresh reviewer before merging into `dev`.
 
-0. **Probes and this doc.**
-1. **Commands per chat**: routing by ACP session ID, command tracking, background cards close
-   at once, Running now lists commands.
-2. **Stop spares background work** (3.2).
-3. **Wake-ups** for output with no turn (3.3).
-4. **`/btw`** on a fork (3.4).
-5. **`/bg`** and the **watchdog notice** (3.5, 3.6).
+0. **Probes and this doc.** Done.
+1. **Commands per chat**: command tracking, background cards close at once, Running now lists
+   commands. Done.
+2. **Stop spares background work** (3.2). Done.
+3. **Wake-ups** for output with no turn (3.3). Done.
+4. **`/btw`** on a fork, with routing by ACP session ID (3.4). Done.
+5. **`/bg`** and the **watchdog notice** (3.5, 3.6). Done; `/bg` also closes the cards agy was
+   waiting with (a `schedule` timer), found live.
+
+### Live check (real agy 1.5.29, native, through the plugin's own bridge code)
+Scripts `live-bridge.ts` and `live-bg.ts` in the probes folder drive `SessionBridgeManager` with
+the real `AcpProcess`:
+- A daemon command: its card closed at once ("Started in the background"), Running now listed it.
+- `/btw` with Send now during a waited 2-minute command: answered from the fork inside the running
+  reply, naming both commands correctly; agy's main prompt was not touched.
+- Stop with the daemon running: no `session/cancel`; the daemon kept ticking (36 to 51 in 15 s);
+  agy killed the waited command itself (`manage_task`) within 2 s and Running now dropped it.
+- The daemon's end: agy reported on its own, the chat was woken, the woken turn showed the report.
+- `/bg` on a waited command: the turn ended at once (chat idle), the command kept running to its
+  end, and agy's follow-up (the answer to the original question) came as a wake-up.
+- Not checked live: the 5-minute watchdog (unit-tested with a short bound), the WSL profile,
+  and OpenCode's own UI (the GUI and the synthetic wake-up message inside OpenCode).
+
+### Review
+A fresh reviewer read `dev..HEAD` (code only). Fixed, each with a test that fails on the old code
+(`test/review-fixes.test.ts`, the updated `/bg` test):
+- Stop could ask agy to kill commands agy started with no turn attached: they are background now,
+  and "waited on" is only the running turn's open commands.
+- A wake-up queued with the user's message dropped the user's message.
+- After `/bg`, all of agy's output was hidden until the moved command ended.
+- A `/btw` fork that timed out was treated as the main session (its approvals allowed).
+- The turn after Stop or `/bg` stayed open while a waited command lived (held-open turns, 3.2).
+- Quota errors sent `session/cancel`, killing background work.
+- Smaller: idle output and quiet state are cleared on reset, process exit and handoff; turn
+  timers are cleared on every end; side answers are flushed before an error ends the stream;
+  `ctx.session.synthetic` is checked before use.
 
 ## 5. Known limits and open questions
 - **Explicit restarts still kill.** Reset, deleting the chat, switching Code Mode (a new ACP
@@ -133,7 +176,9 @@ behaviour changes, a fresh reviewer before merging into `dev`.
   the same request; left out.
 - **OpenCode tools while idle**: a self-started agy turn calling OpenCode's tools (Code Mode)
   gets an error, as before (no request to run them in).
-- **Fork sessions** stay in agy's own conversation list (ACP has no delete).
+- **Fork sessions** stay in agy's own conversation list (ACP has no delete). Whether a fork
+  made with `mcpServers: []` keeps the parent's MCP servers is not probed; the fork refuses
+  every approval either way.
 - `/btw` and `/bg` are typed commands; Running now has no buttons for them (the GUI is built into
   `dist`, which is not rebuilt here).
 - Measured on native Windows only. WSL runs the same agy over a pipe; not probed separately.
