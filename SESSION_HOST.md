@@ -125,16 +125,17 @@ one notice in the reply: what runs and for how long, that nothing was stopped, a
 (`/btw`, `/bg`, Stop). Nothing is killed. Another notice comes only after agy spoke again.
 
 ### 3.7 Warning before work is stopped
-Reset, deleting the chat, the Code Mode switch and a handoff after another model's turn close
-agy's session, and closing it ends every command it runs (probe 8). They still do; the user is
+Reset, deleting the chat, the Code Mode switch, a handoff after another model's turn and a
+change in OpenCode's tools for the chat (a fresh session with the new tool list) close agy's
+session, and closing it ends every command it runs (probe 8). They still do; the user is
 warned (no confirmation dialog):
 - **Before, in the popover:** while agy runs commands, the OpenCode tools switch says that
   switching stops them (Running now lists them right above).
 - **At the moment it acts, in the GUI:** `resetSession` and `setCodeMode` return the stopped
   commands (`stoppedCommands`, only when there were any); the toast names them.
 - **In the chat:** the next reply opens with a plugin note naming the stopped commands and why
-  (reset, OpenCode tools switched, or the handoff). For a handoff that is the reply of the very
-  turn that caused it. The note is left out of handoffs like the other plugin notes.
+  (reset, OpenCode tools switched, the handoff, or the tools change). For a handoff or a tools
+  change that is the reply of the very turn that caused it. The note is left out of handoffs like the other plugin notes.
 - Deleting the chat warns nothing: the chat is gone.
 
 This is a field on the existing results plus a note, rather than a new event: the popover
@@ -149,8 +150,14 @@ Every command row in Running now has a Stop button. ACP has no way to kill one c
   for it, probe 2; the prompt says to carry on with the request afterwards).
 - The row then reads "Asked Antigravity to stop it" until agy reports the command's end; the
   toast says it was asked, not guaranteed. A second press within 15 s sends nothing again.
-- Not asked (the toast says so) when the command already ended, agy has no live session, or the
-  turn is between steps (compacting, its prompt settled).
+- agy refusing the prompt (an RPC error) changes nothing: a running turn goes on in its earlier
+  prompt, the row goes back, and Stop can be pressed again at once.
+- A turn held open only by background commands (3.2) gives agy its 15 s again after the ask, so
+  agy's answer lands in the turn.
+- Not asked (the toast says so) when the command already ended, agy has no live session, the
+  turn is between steps (compacting, its prompt settled), or a cancelled prompt is still settling.
+- When agy later reports on its own that the command ended, that report wakes the chat like any
+  other (it is the confirmation the ask worked).
 
 ## 4. Phases
 
