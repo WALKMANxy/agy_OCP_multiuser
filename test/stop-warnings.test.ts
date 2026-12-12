@@ -178,3 +178,95 @@ describe("Stop on one command in Running now", () => {
     }
   })
 })
+
+describe("Stop on one command: review fixes", () => {
+  test("in a running turn, a stop prompt agy refuses leaves the turn on its earlier prompt, and can be asked again", async () => {
+    const { bridge, prompts, update } = makeHost()
+    try {
+      const turn = await step(bridge, [user("run the tests", "msg_u1")])
+      update(command("c2", "npm test"))
+      expect(bridge.stopCommand(SID, "cmd:c2")).toBe(true)
+      const asked = prompts.length
+      prompts.at(-1)!.reject(new Error("RPC error -32603: busy"))
+      await tick(20)
+      expect(bridge.getState(SID).busy).toBe(true)
+      expect(bridge.getState(SID).lastError).toBeNull()
+      expect(commandRows(bridge)).toEqual(["$ npm test | Antigravity is waiting for it"])
+      expect(bridge.stopCommand(SID, "cmd:c2")).toBe(true)
+      expect(prompts.length).toBe(asked + 1)
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await turn.done
+      expect(finishes(turn.parts)).toEqual(["end_turn"])
+      expect(turn.parts.filter((p) => p.type === "error")).toEqual([])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("idle: a refused ask can be made again at once", async () => {
+    const { bridge, prompts } = await withBackgroundServer()
+    try {
+      expect(bridge.stopCommand(SID, "cmd:c1")).toBe(true)
+      const asked = prompts.length
+      prompts.at(-1)!.reject(new Error("RPC error"))
+      await tick()
+      expect(commandRows(bridge)).toEqual(["$ npm run dev | Running in the background"])
+      expect(bridge.stopCommand(SID, "cmd:c1")).toBe(true)
+      expect(prompts.length).toBe(asked + 1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("idle: not asked while a cancelled prompt is still settling", async () => {
+    const { bridge, prompts } = await withBackgroundServer()
+    try {
+      const s = (bridge as any).sessions.get(SID)
+      s.settlingPrompt = new Promise(() => {})
+      const count = prompts.length
+      expect(bridge.stopCommand(SID, "cmd:c1")).toBe(false)
+      expect(prompts.length).toBe(count)
+      s.settlingPrompt = undefined
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a tools refresh that replaces agy's session warns in that reply", async () => {
+    const { bridge, prompts, closed } = await withBackgroundServer()
+    try {
+      ;(bridge as any).sessions.get(SID).acpToolsSignature = "stale-signature"
+      const next = await step(bridge, [user("start the server", "msg_u1"), reply("started"), user("go on", "msg_u2")])
+      await tick()
+      expect(closed.length).toBeGreaterThan(0)
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+      const notes = noteTexts(next.parts)
+      expect(notes).toHaveLength(1)
+      expect(notes[0]).toContain("OpenCode's tools for this chat changed")
+      expect(notes[0]).toContain("`npm run dev`")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+  test("a turn held open only by a moved command doesn't end right after Stop on a command", async () => {
+    const { bridge, prompts, update } = makeHost({ heldQuietMs: 80, wakeDelayMs: 10_000 })
+    try {
+      const first = await step(bridge, [user("run the tests", "msg_u1")])
+      update(command("c1", "npm test"))
+      expect(bridge.steerSession(SID, "msg_g1", "/bg")).toBe(true)
+      await first.done
+      const next = await step(bridge, [user("run the tests", "msg_u1"), reply("moved"), user("/bg", "msg_g1"), reply(""), user("what else?", "msg_u2")])
+      update(chunk("Looking."))
+      await tick(60)
+      expect(bridge.stopCommand(SID, "cmd:c1")).toBe(true)
+      await tick(50)
+      // 110 ms since agy's last output, 50 since the stop prompt: agy gets time to answer it.
+      expect(bridge.getState(SID).busy).toBe(true)
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})

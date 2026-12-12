@@ -302,7 +302,8 @@ interface ActiveTurn {
   /** Bumped for each prompt sent in this turn: only the latest one's result ends the turn. */
   promptSeq?: number
   /** Sends a further prompt's result into this turn (see doStream's watchPrompt). */
-  watchPrompt?: (pending: Promise<AcpPromptResult>, steerId?: string) => void
+  /** `restorable`: agy may refuse this extra prompt and go on in the earlier one (a steer, a Stop on one command). */
+  watchPrompt?: (pending: Promise<AcpPromptResult>, steerId?: string, restorable?: boolean) => void
   /** Steered messages agy has that OpenCode hasn't delivered in a request yet (inbox IDs). */
   awaitingDelivery?: Set<string>
   /**
@@ -2300,6 +2301,7 @@ export class SessionBridgeManager {
     s.acpToolsSignature = undefined
     s.lastModelId = undefined
     s.lastModeApplied = undefined
+    this.noteStoppedCommands(s, "tools")
     await proc.closeSession(staleId).catch(() => {})
     this.dropCommands(s)
     this.mcpRelay.revokeSession(s.sessionID)
@@ -3384,15 +3386,15 @@ export class SessionBridgeManager {
    * ends the running prompt for it at once. Its own reply is not shown, until one of `releaseOn`
    * (commands that were left running) ends: agy's report on that is the user's to see.
    */
-  private sendQuietPrompt(s: BridgeSession, text: string, releaseOn: readonly string[], quietReply = true): boolean {
+  private sendQuietPrompt(s: BridgeSession, text: string, releaseOn: readonly string[], quietReply = true): Promise<AcpPromptResult> | undefined {
     const proc = s.proc
     const acpSessionId = s.acpSessionId
-    if (!proc || proc.isClosed || !acpSessionId) return false
+    if (!proc || proc.isClosed || !acpSessionId) return undefined
     let pending: Promise<AcpPromptResult>
     try {
       pending = proc.prompt(acpSessionId, [{ type: "text", text }])
     } catch {
-      return false
+      return undefined
     }
     const quiet = { releaseOn: new Set(releaseOn), released: !quietReply }
     s.quiet = quiet
@@ -3400,7 +3402,7 @@ export class SessionBridgeManager {
       if (s.quiet === quiet) s.quiet = undefined
     }
     pending.then(done, done)
-    return true
+    return pending
   }
 
   /**
@@ -3420,19 +3422,31 @@ export class SessionBridgeManager {
     if (target.stopAskedAt !== undefined && now - target.stopAskedAt < STOP_REASK_MS) return true
     const others = [...s.commands!.values()].filter((c) => c !== target)
     const turn = s.activeTurn
+    let pending: Promise<AcpPromptResult> | undefined
     if (turn) {
       if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
-      let pending: Promise<AcpPromptResult>
       try {
         pending = proc.prompt(acpSessionId, [{ type: "text", text: stopCommandPromptText(target, others, true, now) }])
       } catch {
         return false
       }
-      turn.watchPrompt(pending)
-    } else if (!this.sendQuietPrompt(s, stopCommandPromptText(target, others, false, now), others.map((c) => c.id))) {
-      return false
+      // agy is on it: a turn held open only by background commands doesn't end before it answers.
+      s.lastOutputAt = now
+      // Refused (an RPC error): the turn goes on in its earlier prompt.
+      turn.watchPrompt(pending, undefined, true)
+    } else {
+      // A cancelled prompt still settling: the next prompt waits for it, so does this one.
+      if (s.settlingPrompt) return false
+      pending = this.sendQuietPrompt(s, stopCommandPromptText(target, others, false, now), others.map((c) => c.id))
+      if (!pending) return false
     }
     target.stopAskedAt = now
+    // A refused ask can be made again at once, and the row stops saying it was asked.
+    pending.catch(() => {
+      if (target.stopAskedAt !== now) return
+      target.stopAskedAt = undefined
+      if (s.commands?.get(target.id) === target) this.publishCommands(s)
+    })
     this.publishCommands(s)
     return true
   }
@@ -5116,7 +5130,7 @@ export class SessionBridgeManager {
         const priorPrompt = new Map<number, number>()
         const settledPrompts = new Map<number, AcpPromptResult>()
         const failedPrompts = new Set<number>()
-        const watchPrompt = (pending: Promise<AcpPromptResult>, steerId?: string) => {
+        const watchPrompt = (pending: Promise<AcpPromptResult>, steerId?: string, restorable = steerId !== undefined) => {
           const prior = turn.promptSeq
           const seq = (turn.promptSeq = (turn.promptSeq ?? 0) + 1)
           if (prior !== undefined) priorPrompt.set(seq, prior)
@@ -5179,17 +5193,17 @@ export class SessionBridgeManager {
                 turn.deliveredSteers?.delete(steerId)
               }
               if (seq !== turn.promptSeq) return
-              // agy refused the steered message's prompt (an RPC error) rather than ending the one
-              // before it: that prompt is still the turn's, and the message is left to OpenCode's
-              // normal delivery. Not for a crash or an upstream API error, which end the turn.
+              // agy refused the steered message's (or a Stop's) prompt (an RPC error) rather than
+              // ending the one before it: that prompt is still the turn's, and a message is left to
+              // OpenCode's normal delivery. Not for a crash or an upstream API error, which end the turn.
               const before = priorPrompt.get(seq)
               const message = err instanceof Error ? err.message : String(err)
               if (
-                steerId !== undefined && before !== undefined && !failedPrompts.has(before) &&
+                restorable && before !== undefined && !failedPrompts.has(before) &&
                 !proc.isClosed && !API_ERROR_ABORT_PATTERN.test(message)
               ) {
                 turn.promptSeq = before
-                turn.handOverDue?.delete(steerId)
+                if (steerId !== undefined) turn.handOverDue?.delete(steerId)
                 const earlier = settledPrompts.get(before)
                 if (earlier) {
                   try {

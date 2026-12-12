@@ -142,12 +142,13 @@ export function stopCommandPromptText(target: RunningCommand, others: readonly R
 }
 
 /** Why agy's commands were stopped, in the words of the notice the next reply gets. */
-export type StopCause = "reset" | "codeMode" | "handoff"
+export type StopCause = "reset" | "codeMode" | "handoff" | "tools"
 
 const STOP_CAUSES: Record<StopCause, string> = {
   reset: "the Antigravity session was reset",
   codeMode: "switching OpenCode tools starts a fresh Antigravity session",
   handoff: "this chat continues in a fresh Antigravity session after another model's turn",
+  tools: "OpenCode's tools for this chat changed, which starts a fresh Antigravity session",
 }
 
 /** The notice a reply gets when a reset, a Code Mode switch or a handoff stopped agy's commands. */
