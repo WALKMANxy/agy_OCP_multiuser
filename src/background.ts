@@ -5,7 +5,9 @@ export interface RunningCommand {
   readonly id: string
   readonly command: string
   readonly startedAt: number
-  /** Started as a daemon, still running when its turn ended, or moved by the user (/bg). */
+  /** agy started it as a daemon: it never holds a prompt open. */
+  readonly daemon: boolean
+  /** A daemon, started with no turn attached, still running when its turn ended, or moved (/bg). */
   background: boolean
 }
 
@@ -65,6 +67,8 @@ export const SIDE_NOT_RUNNING_TEXT =
   "Antigravity isn't running in this chat right now, so there's nothing to ask beside. Send your question as a normal message."
 export const NOTHING_TO_MOVE_TEXT =
   "Antigravity isn't waiting on a command right now, so there's nothing to move to the background."
+export const BG_RETRY_TEXT =
+  "Antigravity was between steps when /bg came, so nothing was moved. Send /bg again with Send now."
 
 function describe(commands: readonly RunningCommand[], now: number): string {
   return commands.map((c) => `\`${oneLine(c.command, 160)}\` (${formatActivityElapsed(now - c.startedAt)})`).join(", ")
@@ -74,14 +78,15 @@ function describe(commands: readonly RunningCommand[], now: number): string {
  * The prompt that stops agy's answer without `session/cancel`, which would kill every command
  * of the session, background ones included. agy ends the running prompt for it at once.
  */
-export function stopPromptText(waitedOn: readonly RunningCommand[], background: readonly RunningCommand[], now = Date.now()): string {
+export function stopPromptText(waitedOn: readonly RunningCommand[], background: readonly RunningCommand[], now = Date.now(), byUser = true): string {
   const kill = waitedOn.length
     ? ` Kill the command${waitedOn.length === 1 ? "" : "s"} this answer was waiting for with manage_task: ${describe(waitedOn, now)}.`
     : ""
   const keep = background.length
     ? ` Leave these background commands running, do not kill or check them: ${describe(background, now)}.`
     : ""
-  return `[OpenCode: the user pressed Stop.] Stop working on the current request now.${kill}${keep} Then end your turn with one short sentence.`
+  const why = byUser ? "[OpenCode: the user pressed Stop.]" : "[OpenCode stopped this request.]"
+  return `${why} Stop working on the current request now.${kill}${keep} Then end your turn with one short sentence.`
 }
 
 /** The prompt that tells agy to stop waiting for commands the user moved to the background (/bg). */

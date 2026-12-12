@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { resetSharedCatalogForTests } from "../src/session-bridge.js"
+const WAKE = "Antigravity reported on background work. Its follow-up is below."
+
 import { ACP, SID, chunk, command, commandEnd, commandRows, finishes, makeHost, reply, step, texts, tick, user } from "./session-host-helpers.js"
 
 let previousPreamble: string | undefined
@@ -33,14 +35,17 @@ describe("/bg: move a hung command out of the way", () => {
       expect(card?.result?.status).toBe("background")
       expect(commandRows(bridge)).toEqual(["$ npm test | Running in the background"])
       expect(bridge.getState(SID).busy).toBe(false)
-      // agy's acknowledgement isn't shown; its report when the command ends is.
+      // agy is free now: what it says next (its acknowledgement, its own follow-up work) is shown.
       update(chunk("OK, not waiting."))
       await tick(20)
-      expect(wakes).toEqual([])
+      expect(wakes).toHaveLength(1)
+      const woken = await step(bridge, [user("run the tests", "msg_u1"), reply("Running the tests."), user(WAKE, "msg_w1")])
+      await woken.done
+      expect(texts(woken.parts)).toEqual(["OK, not waiting."])
       update(commandEnd("c1", "npm test"))
       update(chunk("The tests passed."))
       await tick(20)
-      expect(wakes).toHaveLength(1)
+      expect(wakes).toHaveLength(2)
       // OpenCode delivers the /bg message afterwards: nothing more to show, nothing for agy.
       const delivered = await step(bridge, [user("run the tests", "msg_u1"), reply("Running the tests."), user("/bg", "msg_g1")])
       await delivered.done

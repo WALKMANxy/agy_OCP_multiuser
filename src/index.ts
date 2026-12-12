@@ -167,10 +167,12 @@ export default Plugin.define({
           readDefaults: () => readAcpDefaults(registryPath),
           // agy reported on background work with no turn attached: a queued message starts a turn
           // that shows it (OpenCode's synthetic input, delivered once the chat is free).
-          wakeSession: (sessionID, text) =>
-            Effect.runPromise(
-              ctx.session.synthetic({ sessionID, text, delivery: "queue", resume: true } as any) as Effect.Effect<unknown, unknown>,
-            ).then(() => undefined),
+          wakeSession: typeof ctx.session?.synthetic === "function"
+            ? (sessionID, text) =>
+                Effect.runPromise(
+                  ctx.session.synthetic({ sessionID, text, delivery: "queue", resume: true } as any) as Effect.Effect<unknown, unknown>,
+                ).then(() => undefined)
+            : undefined,
           onCatalogChanged: () => {
             Effect.runFork(ctx.provider.reload().pipe(Effect.catch(() => Effect.void)))
           },

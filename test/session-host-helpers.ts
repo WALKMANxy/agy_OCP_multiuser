@@ -29,6 +29,7 @@ interface SentPrompt {
 export function makeHost(options: Record<string, unknown> = {}) {
   const prompts: SentPrompt[] = []
   const cancels: string[] = []
+  const notifyCancels: string[] = []
   const closed: string[] = []
   const forks: string[] = []
   const modes: Array<[string, string]> = []
@@ -58,21 +59,25 @@ export function makeHost(options: Record<string, unknown> = {}) {
         setModel: async () => {}, setConfigOption: async () => {},
         setMode: async (sid: string, mode: string) => void modes.push([sid, mode]),
         closeSession: async (sid: string) => void closed.push(sid),
-        notifyCancel: () => {}, dispose: async () => {},
+        notifyCancel: (sid: string) => void notifyCancels.push(sid), dispose: async () => {},
         toAgyPath: (p: string) => p,
         cancel: async (sid: string) => {
           cancels.push(sid)
           for (const p of prompts) if (p.sid === sid) p.resolve({ stopReason: "cancelled" })
         },
-        prompt: (sid: string, blocks: any[]) => new Promise((resolve, reject) => {
+        prompt: (sid: string, blocks: any[], opts?: { timeoutMs?: number }) => new Promise((resolve, reject) => {
           prompts.push({ sid, text: blocks.map((b) => b.text).join(""), resolve, reject })
+          // Like the real client: a request with a timeout rejects when it runs out.
+          if (opts?.timeoutMs !== undefined && opts.timeoutMs < 60_000) {
+            setTimeout(() => reject(new Error(`session/prompt timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs)
+          }
         }),
       } as any
     },
   } as any)
   const update = (u: any, sid = ACP) => onUpdate(sid, u)
   return {
-    bridge, prompts, cancels, closed, forks, modes, activity, wakes, update,
+    bridge, prompts, cancels, notifyCancels, closed, forks, modes, activity, wakes, update,
     permission: (params: any) => onPermission(params),
     elicitation: (params: any) => onElicitation(params),
   }

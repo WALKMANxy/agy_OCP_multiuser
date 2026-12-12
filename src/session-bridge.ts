@@ -5,6 +5,7 @@ import {
   isFinalToolStatus,
   shellCommandOf,
   backgroundPromptText,
+  BG_RETRY_TEXT,
   isLocalCommand,
   isMoveToBackground,
   isPluginUserText,
@@ -280,6 +281,8 @@ interface ActiveTurn {
   watchdog?: ReturnType<typeof setTimeout>
   /** The silence the last notice was about (agy's last output then): one notice per silence. */
   noticedSilence?: number
+  /** Checks whether the turn is held open only by a command in the background (see armHeldCheck). */
+  heldTimer?: ReturnType<typeof setTimeout>
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
@@ -413,6 +416,8 @@ interface BridgeSession {
   lastOutputAt?: number
   /** Approval prompts waiting for the user: a turn waiting on one is not silent. */
   approvalsWaiting?: number
+  /** OpenCode IDs of user messages a turn was started for (bounded): a wake-up never re-sends them. */
+  answeredMessages?: Set<string>
 }
 
 interface WarmSpare {
@@ -462,6 +467,8 @@ const SIDE_QUESTION_MS = 180_000
 const SIDE_APPEND_WAIT_MS = 20_000
 /** How long a turn may go without output from agy before the reply gets a notice (nothing is stopped). */
 const SILENCE_NOTICE_MS = 5 * 60_000
+/** How long agy must be quiet before a turn held open only by a background command ends. */
+const HELD_QUIET_MS = 15_000
 
 /** A side question (/btw) sent with "send now": asked at once, shown once. */
 interface SideAnswer {
@@ -471,10 +478,26 @@ interface SideAnswer {
 }
 
 /** A CLI slash command such as `/compact` (not a path like `/src/x.ts`). */
-/** The request OpenCode runs for the plugin's wake-up message (that message is its last). */
-function isWakeRequest(prompt: LanguageModelV3CallOptions["prompt"]): boolean {
-  const last = prompt.filter((m) => m.role !== "system").at(-1)
-  return last?.role === "user" && plainMessageText(last).trim() === WAKE_TEXT
+const isWakeMessage = (m: LanguageModelV3CallOptions["prompt"][number]) => m.role === "user" && plainMessageText(m).trim() === WAKE_TEXT
+
+/**
+ * The plugin's wake-up message in the request's new messages: `only` when they are nothing but
+ * wake-ups (the request is the wake-up's own), `mixed` when the user's own message came with one.
+ */
+function wakeTail(
+  prompt: LanguageModelV3CallOptions["prompt"],
+  answered: ReadonlySet<string> | undefined,
+): "only" | "mixed" | undefined {
+  const boundary = prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool")
+  const tail = prompt.slice(boundary + 1).filter((m) => m.role !== "system")
+  if (!tail.some(isWakeMessage)) return undefined
+  // A message an earlier turn already took (one cut short may have left no reply) is not new.
+  const fresh = tail.filter((m) => {
+    if (isWakeMessage(m)) return false
+    const id = (m.providerOptions as any)?.antigravityAcp?.messageId
+    return typeof id !== "string" || !answered?.has(id)
+  })
+  return fresh.length === 0 ? "only" : "mixed"
 }
 
 function isSlashCommand(text: string): boolean {
@@ -848,6 +871,7 @@ export class SessionBridgeManager {
   private readonly wakeDelayMs: number
   private readonly sideQuestionMs: number
   private readonly silenceNoticeMs: number
+  private readonly heldQuietMs: number
   /** Queues a message that starts a turn in an idle chat (OpenCode's synthetic input). */
   private readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
   private readonly profileId: string
@@ -901,6 +925,8 @@ export class SessionBridgeManager {
       readonly sideQuestionMs?: number
       /** How long a silent turn goes before its reply gets a notice (tests). */
       readonly silenceNoticeMs?: number
+      /** How long agy must be quiet before a turn held open by a background command ends (tests). */
+      readonly heldQuietMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -974,6 +1000,7 @@ export class SessionBridgeManager {
     this.wakeDelayMs = options?.wakeDelayMs ?? WAKE_DELAY_MS
     this.sideQuestionMs = options?.sideQuestionMs ?? SIDE_QUESTION_MS
     this.silenceNoticeMs = options?.silenceNoticeMs ?? SILENCE_NOTICE_MS
+    this.heldQuietMs = options?.heldQuietMs ?? HELD_QUIET_MS
     this.wakeSession = options?.wakeSession
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
@@ -1924,8 +1951,9 @@ export class SessionBridgeManager {
     if (!s?.activeTurn) return
     const turn = s.activeTurn
     const commands = [...(s.commands?.values() ?? [])]
-    const background = commands.filter((c) => c.background)
-    const waitedOn = commands.filter((c) => !c.background)
+    // Only what this answer waits on is the answer's; everything else runs on its own.
+    const waitedOn = commands.filter((c) => !c.background && turn.activeNativeTools.has(c.id))
+    const background = commands.filter((c) => !waitedOn.includes(c))
     const spare = mode !== "force" && background.length > 0
     this.endSubagentActivity(s, turn, subagentStatus)
     // Cut short: steered messages OpenCode hasn't delivered yet stay marked as sent. agy has them
@@ -1969,9 +1997,13 @@ export class SessionBridgeManager {
         // Nothing was cancelled: agy takes the next prompt at once, so no follow-up waits for
         // this one to settle (a wait that would end in replacing the process).
         s.settlingPrompt = undefined
-        if (mode === "stop") this.sendQuietPrompt(s, stopPromptText(waitedOn, background), background.map((c) => c.id))
+        if (mode === "stop") {
+          const byUser = /^(Interrupted by user|Aborted|Stream cancelled)$/.test(reason)
+          this.sendQuietPrompt(s, stopPromptText(waitedOn, background, Date.now(), byUser), background.map((c) => c.id))
+        }
       }
     }
+    this.clearTurnTimers(turn)
     this.finishControllerWithError(turn, new Error(reason))
     if (s.activeTurn === turn) s.activeTurn = undefined
     this.releaseTurnCommands(s)
@@ -1985,6 +2017,7 @@ export class SessionBridgeManager {
     rawFinish: string,
     local: boolean | "note" = false,
   ): void {
+    this.clearTurnTimers(turn)
     this.endSubagentActivity(s, turn, rawFinish === "plugin_unloaded" || rawFinish === "background" ? "cancelled" : "failed")
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
@@ -2712,7 +2745,7 @@ export class SessionBridgeManager {
     )
 
     // A fork answering a side question (/btw) is only there to answer: it never runs or changes anything.
-    if (params.sessionId && s.sideSessions?.has(params.sessionId)) {
+    if (params.sessionId && (s.sideSessions?.has(params.sessionId) || (s.acpSessionId && params.sessionId !== s.acpSessionId))) {
       return denyOpt ? { outcome: "selected", optionId: denyOpt.optionId } : { outcome: "cancelled" }
     }
 
@@ -2779,7 +2812,9 @@ export class SessionBridgeManager {
     s: BridgeSession,
     params: AcpElicitationRequestParams,
   ): Promise<AcpElicitationResponse> {
-    if (params.sessionId && s.sideSessions?.has(params.sessionId)) return { action: "decline" }
+    if (params.sessionId && (s.sideSessions?.has(params.sessionId) || (s.acpSessionId && params.sessionId !== s.acpSessionId))) {
+      return { action: "decline" }
+    }
     let bridged
     try {
       bridged = elicitationToQuestions(params)
@@ -3317,7 +3352,7 @@ export class SessionBridgeManager {
    * ends the running prompt for it at once. Its own reply is not shown, until one of `releaseOn`
    * (commands that were left running) ends: agy's report on that is the user's to see.
    */
-  private sendQuietPrompt(s: BridgeSession, text: string, releaseOn: readonly string[]): void {
+  private sendQuietPrompt(s: BridgeSession, text: string, releaseOn: readonly string[], quietReply = true): void {
     const proc = s.proc
     const acpSessionId = s.acpSessionId
     if (!proc || proc.isClosed || !acpSessionId) return
@@ -3327,12 +3362,57 @@ export class SessionBridgeManager {
     } catch {
       return
     }
-    const quiet = { releaseOn: new Set(releaseOn), released: false }
+    const quiet = { releaseOn: new Set(releaseOn), released: !quietReply }
     s.quiet = quiet
     const done = () => {
       if (s.quiet === quiet) s.quiet = undefined
     }
     pending.then(done, done)
+  }
+
+  /** `session/cancel`, unless background commands run: it would kill them too (the prompt ends anyway). */
+  private cancelSparing(s: BridgeSession, proc: AcpProcess, acpSessionId: string): void {
+    if ([...(s.commands?.values() ?? [])].some((c) => c.background)) return
+    proc.notifyCancel(acpSessionId)
+  }
+
+  private clearTurnTimers(turn: ActiveTurn): void {
+    clearTimeout(turn.watchdog)
+    turn.watchdog = undefined
+    clearTimeout(turn.heldTimer)
+    turn.heldTimer = undefined
+  }
+
+  /** A command agy didn't start as a daemon keeps its prompt open while it lives (probes 2, 8). */
+  private holdsPromptOpen(s: BridgeSession): boolean {
+    return [...(s.commands?.values() ?? [])].some((c) => c.background && !c.daemon)
+  }
+
+  /**
+   * After /bg (or a Stop that left a command running), agy's next prompts stay open until that
+   * command ends. A turn held open only by such a command, with nothing of its own open and agy
+   * quiet for `heldQuietMs`, ends for OpenCode; whatever agy says later comes as a wake-up.
+   */
+  private armHeldCheck(s: BridgeSession, turn: ActiveTurn, delay = this.heldQuietMs): void {
+    if (!this.holdsPromptOpen(s)) return
+    clearTimeout(turn.heldTimer)
+    turn.heldTimer = setTimeout(() => this.checkHeld(s, turn), Math.max(1, delay))
+    turn.heldTimer.unref?.()
+  }
+
+  private checkHeld(s: BridgeSession, turn: ActiveTurn): void {
+    turn.heldTimer = undefined
+    if (s.activeTurn !== turn || !turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || this.disposed) return
+    if (!this.holdsPromptOpen(s)) return
+    const quietMs = Date.now() - (s.lastOutputAt ?? 0)
+    if (quietMs < this.heldQuietMs) return this.armHeldCheck(s, turn, this.heldQuietMs - quietMs)
+    if (
+      !turn.controller || turn.activeNativeTools.size || turn.pendingMcpCalls.size || turn.dispatchedCallIds.size ||
+      turn.awaitingDelivery?.size || turn.notes?.length || (s.approvalsWaiting ?? 0) > 0
+    ) return this.armHeldCheck(s, turn)
+    // The prompt goes on without a turn; nothing was cancelled, so nothing waits for it to settle.
+    s.settlingPrompt = undefined
+    this.finalizeTurnStop(s, turn)
   }
 
   /**
@@ -3358,7 +3438,9 @@ export class SessionBridgeManager {
     const rawInput = update.rawInput ?? update.args
     const command = shellCommandOf(update.name, rawInput, update.title)
     if (command === undefined) return
-    ;(s.commands ??= new Map()).set(callId, { id: callId, command, startedAt: Date.now(), background: isDaemonCommand(rawInput) })
+    // A daemon never holds a prompt; a command agy starts with no turn attached is nobody's to wait for.
+    const daemon = isDaemonCommand(rawInput)
+    ;(s.commands ??= new Map()).set(callId, { id: callId, command, startedAt: Date.now(), daemon, background: daemon || !s.activeTurn })
     this.publishCommands(s)
   }
 
@@ -3375,6 +3457,10 @@ export class SessionBridgeManager {
 
   /** agy's session (and with it every command it ran) is gone. */
   private dropCommands(s: BridgeSession): void {
+    // Nothing agy said in that session is waiting to be shown any more.
+    clearTimeout(s.idleOutput?.timer)
+    s.idleOutput = undefined
+    s.quiet = undefined
     if (!s.commands?.size) return
     s.commands.clear()
     this.publishCommands(s)
@@ -3431,8 +3517,12 @@ export class SessionBridgeManager {
       if (typeof text === "string") side.text += text
       return
     }
+    // Another session on this process (a fork whose question timed out, a session being replaced):
+    // never the chat's.
+    if (acpSessionId && s.acpSessionId && acpSessionId !== s.acpSessionId) return
     s.lastOutputAt = Date.now()
     this.trackCommand(s, update)
+    if (s.activeTurn && !s.activeTurn.heldTimer) this.armHeldCheck(s, s.activeTurn)
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
@@ -3563,9 +3653,7 @@ export class SessionBridgeManager {
           const bucket = quotaBucketForModel(s.lastModelId ?? "")
           const rec = this.tripCircuitBreaker(text, bucket)
           s.lastError = rec.reason
-          if (s.proc && !s.proc.isClosed && s.acpSessionId) {
-            s.proc.notifyCancel(s.acpSessionId)
-          }
+          if (s.proc && !s.proc.isClosed && s.acpSessionId) this.cancelSparing(s, s.proc, s.acpSessionId)
 
           this.finishTurnCleanStop(
             s,
@@ -3767,6 +3855,7 @@ export class SessionBridgeManager {
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
+    this.clearTurnTimers(turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
       turn.flushTimer = undefined
@@ -3972,7 +4061,10 @@ export class SessionBridgeManager {
       answers.set(id, entry)
       if (answers.size > MAX_STEER_IDS) answers.delete(answers.keys().next().value!)
     }
-    const waited = [...(s.commands?.values() ?? [])].filter((c) => !c.background)
+    // A step waiting on OpenCode (a relayed tool, a steered message's delivery): ending the turn now
+    // would lose the note and the step. OpenCode delivers the message as usual instead.
+    if (!turn.controller) return false
+    const waited = [...(s.commands?.values() ?? [])].filter((c) => !c.background && turn.activeNativeTools.has(c.id))
     const proc = s.proc
     if (!waited.length || !turn.promptSent || turn.promptSettled || turn.compacting || !proc || proc.isClosed || !s.acpSessionId) {
       const entry: SideAnswer = { question: "", answer: Promise.resolve(NOTHING_TO_MOVE_TEXT), shown: false }
@@ -3986,7 +4078,8 @@ export class SessionBridgeManager {
     this.publishCommands(s)
     // agy takes the prompt at once; nothing was cancelled, so nothing needs to settle first.
     s.settlingPrompt = undefined
-    this.sendQuietPrompt(s, backgroundPromptText(waited), waited.map((c) => c.id))
+    // Not quiet: agy is free now, and whatever it says or does next is the user's to see (a wake-up).
+    this.sendQuietPrompt(s, backgroundPromptText(waited), waited.map((c) => c.id), false)
     const note = movedNotice(waited)
     remember({ question: "", answer: Promise.resolve(note), shown: true })
     clearTimeout(turn.steerAttachTimer)
@@ -4059,8 +4152,9 @@ export class SessionBridgeManager {
       return collected.text.trim() || `Couldn't ask Antigravity: ${redactedErrorMessage(err)}`
     } finally {
       if (fork !== undefined) {
-        s.sideSessions?.delete(fork)
-        void proc.closeSession(fork).catch(() => {})
+        const closing = fork
+        // Still the fork's until agy has closed it: its late output and requests stay out of the chat.
+        void proc.closeSession(closing).catch(() => {}).finally(() => s.sideSessions?.delete(closing))
       }
     }
   }
@@ -4099,7 +4193,10 @@ export class SessionBridgeManager {
         continue
       }
       const question = parseSideQuestion(plainMessageText(message))
-      if (question === null) answers.push({ question: "", answer: Promise.resolve(NOTHING_TO_MOVE_TEXT) })
+      if (question === null) {
+        const waiting = !!turn && [...(s.commands?.values() ?? [])].some((c) => !c.background && turn.activeNativeTools.has(c.id))
+        answers.push({ question: "", answer: Promise.resolve(waiting ? BG_RETRY_TEXT : NOTHING_TO_MOVE_TEXT) })
+      }
       else answers.push({ question, answer: question ? this.askSide(s, question) : Promise.resolve(SIDE_USAGE_TEXT) })
     }
     const others = tail.filter((m) => m.role === "user" && !isLocal(m))
@@ -4140,11 +4237,8 @@ export class SessionBridgeManager {
     return new ReadableStream<LanguageModelV3StreamPart>({
       pull: async (controller) => {
         const { done, value } = await reader.read()
-        if (done) {
-          controller.close()
-          return
-        }
-        if (value.type === "finish") {
+        // Before the reply's end, however it ends (a finish, an error, or none).
+        if (done || value.type === "finish" || value.type === "error") {
           for (const a of answers.splice(0)) {
             let late: ReturnType<typeof setTimeout> | undefined
             const text = await Promise.race([
@@ -4160,7 +4254,8 @@ export class SessionBridgeManager {
             controller.enqueue({ type: "text-end", id, ...meta })
           }
         }
-        controller.enqueue(value)
+        if (done) controller.close()
+        else controller.enqueue(value)
       },
       cancel: (reason) => reader.cancel(reason),
     })
@@ -4526,6 +4621,10 @@ export class SessionBridgeManager {
 
         const s = bridge.getOrCreateSession(sessionID, true)
 
+        // A wake-up that came with the user's own message: that message is the turn (agy's report
+        // opens its reply); the wake-up text is never agy's input.
+        if (wakeTail(options.prompt, s.answeredMessages) === "mixed") options = { ...options, prompt: options.prompt.filter((m) => !isWakeMessage(m)) }
+
         // /btw and /bg are answered by the plugin and never reach agy's conversation.
         const local = bridge.takeLocalCommands(s, options)
         if (local) {
@@ -4598,7 +4697,7 @@ export class SessionBridgeManager {
           return { stream }
         }
         // The chat woken to show what agy said on its own: shown as agy's turn, nothing is sent.
-        if (isWakeRequest(options.prompt)) {
+        if (wakeTail(options.prompt, s.answeredMessages) === "only") {
           const said = bridge.takeIdleOutput(s)
           return { stream: said ? bridge.createImmediateTextStream(said, "background_report", "agy") : bridge.createEmptyStream("background_report") }
         }
@@ -4920,6 +5019,12 @@ export class SessionBridgeManager {
         }
         s.lastContextUsed = undefined
         s.activeTurn = turn
+        const replied = options.prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool")
+        for (const id of userMessageIds({ ...options, prompt: options.prompt.slice(replied + 1) })) {
+          const answered = (s.answeredMessages ??= new Set())
+          answered.add(id)
+          if (answered.size > MAX_STEER_IDS) answered.delete(answered.values().next().value!)
+        }
         bridge.notifyChanged(sessionID)
 
         const sendPrompt = () => {
@@ -4932,6 +5037,7 @@ export class SessionBridgeManager {
           turn.promptSent = true
           s.lastOutputAt = Date.now()
           bridge.armWatchdog(s, turn)
+          bridge.armHeldCheck(s, turn)
           watchPrompt(proc.prompt(acpSessionId, promptBlocks))
         }
         /**
@@ -5074,9 +5180,7 @@ export class SessionBridgeManager {
                   // Model-pool quota: trip only this turn's bucket; keep the
                   // live proc, session id, and storage so a healthy pool
                   // resumes the same session seamlessly.
-                  if (!proc.isClosed) {
-                    proc.notifyCancel(acpSessionId)
-                  }
+                  if (!proc.isClosed) bridge.cancelSparing(s, proc, acpSessionId)
                   bridge.finishTurnCleanStop(
                     s,
                     turn,
