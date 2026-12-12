@@ -124,6 +124,34 @@ A turn with no output from agy for 5 minutes (not waiting on an approval or on O
 one notice in the reply: what runs and for how long, that nothing was stopped, and what to do
 (`/btw`, `/bg`, Stop). Nothing is killed. Another notice comes only after agy spoke again.
 
+### 3.7 Warning before work is stopped
+Reset, deleting the chat, the Code Mode switch and a handoff after another model's turn close
+agy's session, and closing it ends every command it runs (probe 8). They still do; the user is
+warned (no confirmation dialog):
+- **Before, in the popover:** while agy runs commands, the OpenCode tools switch says that
+  switching stops them (Running now lists them right above).
+- **At the moment it acts, in the GUI:** `resetSession` and `setCodeMode` return the stopped
+  commands (`stoppedCommands`, only when there were any); the toast names them.
+- **In the chat:** the next reply opens with a plugin note naming the stopped commands and why
+  (reset, OpenCode tools switched, or the handoff). For a handoff that is the reply of the very
+  turn that caused it. The note is left out of handoffs like the other plugin notes.
+- Deleting the chat warns nothing: the chat is gone.
+
+This is a field on the existing results plus a note, rather than a new event: the popover
+already acts on these results, and the chat note is where the user looks next.
+
+### 3.8 Stop on one command (Running now)
+Every command row in Running now has a Stop button. ACP has no way to kill one command
+(`session/cancel` kills them all), so agy is asked to, as Stop does: kill only this command with
+`manage_task`, leave the others (named) running.
+- No turn running: a prompt of its own, whose reply isn't shown (like Stop's).
+- A turn running: the same prompt, and the turn carries on in it (agy ends the running prompt
+  for it, probe 2; the prompt says to carry on with the request afterwards).
+- The row then reads "Asked Antigravity to stop it" until agy reports the command's end; the
+  toast says it was asked, not guaranteed. A second press within 15 s sends nothing again.
+- Not asked (the toast says so) when the command already ended, agy has no live session, or the
+  turn is between steps (compacting, its prompt settled).
+
 ## 4. Phases
 
 Each phase: its own commits on `feat/session-host`, tests that fail on the old code where
@@ -137,6 +165,7 @@ behaviour changes, a fresh reviewer before merging into `dev`.
 4. **`/btw`** on a fork, with routing by ACP session ID (3.4). Done.
 5. **`/bg`** and the **watchdog notice** (3.5, 3.6). Done; `/bg` also closes the cards agy was
    waiting with (a `schedule` timer), found live.
+6. **Warnings** before work is stopped (3.7) and **Stop on one command** (3.8). Done.
 
 ### Live check (real agy 1.5.29, native, through the plugin's own bridge code)
 Scripts `live-bridge.ts` and `live-bg.ts` in the probes folder drive `SessionBridgeManager` with
@@ -167,18 +196,17 @@ A fresh reviewer read `dev..HEAD` (code only). Fixed, each with a test that fail
   `ctx.session.synthetic` is checked before use.
 
 ## 5. Known limits and open questions
-- **Explicit restarts still kill.** Reset, deleting the chat, switching Code Mode (a new ACP
-  session: `session/close` kills every command, probe 8), a handoff after another model's turn,
-  a plugin reload. The Claude plugin asks first before a settings change stops background work;
-  here that needs a decision (the Code Mode switch is a GUI action with no chat turn to ask in).
-- **Killing one command** has no ACP method. Stop with background work asks agy to do it with
-  `manage_task`: model-mediated, so not guaranteed. A per-command Stop in Running now would be
-  the same request; left out.
+- **Explicit restarts still kill**, with a warning (3.7): reset, deleting the chat, switching
+  Code Mode, a handoff after another model's turn. A plugin reload kills them unwarned (its
+  existing notice says the sessions were torn down). The Reset command (palette) can only warn
+  as it acts: there is no popover to show the warning before.
+- **Killing one command** has no ACP method. Stop, and Stop on one command (3.8), ask agy to do
+  it with `manage_task`: model-mediated, so not guaranteed.
 - **OpenCode tools while idle**: a self-started agy turn calling OpenCode's tools (Code Mode)
   gets an error, as before (no request to run them in).
 - **Fork sessions** stay in agy's own conversation list (ACP has no delete). Whether a fork
   made with `mcpServers: []` keeps the parent's MCP servers is not probed; the fork refuses
   every approval either way.
-- `/btw` and `/bg` are typed commands; Running now has no buttons for them (the GUI is built into
-  `dist`, which is not rebuilt here).
+- `/btw` and `/bg` are typed commands; Running now has no buttons for them. The GUI changes
+  (Stop per command, the warnings) are in `src/gui.tsx`; `dist` is not rebuilt here.
 - Measured on native Windows only. WSL runs the same agy over a pipe; not probed separately.
