@@ -4109,7 +4109,7 @@ export class SessionBridgeManager {
     steered.add(id)
     if (steered.size > MAX_STEER_IDS) steered.delete(steered.values().next().value!)
     this.noteDelivered(s, acpSessionId, [id])
-    pending.catch(() => this.forgetDelivered(s, [id]))
+    pending.catch(() => this.forgetDelivered(s, acpSessionId, [id]))
     ;(turn.awaitingDelivery ??= new Set()).add(id)
     ;(turn.handOverDue ??= new Set()).add(id)
     turn.watchPrompt(pending, id)
@@ -4469,7 +4469,7 @@ export class SessionBridgeManager {
     for (const message of fresh) delivered.add(tagged(message)!)
     const freshIds = fresh.map((message) => tagged(message)!)
     this.noteDelivered(s, acpSessionId, freshIds)
-    pending.catch(() => this.forgetDelivered(s, freshIds))
+    pending.catch(() => this.forgetDelivered(s, acpSessionId, freshIds))
     if (turn.promptSettled) {
       turn.promptSettled = false
       turn.promptResult = undefined
@@ -4506,8 +4506,10 @@ export class SessionBridgeManager {
   }
 
   /** A prompt agy refused, or that failed: its messages were not received after all. */
-  private forgetDelivered(s: BridgeSession, ids: Iterable<string>): void {
-    for (const id of ids) s.deliveredUsers?.ids.delete(id)
+  private forgetDelivered(s: BridgeSession, acpSessionId: string, ids: Iterable<string>): void {
+    // A later agy session may have been sent the same messages since: its record stays.
+    if (s.deliveredUsers?.acpSessionId !== acpSessionId) return
+    for (const id of ids) s.deliveredUsers.ids.delete(id)
   }
 
   /**
@@ -5177,7 +5179,7 @@ export class SessionBridgeManager {
           bridge.armHeldCheck(s, turn)
           const pending = proc.prompt(acpSessionId, promptBlocks)
           bridge.noteDelivered(s, acpSessionId, sentIds)
-          pending.catch(() => bridge.forgetDelivered(s, sentIds))
+          pending.catch(() => bridge.forgetDelivered(s, acpSessionId, sentIds))
           watchPrompt(pending)
         }
         /**
