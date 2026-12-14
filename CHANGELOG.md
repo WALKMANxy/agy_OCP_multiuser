@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- agy's commands belong to the chat, not the turn. Running now lists them next to subagents, and keeps background ones after the turn until agy reports their end. A background command's card closes at once ("Started in the background"), so it no longer holds up a message sent with Send now, relayed OpenCode tools, or the end of the turn.
+- When agy reports on background work while the chat is idle, the chat is woken and shows agy's follow-up.
+- `/btw <question>` asks agy a side question on a copy of its session, without touching the conversation. Sent with Send now during a turn, the answer joins the running reply at once.
+- `/bg`, sent with Send now while agy waits on a command, moves that command to the background: the turn ends at once, the command keeps running, and agy's follow-up comes when it ends.
+- A turn with no output from agy for 5 minutes gets a notice saying what runs and what you can do (`/btw`, `/bg`, Stop). Nothing is stopped.
+- Running now has a Stop button for each command. agy has no way to stop a single command, so the plugin asks agy to stop just that one; the row says it was asked.
+- A reset, the OpenCode tools switch or a change in OpenCode's tools for the chat still ends agy's commands, but now says so: the popover warns before the tools switch, the toast names the stopped commands, and the next reply opens with a note naming them.
+
+### Fixed
+- Stop no longer kills background commands. With background work running, the plugin asks agy to stop only what the answer was waiting for, instead of cancelling everything. Quota errors no longer cancel either.
+- OpenCode's compaction ended agy's commands. OpenCode keeps the newest messages as they are and summarizes the older part, which then ends with the message the first kept reply answers, often a wake-up. The plugin read that as turns agy had never seen, and handed the chat to a fresh agy session. Messages the plugin already gave agy now count as seen, so agy compacts in its running session and its commands go on.
+- Returning to agy after another model's turn, or after another model compacted the chat, no longer ends agy's commands. While commands run, agy's session gets what it missed as plain text, as a handoff would; with nothing running, a fresh session starts as before.
+
 ## 0.3.2 (2026-12-11)
 
 ### Added
