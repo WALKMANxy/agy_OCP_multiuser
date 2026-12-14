@@ -744,6 +744,32 @@ export function lastTurnIsOwnReply(messages: readonly any[], providerId: string)
   return false
 }
 
+/**
+ * Compaction hook: agy has seen everything OpenCode is summarizing. OpenCode keeps the newest
+ * messages verbatim and summarizes the older part, which then ends with the message the first
+ * kept reply answers, not with a reply. So after this profile's last reply, a user message counts
+ * as seen when the plugin gave it to agy (`delivered`, by OpenCode message ID), and a wake-up, a
+ * /btw or a /bg always does. Anything else, or another model's reply, is unseen.
+ */
+export function summarySeenByAgy(
+  messages: readonly any[],
+  providerId: string,
+  delivered: (messageId: string) => boolean,
+): boolean {
+  let deliveredUsers = false
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg?.role !== "user" && msg?.role !== "assistant") continue
+    if (isLocalStatusMessage(msg)) continue
+    if (msg.role === "assistant") return hasAcpMarker(msg, providerId)
+    if (isPluginUserText(plainMessageText(msg))) continue
+    const id = typeof msg.id === "string" ? msg.id : (msg.providerOptions ?? msg.providerMetadata)?.antigravityAcp?.messageId
+    if (typeof id !== "string" || !delivered(id)) return false
+    deliveredUsers = true
+  }
+  return deliveredUsers
+}
+
 /** doStream: the foreign checkpoint annotated by this request's context hook, if any. */
 export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): string | undefined {
   for (let i = prompt.length - 1; i >= 0; i--) {

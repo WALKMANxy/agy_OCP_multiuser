@@ -10,12 +10,14 @@ import {
   findForeignCheckpointAnnotation,
   findUnansweredForeignCheckpoint,
   lastTurnIsOwnReply,
+  summarySeenByAgy,
   hasUnseenNonAcpAssistantHistory,
   isLocalStatusMessage,
   sanitizeForAcpModel,
   sanitizeForNonAcpModel,
 } from "../src/history-sanitizer.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { WAKE_TEXT } from "../src/background.js"
 
 const WSL_ID = "antigravity-acp-antigravity-2-wsl"
 
@@ -387,6 +389,22 @@ describe("compaction checkpoints", () => {
     expect(lastTurnIsOwnReply([user("a"), markedReply(WSL_ID, "x"), user("b")], WSL_ID)).toBe(false)
     expect(lastTurnIsOwnReply([user("a"), markedReply(ACP_PROVIDER_ID, "x")], WSL_ID)).toBe(false)
   })
+  test("a summary ending with messages agy was given still counts as seen", () => {
+    const withId = (id: string, text: string) => ({ ...user(text), id })
+    const given = new Set(["u2"])
+    const delivered = (id: string) => given.has(id)
+    // OpenCode keeps the newest messages and summarizes the rest, which ends with the message
+    // the first kept reply answers (here a wake-up, or a user message agy was given).
+    expect(summarySeenByAgy([withId("u1", "a"), markedReply(WSL_ID, "x"), withId("w1", WAKE_TEXT)], WSL_ID, delivered)).toBe(true)
+    expect(summarySeenByAgy([withId("u1", "a"), markedReply(WSL_ID, "x"), withId("u2", "b")], WSL_ID, delivered)).toBe(true)
+    expect(summarySeenByAgy([withId("u1", "a"), markedReply(WSL_ID, "x")], WSL_ID, delivered)).toBe(true)
+    expect(summarySeenByAgy([withId("u2", "b"), withId("q", "/btw is it ok?")], WSL_ID, delivered)).toBe(true)
+    // A message agy never got, another model's or profile's reply, or nothing agy saw: unseen.
+    expect(summarySeenByAgy([withId("u1", "a"), markedReply(WSL_ID, "x"), withId("u3", "c")], WSL_ID, delivered)).toBe(false)
+    expect(summarySeenByAgy([withId("u2", "b"), markedReply(ACP_PROVIDER_ID, "x")], WSL_ID, delivered)).toBe(false)
+    expect(summarySeenByAgy([withId("u1", "a")], WSL_ID, delivered)).toBe(false)
+  })
+
   test("local status replies don't answer a checkpoint, and pasted tag text isn't one", () => {
     const local = {
       role: "assistant",

@@ -313,6 +313,42 @@ ${summary}
     }))
   })
 
+  test("OpenCode's kept tail: a summary ending with a message agy was given is still its own", async () => {
+    const delivered = spyOn(SessionBridgeManager.prototype, "wasDelivered").mockImplementation((_sid: string, id: string) => id === "msg_u2")
+    try {
+      await withPluginHooks((hooks) => Effect.gen(function* () {
+        const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
+        const reply = { role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { [PROFILE]: { acp: true } } }] }
+        // OpenCode keeps agy's reply to msg_u2 and what follows; the summary ends with msg_u2.
+        const seen: any = { sessionID: SID, model, messages: [{ id: "msg_u1", role: "user", content: [{ type: "text", text: "hi" }] }, reply, { id: "msg_u2", role: "user", content: [{ type: "text", text: "fix it" }] }] }
+        yield* hooks.get("compaction")!(seen)
+        expect(seen.result.metadata[AGY_COMPACTION_METADATA_KEY]).toEqual({ profileId: PROFILE, acpSessionId: "acp-1" })
+        // A message agy never got stays unseen: the next turn hands off.
+        const unseen: any = { sessionID: SID, model, messages: [...seen.messages, { id: "msg_u3", role: "user", content: [{ type: "text", text: "and test it" }] }] }
+        yield* hooks.get("compaction")!(unseen)
+        expect(unseen.result.metadata).toBeUndefined()
+      }))
+    } finally {
+      delivered.mockRestore()
+    }
+  })
+
+  test("the bridge remembers the user messages it gave agy, until a reset", async () => {
+    const { bridge } = makeBridge(async () => ({ stopReason: "end_turn" }), { store: new Map() })
+    const tagged = (id: string, text: string) => ({ role: "user", content: [{ type: "text", text }], providerOptions: { antigravityAcp: { messageId: id } } })
+    try {
+      await run(bridge, [tagged("u1", "hi"), { role: "assistant", content: [{ type: "text", text: "ok", providerOptions: { [PROFILE]: { acp: true } } }] }, tagged("u2", "fix it"), tagged("u3", "and test it")])
+      expect(bridge.wasDelivered(SID, "u2")).toBe(true)
+      expect(bridge.wasDelivered(SID, "u3")).toBe(true)
+      expect(bridge.wasDelivered(SID, "u9")).toBe(false)
+      expect(bridge.wasDelivered("other", "u2")).toBe(false)
+      await bridge.resetSession(SID)
+      expect(bridge.wasDelivered(SID, "u2")).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("checkpointOwner names the chat's live agy session", async () => {
     const { bridge } = makeBridge(async () => ({ stopReason: "end_turn" }), { store: new Map() })
     try {

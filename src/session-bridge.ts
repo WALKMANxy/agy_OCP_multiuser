@@ -426,6 +426,8 @@ interface BridgeSession {
   approvalsWaiting?: number
   /** OpenCode IDs of user messages a turn was started for (bounded): a wake-up never re-sends them. */
   answeredMessages?: Set<string>
+  /** User messages (OpenCode IDs) given to the current agy session as a turn's input, newest last; bounded. */
+  deliveredUsers?: Set<string>
 }
 
 interface WarmSpare {
@@ -467,6 +469,8 @@ const SETTLING_PROMPT_TIMEOUT_MS = 2000
 const STEER_ATTACH_MS = 15_000
 /** Steered message IDs remembered per chat. */
 const MAX_STEER_IDS = 64
+/** User messages remembered per chat as given to agy (see summarySeenByAgy). */
+const MAX_DELIVERED_USERS = 500
 /** How long agy's own output (with no turn attached) must be quiet before the chat is woken for it. */
 const WAKE_DELAY_MS = 1500
 /** How long a side question (/btw) may take before the chat stops waiting for it. */
@@ -1814,6 +1818,8 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
+        // The next agy session never got them.
+        s.deliveredUsers = undefined
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -4099,6 +4105,9 @@ export class SessionBridgeManager {
     }
     steered.add(id)
     if (steered.size > MAX_STEER_IDS) steered.delete(steered.values().next().value!)
+    const delivered = (s.deliveredUsers ??= new Set())
+    delivered.add(id)
+    if (delivered.size > MAX_DELIVERED_USERS) delivered.delete(delivered.values().next().value!)
     ;(turn.awaitingDelivery ??= new Set()).add(id)
     ;(turn.handOverDue ??= new Set()).add(id)
     turn.watchPrompt(pending, id)
@@ -4475,6 +4484,12 @@ export class SessionBridgeManager {
    * effects). After a plugin reload the chat's session is not restored yet: its persisted mapping
    * names it.
    */
+  /** The plugin gave this user message (by OpenCode message ID) to the chat's agy session. */
+  wasDelivered(sessionID: string, messageId: string): boolean {
+    const s = this.sessions.get(sessionID)
+    return Boolean(s?.deliveredUsers?.has(messageId) || s?.steeredMessages?.has(messageId))
+  }
+
   async checkpointOwner(sessionID: string): Promise<string | undefined> {
     return this.sessions.get(sessionID)?.acpSessionId ?? (await this.runStorageGet(sessionID))
   }
@@ -5105,6 +5120,11 @@ export class SessionBridgeManager {
           const answered = (s.answeredMessages ??= new Set())
           answered.add(id)
           if (answered.size > MAX_STEER_IDS) answered.delete(answered.values().next().value!)
+          // Given to this agy session: a compaction summary that ends with it still counts as seen.
+          const delivered = (s.deliveredUsers ??= new Set())
+          delivered.delete(id)
+          delivered.add(id)
+          if (delivered.size > MAX_DELIVERED_USERS) delivered.delete(delivered.values().next().value!)
         }
         bridge.notifyChanged(sessionID)
 

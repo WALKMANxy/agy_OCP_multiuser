@@ -11,7 +11,7 @@ import {
   annotateOwnCheckpoint,
   findUnansweredForeignCheckpoint,
   hasUnseenNonAcpAssistantHistory,
-  lastTurnIsOwnReply,
+  summarySeenByAgy,
   sanitizeForAcpModel,
   hasAcpHostedParts,
   sanitizeForNonAcpModel,
@@ -378,11 +378,12 @@ export default Plugin.define({
           const messages = input.messages as any[]
           // "Own" only when the live agy session has already seen everything being
           // compacted. Otherwise the checkpoint would hide turns it never saw, so leave it
-          // unmarked: the next turn then treats it as foreign and hands off.
+          // unmarked: the next turn then treats it as foreign and hands off (a fresh agy
+          // session, which ends the commands the current one runs).
           const seenByAgy =
             !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
             !findUnansweredForeignCheckpoint(messages, providerId) &&
-            lastTurnIsOwnReply(messages, providerId)
+            summarySeenByAgy(messages, providerId, (id) => rt.bridge.wasDelivered(input.sessionID, id))
           const acpSessionId = seenByAgy
             ? yield* Effect.promise(() => rt.bridge.checkpointOwner(input.sessionID).catch(() => undefined))
             : undefined
