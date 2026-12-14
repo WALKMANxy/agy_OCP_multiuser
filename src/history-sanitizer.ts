@@ -664,6 +664,22 @@ export function hasUnseenNonAcpAssistantHistory(
   return false
 }
 
+/**
+ * The part of a request agy's current session missed: everything after this profile's latest
+ * reply (system messages kept). Used to catch a session up in place instead of handing off.
+ */
+export function promptSinceOwnReply(prompt: LanguageModelV3Prompt, providerId: string = ACP_PROVIDER_ID): LanguageModelV3Prompt {
+  let last = -1
+  for (let i = prompt.length - 1; i >= 0; i--) {
+    if (isLocalStatusMessage(prompt[i])) continue
+    if (hasAcpMarker(prompt[i], providerId)) {
+      last = i
+      break
+    }
+  }
+  return [...prompt.slice(0, last + 1).filter((m) => m.role === "system"), ...prompt.slice(last + 1)]
+}
+
 /** Metadata key on a compaction checkpoint produced by this plugin (see index.ts compaction hook). */
 export const AGY_COMPACTION_METADATA_KEY = "antigravityAcpCompaction"
 

@@ -62,6 +62,7 @@ import {
   buildThinAcpPromptBlocks,
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
+  promptSinceOwnReply,
   isSyntheticRestartAfterError,
   buildCompactionSummary,
   deriveTitleFromPrompt,
@@ -4925,8 +4926,13 @@ export class SessionBridgeManager {
         // session on the SAME live proc (no respawn/re-auth) and sends a
         // plain-text-only handoff (no tool/reasoning replay).
         const handoffCheckpoint = bridge.checkpointNeedingHandoff(sessionID, options.prompt)
-        const needsHandoff =
+        const missedTurns =
           handoffCheckpoint !== undefined || hasUnseenNonAcpAssistantHistory(options.prompt, bridge.profileId)
+        // A handoff closes agy's session, and with it every command that session runs. While
+        // commands run, the session is caught up in place instead: what it missed, as the same
+        // plain text a handoff sends, and nothing is stopped.
+        const catchUp = missedTurns && Boolean(s.commands?.size) && Boolean(s.proc && !s.proc.isClosed && s.acpSessionId)
+        const needsHandoff = missedTurns && !catchUp
         const lockFailure = (err: ConversationLockError) => {
           const text = err.busy ? BUSY_TEXT : LOCK_UNAVAILABLE_TEXT
           s.lastError = text
@@ -5052,7 +5058,7 @@ export class SessionBridgeManager {
 
         // OpenCode applied a checkpoint this profile made for this very agy session, and agy has
         // not been asked to compact for it yet: it compacts before this turn's prompt.
-        const ownCheckpoint = needsHandoff || hadFreshStart ? undefined : findOwnCheckpointAnnotation(options.prompt)
+        const ownCheckpoint = missedTurns || hadFreshStart ? undefined : findOwnCheckpointAnnotation(options.prompt)
         const compactFor =
           ownCheckpoint &&
           ownCheckpoint.acpSessionId === acpSessionId.replace(/[^A-Za-z0-9_-]/g, "_") &&
@@ -5101,7 +5107,9 @@ export class SessionBridgeManager {
         const promptBlocks =
           needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 }, attachments)
-            : buildThinAcpPromptBlocks(options.prompt, attachments)
+            : catchUp
+              ? buildTextOnlyHandoffPromptBlocks(promptSinceOwnReply(options.prompt, bridge.profileId), { maxChars: 16_000 }, attachments)
+              : buildThinAcpPromptBlocks(options.prompt, attachments)
 
         const turn: ActiveTurn = {
           bufferedParts: [],

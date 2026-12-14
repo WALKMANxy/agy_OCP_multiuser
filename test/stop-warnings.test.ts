@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
 import { resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { stoppedCommandsText } from "../src/activity.js"
+import { annotateForeignCheckpoint } from "../src/history-sanitizer.js"
 import { SID, chunk, command, commandRows, finishes, makeHost, reply, step, texts, tick, user } from "./session-host-helpers.js"
 
 let previousPreamble: string | undefined
@@ -91,19 +92,71 @@ describe("warning when a reset, Code Mode switch or handoff stops agy's commands
     }
   })
 
-  test("handoff after another model's turn: the handoff reply names the stopped commands", async () => {
-    const { bridge, prompts, closed } = await withBackgroundServer()
+  test("after another model's turn, while commands run: agy's session is caught up in place, nothing stops", async () => {
+    const { bridge, prompts, closed, cancels } = await withBackgroundServer()
     try {
       const other = { role: "assistant", content: [{ type: "text", text: "Another model answered." }] }
       const next = await step(bridge, [user("start the server", "msg_u1"), reply("started"), user("check", "msg_u2"), other, user("back to agy", "msg_u3")])
       await tick()
-      expect(closed.length).toBeGreaterThan(0)
+      expect(closed).toEqual([])
+      expect(cancels).toEqual([])
+      expect(prompts.at(-1)!.sid).toBe(prompts[0].sid)
+      // What the session missed, as a handoff's plain text, and not what it already has.
+      const sent = prompts.at(-1)!.text
+      expect(sent).toContain("[Historical user]: check")
+      expect(sent).toContain("[Historical assistant]: Another model answered.")
+      expect(sent).toContain("back to agy")
+      expect(sent).not.toContain("start the server")
       prompts.at(-1)!.resolve({ stopReason: "end_turn" })
       await next.done
-      const notes = noteTexts(next.parts)
-      expect(notes).toHaveLength(1)
-      expect(notes[0]).toContain("another model's turn")
-      expect(notes[0]).toContain("`npm run dev`")
+      expect(noteTexts(next.parts)).toEqual([])
+      expect(commandRows(bridge)).toHaveLength(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("another model's compaction, while commands run: caught up in place with the summary, once", async () => {
+    const { bridge, prompts, closed } = await withBackgroundServer()
+    try {
+      const checkpoint = { role: "user", id: "msg_cp", content: [{ type: "text", text: "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nThe server was started on port 4321.\n</summary>\n</conversation-checkpoint>" }] }
+      const request = (text: string, id: string) => {
+        const messages: any[] = [checkpoint, user(text, id)]
+        annotateForeignCheckpoint(messages, "antigravity-acp")
+        return messages.map(({ id: _id, ...m }) => m)
+      }
+      const next = await step(bridge, request("which port?", "msg_u2"))
+      await tick()
+      expect(closed).toEqual([])
+      expect(prompts.at(-1)!.text).toContain("The server was started on port 4321.")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+      // Handled: the next request with the same checkpoint is a plain turn.
+      const after = await step(bridge, [...request("which port?", "msg_u2"), reply("4321"), user("thanks", "msg_u3")])
+      await tick()
+      expect(prompts.at(-1)!.text).toBe("thanks")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await after.done
+      expect(commandRows(bridge)).toHaveLength(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("after another model's turn, with nothing running: a fresh agy session, as before", async () => {
+    const { bridge, prompts, closed } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const other = { role: "assistant", content: [{ type: "text", text: "Another model answered." }] }
+      const next = await step(bridge, [user("hi", "msg_u1"), reply("hello"), user("check", "msg_u2"), other, user("back to agy", "msg_u3")])
+      await tick()
+      expect(closed.length).toBeGreaterThan(0)
+      expect(prompts.at(-1)!.text).toContain("[Historical user]: hi")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+      expect(noteTexts(next.parts)).toEqual([])
     } finally {
       await bridge.disposeAll()
     }
