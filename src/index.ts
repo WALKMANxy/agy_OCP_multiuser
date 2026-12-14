@@ -315,8 +315,9 @@ export default Plugin.define({
         Effect.gen(function* () {
           const rt = runtimes.get(input.model.providerID)
           if (rt) {
-            // OpenCode keeps only its own keepID as a checkpoint's metadata: the plugin's record of
-            // the summaries it made restores the ownership (and the messages folded into it).
+            // The compaction hook can't mark a checkpoint as agy's own while the new message is still
+            // to come: the plugin's record of the summaries it made restores the ownership (and puts
+            // back the messages OpenCode folded into the checkpoint).
             if (checkpointWithoutOwnership(input.messages as any[])) {
               yield* Effect.promise(() => rt.bridge.restoreOwnedCheckpoint(input.sessionID, input.messages as any[]).catch(() => undefined))
             }
@@ -394,8 +395,8 @@ export default Plugin.define({
               ? summaryTailForAgy(messages, providerId, (id) => rt.bridge.wasDelivered(input.sessionID, id))
               : undefined
           const summary = buildCompactionSummary(messages)
-          // OpenCode stores only its own keepID as the compaction's metadata: the plugin records the
-          // ownership itself, found again by the summary's text when the checkpoint comes back.
+          // Whether the summary is agy's own is settled when the checkpoint comes back (the new
+          // message must follow it): the plugin keeps a record, found again by the summary's text.
           if (seen && owner) {
             yield* Effect.promise(() => rt.bridge.rememberOwnedSummary(input.sessionID, summary, owner, seen.pending, seen.tail).catch(() => undefined))
           }

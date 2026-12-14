@@ -404,8 +404,7 @@ describe("compaction checkpoints", () => {
     expect(summarySeenByAgy([withId("u1", "a"), markedReply(WSL_ID, "x"), withId("u3", "c")], WSL_ID, delivered)).toBe(false)
     expect(summarySeenByAgy([withId("u2", "b"), markedReply(ACP_PROVIDER_ID, "x")], WSL_ID, delivered)).toBe(false)
     expect(summarySeenByAgy([withId("u1", "a")], WSL_ID, delivered)).toBe(false)
-    // An earlier checkpoint with no reply of agy's after it: OpenCode keeps no plugin metadata on
-    // it, so whose it was can't be told: unseen.
+    // An earlier checkpoint with no reply of agy's after it: conservatively unseen.
     const checkpoint = {
       role: "user", id: "cp",
       content: [{ type: "text", text: "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nx\n</summary>\n</conversation-checkpoint>" }],

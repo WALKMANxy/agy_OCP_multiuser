@@ -798,7 +798,7 @@ export function summaryTailForAgy(
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isLocalStatusMessage(msg)) continue
     if (msg.role === "assistant") return hasAcpMarker(msg, providerId) ? done() : undefined
-    // OpenCode keeps no plugin metadata on a checkpoint, so whose it was can't be told here.
+    // An earlier checkpoint with no reply of agy's after it: conservatively unseen (a handoff).
     if (isCheckpointMessage(msg)) return undefined
     const id = typeof msg.id === "string" ? msg.id : (msg.providerOptions ?? msg.providerMetadata)?.antigravityAcp?.messageId
     if (typeof id !== "string") return undefined

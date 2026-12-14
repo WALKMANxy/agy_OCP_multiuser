@@ -930,7 +930,7 @@ export class SessionBridgeManager {
   private readonly storageKeyPrefix: string
   private readonly preambleStorageKeyPrefix: string
   private readonly compactedStorageKeyPrefix: string
-  /** Summaries this profile made as agy's own (OpenCode doesn't keep the hook's metadata). */
+  /** Summaries this profile made as agy's own, settled when their checkpoint comes back. */
   private readonly ownedStorageKeyPrefix: string
   /** The user messages after agy's last reply in a summary it made, by chat and summary hash. */
   private readonly summaryTails = new Map<string, any[]>()
@@ -4540,9 +4540,9 @@ export class SessionBridgeManager {
   /**
    * Compaction hook: records a summary this profile made as agy's own, for agy session
    * `acpSessionId`, with the user messages since agy's last reply (`tail`, kept in memory only: the
-   * request after a compaction comes at once) and those agy wasn't given (`pending`). OpenCode
-   * stores only its own `keepID` as a compaction's metadata, so the hook's ownership never comes
-   * back with the checkpoint. Harmless for summaries OpenCode precomputes and never applies.
+   * request after a compaction comes at once) and those agy wasn't given (`pending`). Whether the
+   * checkpoint is agy's own is settled when it comes back (restoreOwnedCheckpoint). Harmless for
+   * summaries OpenCode precomputes and never applies.
    */
   async rememberOwnedSummary(sessionID: string, summary: string, acpSessionId: string, pending: readonly string[], tail: readonly any[]): Promise<void> {
     if (isEphemeralSession(sessionID) || tail.length > MAX_OWNED_TAIL || pending.length > MAX_OWNED_TAIL) return
