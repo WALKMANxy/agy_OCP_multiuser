@@ -771,6 +771,7 @@ export function summarySeenByAgy(
   messages: readonly any[],
   providerId: string,
   delivered: (messageId: string) => boolean,
+  acpSessionId?: string,
 ): boolean {
   let deliveredUsers = false
   for (let i = messages.length - 1; i >= 0; i--) {
@@ -778,6 +779,11 @@ export function summarySeenByAgy(
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isLocalStatusMessage(msg)) continue
     if (msg.role === "assistant") return hasAcpMarker(msg, providerId)
+    // An earlier checkpoint stands for everything before it: seen if it was made for this agy session.
+    if (isCheckpointMessage(msg)) {
+      const owner = msg.metadata?.[AGY_COMPACTION_METADATA_KEY]
+      return owner?.profileId === providerId && acpSessionId !== undefined && owner.acpSessionId === acpSessionId
+    }
     if (isPluginUserText(plainMessageText(msg))) continue
     const id = typeof msg.id === "string" ? msg.id : (msg.providerOptions ?? msg.providerMetadata)?.antigravityAcp?.messageId
     if (typeof id !== "string" || !delivered(id)) return false

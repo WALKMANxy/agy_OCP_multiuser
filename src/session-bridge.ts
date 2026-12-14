@@ -427,8 +427,8 @@ interface BridgeSession {
   approvalsWaiting?: number
   /** OpenCode IDs of user messages a turn was started for (bounded): a wake-up never re-sends them. */
   answeredMessages?: Set<string>
-  /** User messages (OpenCode IDs) given to the current agy session as a turn's input, newest last; bounded. */
-  deliveredUsers?: Set<string>
+  /** User messages (OpenCode IDs) sent to agy session `acpSessionId`, newest last; bounded. */
+  deliveredUsers?: { readonly acpSessionId: string; readonly ids: Set<string> }
 }
 
 interface WarmSpare {
@@ -3432,6 +3432,8 @@ export class SessionBridgeManager {
     let pending: Promise<AcpPromptResult> | undefined
     if (turn) {
       if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
+      // agy waits on an OpenCode tool: a new prompt would end that prompt and abandon the call.
+      if (turn.dispatchedCallIds.size > 0 || turn.pendingMcpCalls.size > 0) return false
       try {
         pending = proc.prompt(acpSessionId, [{ type: "text", text: stopCommandPromptText(target, others, true, now) }])
       } catch {
@@ -4106,9 +4108,8 @@ export class SessionBridgeManager {
     }
     steered.add(id)
     if (steered.size > MAX_STEER_IDS) steered.delete(steered.values().next().value!)
-    const delivered = (s.deliveredUsers ??= new Set())
-    delivered.add(id)
-    if (delivered.size > MAX_DELIVERED_USERS) delivered.delete(delivered.values().next().value!)
+    this.noteDelivered(s, acpSessionId, [id])
+    pending.catch(() => this.forgetDelivered(s, [id]))
     ;(turn.awaitingDelivery ??= new Set()).add(id)
     ;(turn.handOverDue ??= new Set()).add(id)
     turn.watchPrompt(pending, id)
@@ -4466,6 +4467,9 @@ export class SessionBridgeManager {
     // Delivered by this request: agy has them for the rest of the turn.
     const delivered = (turn.deliveredSteers ??= new Set())
     for (const message of fresh) delivered.add(tagged(message)!)
+    const freshIds = fresh.map((message) => tagged(message)!)
+    this.noteDelivered(s, acpSessionId, freshIds)
+    pending.catch(() => this.forgetDelivered(s, freshIds))
     if (turn.promptSettled) {
       turn.promptSettled = false
       turn.promptResult = undefined
@@ -4481,16 +4485,36 @@ export class SessionBridgeManager {
   }
 
   /**
+   * The plugin gave this user message (by OpenCode message ID) to the chat's current agy session:
+   * sent in a prompt agy didn't refuse. Messages another (earlier) agy session got don't count.
+   */
+  wasDelivered(sessionID: string, messageId: string): boolean {
+    const s = this.sessions.get(sessionID)
+    const delivered = s?.deliveredUsers
+    return Boolean(delivered && s.acpSessionId === delivered.acpSessionId && delivered.ids.has(messageId))
+  }
+
+  /** Records user messages as sent to agy session `acpSessionId` (see wasDelivered). */
+  private noteDelivered(s: BridgeSession, acpSessionId: string, ids: Iterable<string>): void {
+    if (s.deliveredUsers?.acpSessionId !== acpSessionId) s.deliveredUsers = { acpSessionId, ids: new Set() }
+    const set = s.deliveredUsers.ids
+    for (const id of ids) {
+      set.delete(id)
+      set.add(id)
+    }
+    while (set.size > MAX_DELIVERED_USERS) set.delete(set.values().next().value!)
+  }
+
+  /** A prompt agy refused, or that failed: its messages were not received after all. */
+  private forgetDelivered(s: BridgeSession, ids: Iterable<string>): void {
+    for (const id of ids) s.deliveredUsers?.ids.delete(id)
+  }
+
+  /**
    * The agy session a checkpoint made now belongs to (read only: the compaction hook has no side
    * effects). After a plugin reload the chat's session is not restored yet: its persisted mapping
    * names it.
    */
-  /** The plugin gave this user message (by OpenCode message ID) to the chat's agy session. */
-  wasDelivered(sessionID: string, messageId: string): boolean {
-    const s = this.sessions.get(sessionID)
-    return Boolean(s?.deliveredUsers?.has(messageId) || s?.steeredMessages?.has(messageId))
-  }
-
   async checkpointOwner(sessionID: string): Promise<string | undefined> {
     return this.sessions.get(sessionID)?.acpSessionId ?? (await this.runStorageGet(sessionID))
   }
@@ -5104,12 +5128,14 @@ export class SessionBridgeManager {
         }
         options.abortSignal?.throwIfAborted()
         const attachments = bridge.attachmentOptions(sessionID, ensured.proc)
+        const thinBlocks = needsHandoff || (hadFreshStart && nonSystemTurnCount > 1) || catchUp
+          ? undefined
+          : buildThinAcpPromptBlocks(options.prompt, attachments)
         const promptBlocks =
-          needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
+          thinBlocks ??
+          (needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 }, attachments)
-            : catchUp
-              ? buildTextOnlyHandoffPromptBlocks(promptSinceOwnReply(options.prompt, bridge.profileId), { maxChars: 16_000 }, attachments)
-              : buildThinAcpPromptBlocks(options.prompt, attachments)
+            : buildTextOnlyHandoffPromptBlocks(promptSinceOwnReply(options.prompt, bridge.profileId), { maxChars: 16_000 }, attachments))
 
         const turn: ActiveTurn = {
           bufferedParts: [],
@@ -5128,12 +5154,14 @@ export class SessionBridgeManager {
           const answered = (s.answeredMessages ??= new Set())
           answered.add(id)
           if (answered.size > MAX_STEER_IDS) answered.delete(answered.values().next().value!)
-          // Given to this agy session: a compaction summary that ends with it still counts as seen.
-          const delivered = (s.deliveredUsers ??= new Set())
-          delivered.delete(id)
-          delivered.add(id)
-          if (delivered.size > MAX_DELIVERED_USERS) delivered.delete(delivered.values().next().value!)
         }
+        // The messages this turn's prompt carries: only the latest on the thin path, everything
+        // since agy's (or anyone's) last reply as text on a handoff or catch-up. Recorded as sent
+        // to this agy session once the prompt goes out, and forgotten if agy refuses it.
+        const latestId = latestUserMessageId(options)
+        const sentIds = promptBlocks === thinBlocks
+          ? latestId ? [latestId] : []
+          : userMessageIds({ ...options, prompt: options.prompt.slice(replied + 1) })
         bridge.notifyChanged(sessionID)
 
         const sendPrompt = () => {
@@ -5147,7 +5175,10 @@ export class SessionBridgeManager {
           s.lastOutputAt = Date.now()
           bridge.armWatchdog(s, turn)
           bridge.armHeldCheck(s, turn)
-          watchPrompt(proc.prompt(acpSessionId, promptBlocks))
+          const pending = proc.prompt(acpSessionId, promptBlocks)
+          bridge.noteDelivered(s, acpSessionId, sentIds)
+          pending.catch(() => bridge.forgetDelivered(s, sentIds))
+          watchPrompt(pending)
         }
         /**
          * Follows a prompt of this turn: the first, or one sent for a steered message (`steerId`).

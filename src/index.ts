@@ -380,13 +380,12 @@ export default Plugin.define({
           // compacted. Otherwise the checkpoint would hide turns it never saw, so leave it
           // unmarked: the next turn then treats it as foreign and hands off (a fresh agy
           // session, which ends the commands the current one runs).
+          const owner = yield* Effect.promise(() => rt.bridge.checkpointOwner(input.sessionID).catch(() => undefined))
           const seenByAgy =
             !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
             !findUnansweredForeignCheckpoint(messages, providerId) &&
-            summarySeenByAgy(messages, providerId, (id) => rt.bridge.wasDelivered(input.sessionID, id))
-          const acpSessionId = seenByAgy
-            ? yield* Effect.promise(() => rt.bridge.checkpointOwner(input.sessionID).catch(() => undefined))
-            : undefined
+            summarySeenByAgy(messages, providerId, (id) => rt.bridge.wasDelivered(input.sessionID, id), owner)
+          const acpSessionId = seenByAgy ? owner : undefined
           input.result = {
             summary: buildCompactionSummary(messages),
             ...(seenByAgy

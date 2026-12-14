@@ -403,6 +403,16 @@ describe("compaction checkpoints", () => {
     expect(summarySeenByAgy([withId("u1", "a"), markedReply(WSL_ID, "x"), withId("u3", "c")], WSL_ID, delivered)).toBe(false)
     expect(summarySeenByAgy([withId("u2", "b"), markedReply(ACP_PROVIDER_ID, "x")], WSL_ID, delivered)).toBe(false)
     expect(summarySeenByAgy([withId("u1", "a")], WSL_ID, delivered)).toBe(false)
+    // An earlier checkpoint in the summary stands for what is before it: seen only if it was
+    // made for this very agy session.
+    const checkpoint = (owner?: object) => ({
+      role: "user", id: "cp",
+      content: [{ type: "text", text: "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nx\n</summary>\n</conversation-checkpoint>" }],
+      ...(owner ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: owner } } : {}),
+    })
+    expect(summarySeenByAgy([checkpoint({ profileId: WSL_ID, acpSessionId: "acp-1" }), withId("u2", "b")], WSL_ID, delivered, "acp-1")).toBe(true)
+    expect(summarySeenByAgy([checkpoint({ profileId: WSL_ID, acpSessionId: "acp-0" }), withId("u2", "b")], WSL_ID, delivered, "acp-1")).toBe(false)
+    expect(summarySeenByAgy([checkpoint(), withId("u2", "b")], WSL_ID, delivered, "acp-1")).toBe(false)
   })
 
   test("local status replies don't answer a checkpoint, and pasted tag text isn't one", () => {

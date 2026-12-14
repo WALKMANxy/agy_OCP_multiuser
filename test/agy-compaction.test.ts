@@ -338,12 +338,14 @@ ${summary}
     const tagged = (id: string, text: string) => ({ role: "user", content: [{ type: "text", text }], providerOptions: { antigravityAcp: { messageId: id } } })
     try {
       await run(bridge, [tagged("u1", "hi"), { role: "assistant", content: [{ type: "text", text: "ok", providerOptions: { [PROFILE]: { acp: true } } }] }, tagged("u2", "fix it"), tagged("u3", "and test it")])
+      // A fresh agy session gets the history as text: every message since the last reply is in it.
+      // (The thin prompt, carrying only the latest, is in delivered.test.ts.)
       expect(bridge.wasDelivered(SID, "u2")).toBe(true)
       expect(bridge.wasDelivered(SID, "u3")).toBe(true)
       expect(bridge.wasDelivered(SID, "u9")).toBe(false)
-      expect(bridge.wasDelivered("other", "u2")).toBe(false)
+      expect(bridge.wasDelivered("other", "u3")).toBe(false)
       await bridge.resetSession(SID)
-      expect(bridge.wasDelivered(SID, "u2")).toBe(false)
+      expect(bridge.wasDelivered(SID, "u3")).toBe(false)
     } finally {
       await bridge.disposeAll()
     }
