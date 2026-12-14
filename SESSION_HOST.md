@@ -141,6 +141,21 @@ warned (no confirmation dialog):
 This is a field on the existing results plus a note, rather than a new event: the popover
 already acts on these results, and the chat note is where the user looks next.
 
+### 3.9 Compaction and handoffs keep the session while commands run
+- **OpenCode's compaction.** OpenCode keeps the newest messages as they are and summarizes the
+  older part, which then ends with the message the first kept reply answers (often a wake-up),
+  not with agy's reply. The compaction hook took that for turns agy never saw, so the checkpoint
+  was foreign and the next request handed off (a fresh session: every command ended). The bridge
+  now remembers the user messages it gave agy (`deliveredUsers`: turn input and Send now
+  messages, bounded, cleared on reset); after agy's last reply those, wake-ups, `/btw` and `/bg`
+  count as seen. The checkpoint is agy's own, and agy compacts in its running session.
+  After a plugin reload the record is empty, so it hands off as before (no command survives a
+  reload anyway).
+- **A handoff while commands run** (another model's turn or compaction): no fresh session. The
+  request goes to the running session with what it missed (everything after agy's latest reply)
+  as the handoff's plain text, so nothing is stopped and no note is needed. With nothing running,
+  a handoff starts a fresh session as before.
+
 ### 3.8 Stop on one command (Running now)
 Every command row in Running now has a Stop button. ACP has no way to kill one command
 (`session/cancel` kills them all), so agy is asked to, as Stop does: kill only this command with
@@ -173,6 +188,7 @@ behaviour changes, a fresh reviewer before merging into `dev`.
 5. **`/bg`** and the **watchdog notice** (3.5, 3.6). Done; `/bg` also closes the cards agy was
    waiting with (a `schedule` timer), found live.
 6. **Warnings** before work is stopped (3.7) and **Stop on one command** (3.8). Done.
+7. **Compaction and handoffs** keep the session while commands run (3.9). Done.
 
 ### Live check (real agy 1.5.29, native, through the plugin's own bridge code)
 Scripts `live-bridge.ts` and `live-bg.ts` in the probes folder drive `SessionBridgeManager` with
@@ -204,7 +220,7 @@ A fresh reviewer read `dev..HEAD` (code only). Fixed, each with a test that fail
 
 ## 5. Known limits and open questions
 - **Explicit restarts still kill**, with a warning (3.7): reset, deleting the chat, switching
-  Code Mode, a handoff after another model's turn. A plugin reload kills them unwarned (its
+  Code Mode, a change in OpenCode's tools. A handoff no longer does while commands run (3.9). A plugin reload kills them unwarned (its
   existing notice says the sessions were torn down). The Reset command (palette) can only warn
   as it acts: there is no popover to show the warning before.
 - **Killing one command** has no ACP method. Stop, and Stop on one command (3.8), ask agy to do
