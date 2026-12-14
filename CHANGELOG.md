@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.3 (2026-12-14)
 
 ### Added
 - agy's commands belong to the chat, not the turn. Running now lists them next to subagents, and keeps background ones after the turn until agy reports their end. A background command's card closes at once ("Started in the background"), so it no longer holds up a message sent with Send now, relayed OpenCode tools, or the end of the turn.
