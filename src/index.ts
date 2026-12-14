@@ -11,7 +11,7 @@ import {
   annotateOwnCheckpoint,
   findUnansweredForeignCheckpoint,
   hasUnseenNonAcpAssistantHistory,
-  summarySeenByAgy,
+  summaryTailForAgy,
   sanitizeForAcpModel,
   hasAcpHostedParts,
   sanitizeForNonAcpModel,
@@ -315,6 +315,11 @@ export default Plugin.define({
         Effect.gen(function* () {
           const rt = runtimes.get(input.model.providerID)
           if (rt) {
+            // OpenCode keeps only its own keepID as a checkpoint's metadata: the plugin's record of
+            // the summaries it made restores the ownership (and the messages folded into it).
+            if (checkpointWithoutOwnership(input.messages as any[])) {
+              yield* Effect.promise(() => rt.bridge.restoreOwnedCheckpoint(input.sessionID, input.messages as any[]).catch(() => undefined))
+            }
             // The host may replay a checkpoint without its stored metadata: recover its ownership
             // first, or this profile's own checkpoint would look foreign and never be compacted for.
             if (checkpointWithoutOwnership(input.messages as any[])) {
@@ -380,16 +385,24 @@ export default Plugin.define({
           // compacted. Otherwise the checkpoint would hide turns it never saw, so leave it
           // unmarked: the next turn then treats it as foreign and hands off (a fresh agy
           // session, which ends the commands the current one runs).
+          // OpenCode passes the new message that triggered the compaction too, and keeps it (folded
+          // into the checkpoint): agy not having it yet doesn't make the summary foreign.
           const owner = yield* Effect.promise(() => rt.bridge.checkpointOwner(input.sessionID).catch(() => undefined))
-          const seenByAgy =
+          const seen =
             !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
-            !findUnansweredForeignCheckpoint(messages, providerId) &&
-            summarySeenByAgy(messages, providerId, (id) => rt.bridge.wasDelivered(input.sessionID, id), owner)
-          const acpSessionId = seenByAgy ? owner : undefined
+            !findUnansweredForeignCheckpoint(messages, providerId)
+              ? summaryTailForAgy(messages, providerId, (id) => rt.bridge.wasDelivered(input.sessionID, id))
+              : undefined
+          const summary = buildCompactionSummary(messages)
+          // OpenCode stores only its own keepID as the compaction's metadata: the plugin records the
+          // ownership itself, found again by the summary's text when the checkpoint comes back.
+          if (seen && owner) {
+            yield* Effect.promise(() => rt.bridge.rememberOwnedSummary(input.sessionID, summary, owner, seen.pending, seen.tail).catch(() => undefined))
+          }
           input.result = {
-            summary: buildCompactionSummary(messages),
-            ...(seenByAgy
-              ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId, ...(acpSessionId ? { acpSessionId } : {}) } } }
+            summary,
+            ...(seen && seen.pending.length === 0
+              ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId, ...(owner ? { acpSessionId: owner } : {}) } } }
               : {}),
           }
         }),

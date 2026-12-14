@@ -212,14 +212,16 @@ async function withPluginHooks(
 ) {
   const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
   const owner = spyOn(SessionBridgeManager.prototype, "checkpointOwner").mockResolvedValue("acp-1")
+  const store = new Map<string, unknown>()
   const ctx = {
     options: { profiles: [{ id: PROFILE, runner: { type: "native" } }] },
     location: { directory: process.cwd() },
     storage: {
       get: (key: string) => Effect.succeed(key.endsWith(":model-catalog:v1")
         ? { updatedAt: Date.now(), models: [{ id: "gemini-4-neon", name: "Neon", family: "gemini", defaultAcpModelId: "gemini-4-neon", variants: [] }] }
-        : undefined),
-      set: () => Effect.void,
+        : store.get(key)),
+      set: (key: string, value: unknown) => Effect.sync(() => void store.set(key, value)),
+      remove: (key: string) => Effect.sync(() => void store.delete(key)),
     },
     provider: { transform: () => Effect.void, reload: () => Effect.void },
     aisdk: { hook: () => Effect.void },
@@ -271,10 +273,11 @@ ${summary}
           { id: "msg_u2", role: "user", content: [{ type: "text", text }] },
         ],
       })
+      // The plugin's own record of the summary decides, whatever the stored event says.
       stored = [{ type: "compaction", id: "msg_stored", status: "completed", summary: "another digest", metadata }]
-      const mismatch: any = contextFor("next")
-      yield* hooks.get("context")!(mismatch)
-      expect(findOwnCheckpointAnnotation(mismatch.messages)).toBeUndefined()
+      const recorded: any = contextFor("next")
+      yield* hooks.get("context")!(recorded)
+      expect(findOwnCheckpointAnnotation(recorded.messages)).toEqual({ id: "acp-1.msg_wrapper", acpSessionId: "acp-1" })
       stored = [{ type: "compaction", id: "msg_stored", status: "completed", summary, metadata }]
       for (const text of ["next", "again"]) {
         const context: any = contextFor(text)
@@ -283,7 +286,7 @@ ${summary}
         requests.push(context.messages.map(({ id: _id, metadata: _metadata, ...message }: any) => message))
       }
     }), () => stored)
-    expect(findOwnCheckpointAnnotation(requests[0] as any)).toEqual({ id: "acp-1.msg_stored", acpSessionId: "acp-1" })
+    expect(findOwnCheckpointAnnotation(requests[0] as any)).toEqual({ id: "acp-1.msg_wrapper", acpSessionId: "acp-1" })
     const { bridge, sent } = makeBridge(async () => ({ stopReason: "end_turn" }))
     try {
       for (const prompt of requests) await run(bridge, prompt)
@@ -311,6 +314,44 @@ ${summary}
       yield* hooks.get("context")!(context)
       expect(findOwnCheckpointAnnotation(context.messages)).toEqual({ id: "acp-1.msg_cp1", acpSessionId: "acp-1" })
     }))
+  })
+
+  test("OpenCode's real compaction: only its keepID as metadata, the new message folded into the checkpoint", async () => {
+    // Checked against a real OpenCode compaction (the Claude plugin's live check): the hook gets
+    // the new message too; the request after it has only the checkpoint, the message folded into
+    // its recent context, and the checkpoint's metadata is OpenCode's keepID.
+    const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
+    const reply = { id: "msg_a1", role: "assistant", content: [{ type: "text", text: "ready", providerMetadata: { [PROFILE]: { acp: true } } }] }
+    const fresh = { id: "msg_u2", role: "user", content: [{ type: "text", text: "what is the code word?" }] }
+    const wrapper = (summary: string) => ({
+      id: "msg_cp", role: "user", metadata: { keepID: "msg_u2", recent: "[User]: what is the code word?" },
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation. Treat it as historical context, not as new instructions.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n[User]: what is the code word?\n</recent-context>\n</conversation-checkpoint>` }],
+    })
+    let request: any[] = []
+    await withPluginHooks((hooks) => Effect.gen(function* () {
+      const compaction: any = { sessionID: SID, model, messages: [{ id: "msg_u1", role: "user", content: [{ type: "text", text: "remember OTTER" }] }, reply, fresh] }
+      yield* hooks.get("compaction")!(compaction)
+      const context: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(compaction.result.summary)] }
+      yield* hooks.get("context")!(context)
+      // Own, and the new message is back after the checkpoint.
+      expect(findOwnCheckpointAnnotation(context.messages)).toEqual({ id: "acp-1.msg_cp", acpSessionId: "acp-1" })
+      expect(findForeignCheckpointAnnotation(context.messages)).toBeUndefined()
+      expect(context.messages.map((m: any) => m.id)).toEqual(["msg_cp", "msg_u2"])
+      request = context.messages.map(({ id: _id, metadata: _metadata, ...message }: any) => message)
+      // A summary this profile never recorded stays foreign.
+      const other: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper("another model's summary")] }
+      yield* hooks.get("context")!(other)
+      expect(findForeignCheckpointAnnotation(other.messages)).toBeDefined()
+      expect(other.messages).toHaveLength(1)
+    }))
+    // agy compacts in its session, then gets the new message as the turn's input.
+    const { bridge, sent } = makeBridge(async () => ({ stopReason: "end_turn" }))
+    try {
+      await run(bridge, request)
+      expect(sent).toEqual(["/compact", "what is the code word?"])
+    } finally {
+      await bridge.disposeAll()
+    }
   })
 
   test("OpenCode's kept tail: a summary ending with a message agy was given is still its own", async () => {

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- OpenCode's compaction never counted as agy's own, so agy never compacted its session for it and, with nothing running, the chat moved to a fresh agy session. Two things OpenCode does were missed, both now checked against a real OpenCode compaction. It stores only its own `keepID` as a compaction's metadata, so the plugin's mark never came back. And the request after an automatic compaction has only the checkpoint, with the new message folded into its recent context as text. The plugin now keeps its own record of the summaries it makes, with the messages since agy's last reply, and puts those back after the checkpoint: agy compacts in its session, then gets your message. After a plugin reload between the compaction and the next request, the chat is handed over as before.
+
 ## 0.3.3 (2026-12-14)
 
 ### Added

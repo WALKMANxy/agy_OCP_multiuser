@@ -25,7 +25,7 @@ import {
   type StopCause,
 } from "./background.js"
 import { redactedErrorMessage, redactErrorInPlace, redactSecrets } from "./redact.js"
-import { randomUUID } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
 import type {
   LanguageModelV3,
   LanguageModelV3CallOptions,
@@ -69,6 +69,8 @@ import {
   findForeignCheckpointAnnotation,
   findOwnCheckpointAnnotation,
   isCheckpointMessage,
+  checkpointSummaryText,
+  AGY_COMPACTION_METADATA_KEY,
   plainMessageText,
   type AttachmentOptions,
 } from "./history-sanitizer.js"
@@ -472,6 +474,21 @@ const STEER_ATTACH_MS = 15_000
 const MAX_STEER_IDS = 64
 /** User messages remembered per chat as given to agy (see summarySeenByAgy). */
 const MAX_DELIVERED_USERS = 500
+/** Summaries recorded per chat as agy's own, user messages per summary, and tails kept in memory. */
+const MAX_OWNED_SUMMARIES = 20
+const MAX_OWNED_TAIL = 20
+const MAX_SUMMARY_TAILS = 50
+
+interface OwnedSummary {
+  readonly hash: string
+  readonly acpSessionId: string
+  readonly pending?: string[]
+  readonly tail?: string[]
+}
+
+function ownedSummaryHash(summary: string): string {
+  return createHash("sha256").update(summary.trim()).digest("hex").slice(0, 32)
+}
 /** How long agy's own output (with no turn attached) must be quiet before the chat is woken for it. */
 const WAKE_DELAY_MS = 1500
 /** How long a side question (/btw) may take before the chat stops waiting for it. */
@@ -913,6 +930,10 @@ export class SessionBridgeManager {
   private readonly storageKeyPrefix: string
   private readonly preambleStorageKeyPrefix: string
   private readonly compactedStorageKeyPrefix: string
+  /** Summaries this profile made as agy's own (OpenCode doesn't keep the hook's metadata). */
+  private readonly ownedStorageKeyPrefix: string
+  /** The user messages after agy's last reply in a summary it made, by chat and summary hash. */
+  private readonly summaryTails = new Map<string, any[]>()
   private readonly cooldownStorageKey: string
   private readonly modelCatalogStorageKey: string
 
@@ -979,6 +1000,7 @@ export class SessionBridgeManager {
     this.storageKeyPrefix = `${this.profileId}:session:`
     this.preambleStorageKeyPrefix = `${this.profileId}:preamble:`
     this.compactedStorageKeyPrefix = `${this.profileId}:compacted:`
+    this.ownedStorageKeyPrefix = `${this.profileId}:owned:`
     this.cooldownStorageKey = `${this.profileId}:cooldown`
     this.modelCatalogStorageKey = `${this.profileId}:model-catalog:v1`
     this.onStateChanged = onStateChanged
@@ -2232,6 +2254,9 @@ export class SessionBridgeManager {
       } catch {}
       try {
         await Effect.runPromise(this.ctx.storage.remove(`${this.compactedStorageKeyPrefix}${sessionID}`))
+      } catch {}
+      try {
+        await Effect.runPromise(this.ctx.storage.remove(`${this.ownedStorageKeyPrefix}${sessionID}`))
       } catch {}
     } finally {
       claim?.()
@@ -4510,6 +4535,77 @@ export class SessionBridgeManager {
     // A later agy session may have been sent the same messages since: its record stays.
     if (s.deliveredUsers?.acpSessionId !== acpSessionId) return
     for (const id of ids) s.deliveredUsers.ids.delete(id)
+  }
+
+  /**
+   * Compaction hook: records a summary this profile made as agy's own, for agy session
+   * `acpSessionId`, with the user messages since agy's last reply (`tail`, kept in memory only: the
+   * request after a compaction comes at once) and those agy wasn't given (`pending`). OpenCode
+   * stores only its own `keepID` as a compaction's metadata, so the hook's ownership never comes
+   * back with the checkpoint. Harmless for summaries OpenCode precomputes and never applies.
+   */
+  async rememberOwnedSummary(sessionID: string, summary: string, acpSessionId: string, pending: readonly string[], tail: readonly any[]): Promise<void> {
+    if (isEphemeralSession(sessionID) || tail.length > MAX_OWNED_TAIL || pending.length > MAX_OWNED_TAIL) return
+    const hash = ownedSummaryHash(summary)
+    const key = `${sessionID}\u0000${hash}`
+    this.summaryTails.delete(key)
+    if (tail.length) this.summaryTails.set(key, tail.map((message) => ({ ...message })))
+    while (this.summaryTails.size > MAX_SUMMARY_TAILS) this.summaryTails.delete(this.summaryTails.keys().next().value!)
+    const records = (await this.ownedSummaries(sessionID)).filter((record) => record.hash !== hash)
+    records.push({ hash, acpSessionId, ...(pending.length ? { pending: [...pending] } : {}), ...(tail.length ? { tail: tail.map((m) => String(m.id)) } : {}) })
+    try {
+      await Effect.runPromise(this.ctx.storage.set(`${this.ownedStorageKeyPrefix}${sessionID}`, records.slice(-MAX_OWNED_SUMMARIES) as any))
+    } catch {}
+  }
+
+  private async ownedSummaries(sessionID: string): Promise<OwnedSummary[]> {
+    try {
+      const value = await Effect.runPromise(this.ctx.storage.get(`${this.ownedStorageKeyPrefix}${sessionID}`))
+      if (!Array.isArray(value)) return []
+      return value.flatMap((x: any) => x && typeof x.hash === "string" && typeof x.acpSessionId === "string" && x.acpSessionId
+        ? [{
+            hash: x.hash,
+            acpSessionId: x.acpSessionId,
+            ...(Array.isArray(x.pending) ? { pending: x.pending.filter((id: unknown) => typeof id === "string") } : {}),
+            ...(Array.isArray(x.tail) ? { tail: x.tail.filter((id: unknown) => typeof id === "string") } : {}),
+          }]
+        : [])
+    } catch {
+      return []
+    }
+  }
+
+  /**
+   * Context hook: the latest checkpoint carries no ownership of this plugin, but this profile
+   * recorded its summary as agy's own: give it that ownership. The user messages since agy's last
+   * reply, which OpenCode folded into the checkpoint as text, are put back after it, so the turn
+   * gives agy what it hasn't had, as without the compaction. When some of them are neither after
+   * the checkpoint nor known (a plugin reload in between), it stays foreign: a handoff.
+   */
+  async restoreOwnedCheckpoint(sessionID: string, messages: any[]): Promise<void> {
+    const index = messages.findLastIndex(isCheckpointMessage)
+    if (index < 0) return
+    const checkpoint = messages[index]
+    if (checkpoint.metadata?.[AGY_COMPACTION_METADATA_KEY]) return
+    const summary = checkpointSummaryText(checkpoint)
+    const hash = ownedSummaryHash(summary)
+    const record = (await this.ownedSummaries(sessionID)).findLast((x) => x.hash === hash)
+    if (!record) return
+    const after = new Set(messages.slice(index + 1).map((message) => message?.id).filter((id) => typeof id === "string"))
+    const tailIds = record.tail ?? []
+    const present = tailIds.filter((id) => after.has(id))
+    const kept = this.summaryTails.get(`${sessionID}\u0000${hash}`)
+    if (present.length !== tailIds.length) {
+      if (present.length > 0 || kept?.length !== tailIds.length) return
+      messages.splice(index + 1, 0, ...kept.map((message) => ({ ...message })))
+    }
+    messages[index] = {
+      ...checkpoint,
+      metadata: {
+        ...checkpoint.metadata,
+        [AGY_COMPACTION_METADATA_KEY]: { profileId: this.profileId, acpSessionId: record.acpSessionId, checkpointId: checkpoint.id ?? `summary-${hash}` },
+      },
+    }
   }
 
   /**

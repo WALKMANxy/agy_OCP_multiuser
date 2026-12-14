@@ -771,25 +771,49 @@ export function summarySeenByAgy(
   messages: readonly any[],
   providerId: string,
   delivered: (messageId: string) => boolean,
-  acpSessionId?: string,
 ): boolean {
+  return summaryTailForAgy(messages, providerId, delivered)?.pending.length === 0
+}
+
+/**
+ * Compaction hook: the user messages after this profile's last reply in what OpenCode compacts
+ * (`tail`, oldest first, plugin messages included) and the IDs of those agy wasn't given
+ * (`pending`). OpenCode passes the new message that triggered the compaction too, then folds the
+ * messages it keeps into the checkpoint's recent context as text, so the request after it has no
+ * message after the checkpoint: the plugin puts the tail back (SessionBridgeManager
+ * restoreOwnedCheckpoint). Undefined when another model's reply, a message without an ID, an
+ * earlier checkpoint with no reply of agy's after it, or nothing agy saw at all is in the way.
+ */
+export function summaryTailForAgy(
+  messages: readonly any[],
+  providerId: string,
+  delivered: (messageId: string) => boolean,
+): { tail: any[]; pending: string[] } | undefined {
+  const tail: any[] = []
+  const pending: string[] = []
   let deliveredUsers = false
+  const done = () => ({ tail: tail.reverse(), pending: pending.reverse() })
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
     if (isLocalStatusMessage(msg)) continue
-    if (msg.role === "assistant") return hasAcpMarker(msg, providerId)
-    // An earlier checkpoint stands for everything before it: seen if it was made for this agy session.
-    if (isCheckpointMessage(msg)) {
-      const owner = msg.metadata?.[AGY_COMPACTION_METADATA_KEY]
-      return owner?.profileId === providerId && acpSessionId !== undefined && owner.acpSessionId === acpSessionId
-    }
-    if (isPluginUserText(plainMessageText(msg))) continue
+    if (msg.role === "assistant") return hasAcpMarker(msg, providerId) ? done() : undefined
+    // OpenCode keeps no plugin metadata on a checkpoint, so whose it was can't be told here.
+    if (isCheckpointMessage(msg)) return undefined
     const id = typeof msg.id === "string" ? msg.id : (msg.providerOptions ?? msg.providerMetadata)?.antigravityAcp?.messageId
-    if (typeof id !== "string" || !delivered(id)) return false
-    deliveredUsers = true
+    if (typeof id !== "string") return undefined
+    tail.push(msg)
+    if (isPluginUserText(plainMessageText(msg))) continue
+    if (delivered(id)) deliveredUsers = true
+    else pending.push(id)
   }
-  return deliveredUsers
+  return deliveredUsers ? done() : undefined
+}
+
+/** The text inside a checkpoint's outer `<summary>` tags, as the compaction hook returned it. */
+export function checkpointSummaryText(msg: any): string {
+  const text = plainMessageText(msg)
+  return text.slice(text.indexOf("<summary>") + "<summary>".length, text.lastIndexOf("</summary>")).trim()
 }
 
 /** doStream: the foreign checkpoint annotated by this request's context hook, if any. */
