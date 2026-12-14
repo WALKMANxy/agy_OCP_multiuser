@@ -40,6 +40,8 @@ export function normalizeMcpInputSchema(schema: any): Record<string, any> {
 
 /** Largest JSON-RPC request body the relay accepts (tool arguments can carry file contents). */
 export const MAX_RELAY_BODY_BYTES = 8 * 1024 * 1024
+/** How long the rest of a too-large request body is read and dropped before the connection closes. */
+const OVERSIZED_DRAIN_MS = 5_000
 
 function tokensMatch(given: string, expected: string): boolean {
   const a = Buffer.from(given, "utf8")
@@ -263,26 +265,41 @@ export class McpRelayServer {
         return
       }
 
+      // Too large: answer 413 at once, then read and drop the rest for a moment before closing.
+      // Closing while the client still sends resets the connection, and on Windows the client
+      // then gets the reset instead of the 413. A client that keeps sending is cut off.
+      const tooLarge = () => {
+        // Not "Connection: close": Node would then close the socket as soon as the reply is out.
+        res.writeHead(413, { "Content-Type": "application/json" })
+        res.end(JSON.stringify({ error: "Request body too large" }))
+        const cutOff = setTimeout(() => req.destroy(), OVERSIZED_DRAIN_MS)
+        cutOff.unref?.()
+        req.once("end", () => clearTimeout(cutOff))
+        req.once("close", () => clearTimeout(cutOff))
+      }
       const declared = Number(req.headers["content-length"] ?? 0)
       if (declared > MAX_RELAY_BODY_BYTES) {
-        res.writeHead(413, { "Content-Type": "application/json", Connection: "close" })
-        res.end(JSON.stringify({ error: "Request body too large" }))
-        req.destroy()
+        tooLarge()
+        req.resume()
         return
       }
       const chunks: Buffer[] = []
       let received = 0
+      let rejected = false
       for await (const chunk of req) {
+        // Leaving the loop early would destroy the request: keep reading, and drop the rest.
+        if (rejected) continue
         const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk
         received += buf.byteLength
         if (received > MAX_RELAY_BODY_BYTES) {
-          res.writeHead(413, { "Content-Type": "application/json", Connection: "close" })
-          res.end(JSON.stringify({ error: "Request body too large" }))
-          req.destroy()
-          return
+          rejected = true
+          chunks.length = 0
+          tooLarge()
+          continue
         }
         chunks.push(buf)
       }
+      if (rejected) return
       // The token may have been revoked while the body was arriving: check again.
       const stillValid = this.tokens.get(sessionID)
       if (!stillValid || !tokensMatch(auth, `Bearer ${stillValid}`)) {

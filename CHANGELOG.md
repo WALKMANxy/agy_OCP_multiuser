@@ -4,6 +4,8 @@
 
 ### Fixed
 - OpenCode's automatic compaction never counted as agy's own, so agy never compacted its session for it and, with nothing running, the chat moved to a fresh agy session. Checked against a real OpenCode compaction: the summary OpenCode asks for includes the new message that triggered it, which agy hasn't had yet, so the plugin never marked it as agy's own. And the request after the compaction has only the checkpoint, with that message folded into its recent context as text. The plugin now keeps its own record of the summaries it makes, with the messages since agy's last reply, and when the checkpoint comes back puts those back after it: agy compacts in its session, then gets your message. After a plugin reload between the compaction and the next request, the chat is handed over as before.
+- New chats got the title "Here is the first message of the conversation: <message> ..." until agy suggested one. OpenCode's title request wraps the first message in its own words; the local title now comes from the message itself.
+- A request to the relay over its 8 MB limit could end in a connection reset instead of a "too large" reply, mostly on Windows: the relay closed the connection while the request was still arriving. It now reads and drops the rest for up to 5 seconds before closing.
 
 ## 0.3.3 (2026-12-14)
 
