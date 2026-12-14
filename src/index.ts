@@ -386,6 +386,9 @@ export default Plugin.define({
           // compacted. Otherwise the checkpoint would hide turns it never saw, so leave it
           // unmarked: the next turn then treats it as foreign and hands off (a fresh agy
           // session, which ends the commands the current one runs).
+          // An earlier checkpoint in what is compacted again: agy's own when the plugin recorded it
+          // so (and agy answered after it), as the context hook sees it.
+          yield* Effect.promise(() => rt.bridge.restoreOwnedCheckpoint(input.sessionID, messages).catch(() => undefined))
           // OpenCode passes the new message that triggered the compaction too, and keeps it (folded
           // into the checkpoint): agy not having it yet doesn't make the summary foreign.
           const owner = yield* Effect.promise(() => rt.bridge.checkpointOwner(input.sessionID).catch(() => undefined))
