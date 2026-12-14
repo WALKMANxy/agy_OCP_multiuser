@@ -819,6 +819,34 @@ export function summaryTailForAgy(
   return deliveredUsers ? done() : undefined
 }
 
+/**
+ * OpenCode's title request wraps the chat's first message: "Here is the first message of the
+ * conversation: <message>...</message>" (plus its instructions). The title comes from the message.
+ */
+export function titleRequestText(text: string): string {
+  const start = text.indexOf("<message>")
+  const end = text.lastIndexOf("</message>")
+  return start >= 0 && end > start ? text.slice(start + "<message>".length, end) : text
+}
+
+/** A local title from the title request's first user message ("Attachment" for files only). */
+export function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
+  let hasNonTextUserPart = false
+  for (const msg of messages) {
+    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
+    const text = titleRequestText(msg.content
+      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
+      .map((p: any) => p.text)
+      .join(" "))
+      .replace(/\s+/g, " ")
+      .trim()
+    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
+  }
+  // An image- or file-only first message still gets a local title instead of an agy turn.
+  return hasNonTextUserPart ? "Attachment" : undefined
+}
+
 /** A reply this profile's agy gave (its marker), for callers outside this module. */
 export function hasAcpMarkerFor(msg: any, providerId: string): boolean {
   return hasAcpMarker(msg, providerId)

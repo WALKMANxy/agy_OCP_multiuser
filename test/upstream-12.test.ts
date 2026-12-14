@@ -186,6 +186,17 @@ describe("local titles", () => {
       expect(title([{ role: "user", content: [{ type: "file", mediaType: "image/png", data: "QUFBQQ==" }, { type: "text", text: "describe it" }] }])).toBe("describe it")
     })
   })
+
+  test("OpenCode's title request: the title comes from the wrapped message, not the wrapper", async () => {
+    await withPluginHooks(async (hooks) => {
+      const input: any = {
+        sessionID: "ses-t2", model: { providerID: PROFILE },
+        messages: [{ role: "user", content: [{ type: "text", text: "Here is the first message of the conversation: <message>What is a git worktree?</message>" }] }],
+      }
+      Effect.runSync(hooks.get("title")!(input) as any)
+      expect(input.result).toBe("What is a git worktree?")
+    })
+  })
 })
 
 test("data: URIs with several parameters are decoded; non-base64 and remote data stay placeholders", () => {

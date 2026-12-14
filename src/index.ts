@@ -12,6 +12,7 @@ import {
   findUnansweredForeignCheckpoint,
   hasUnseenNonAcpAssistantHistory,
   summaryTailForAgy,
+  summarizeTitleFromMessages,
   sanitizeForAcpModel,
   hasAcpHostedParts,
   sanitizeForNonAcpModel,
@@ -82,22 +83,6 @@ function buildModelEntries(
   }))
 }
 
-function summarizeTitleFromMessages(messages: readonly any[]): string | undefined {
-  let hasNonTextUserPart = false
-  for (const msg of messages) {
-    if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
-    const text = msg.content
-      .filter((p: any) => p?.type === "text" && typeof p.text === "string")
-      .map((p: any) => p.text)
-      .join(" ")
-      .replace(/\s+/g, " ")
-      .trim()
-    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
-    if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
-  }
-  // An image- or file-only first message still gets a local title instead of an agy turn.
-  return hasNonTextUserPart ? "Attachment" : undefined
-}
 
 interface ProfileRuntime {
   profile: AcpProfileConfig
