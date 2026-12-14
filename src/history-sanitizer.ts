@@ -837,9 +837,12 @@ export function messageIdOf(msg: any): string | undefined {
  */
 export function checkpointSummaryText(msg: any): string {
   const text = plainMessageText(msg)
-  const recent = text.lastIndexOf("<recent-context>")
-  const end = recent >= 0 ? text.lastIndexOf("</summary>", recent) : text.lastIndexOf("</summary>")
-  return text.slice(text.indexOf("<summary>") + "<summary>".length, end).trim()
+  const start = text.indexOf("<summary>")
+  // Only OpenCode's own trailing block counts: the checkpoint ends with it.
+  const trailing = /<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text) ? text.lastIndexOf("<recent-context>") : -1
+  let end = trailing >= 0 ? text.lastIndexOf("</summary>", trailing) : -1
+  if (end <= start) end = text.lastIndexOf("</summary>")
+  return text.slice(start + "<summary>".length, end).trim()
 }
 
 /** doStream: the foreign checkpoint annotated by this request's context hook, if any. */
