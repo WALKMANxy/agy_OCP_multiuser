@@ -789,10 +789,20 @@ export function summaryTailForAgy(
   providerId: string,
   delivered: (messageId: string) => boolean,
 ): { tail: any[]; pending: string[] } | undefined {
-  const tail: any[] = []
+  // The request still to be answered: the user messages after the last reply of any kind (a local
+  // plugin reply included, so an answered /btw or /bg isn't run again).
+  const lastReply = messages.findLastIndex((msg) => msg?.role === "assistant")
+  const tail = messages.slice(lastReply + 1).filter((msg) => msg?.role === "user")
+  const tailIds = new Set<string>()
+  for (const msg of tail) {
+    const id = messageIdOf(msg)
+    if (id === undefined || isCheckpointMessage(msg)) return undefined
+    tailIds.add(id)
+  }
   const pending: string[] = []
   let deliveredUsers = false
-  const done = () => ({ tail: tail.reverse(), pending: pending.reverse() })
+  // agy's prompt carries only the latest message: more than one it hasn't had can't be put back.
+  const done = () => pending.length <= 1 && pending.every((id) => tailIds.has(id)) ? { tail, pending: pending.reverse() } : undefined
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
@@ -800,9 +810,8 @@ export function summaryTailForAgy(
     if (msg.role === "assistant") return hasAcpMarker(msg, providerId) ? done() : undefined
     // An earlier checkpoint with no reply of agy's after it: conservatively unseen (a handoff).
     if (isCheckpointMessage(msg)) return undefined
-    const id = typeof msg.id === "string" ? msg.id : (msg.providerOptions ?? msg.providerMetadata)?.antigravityAcp?.messageId
-    if (typeof id !== "string") return undefined
-    tail.push(msg)
+    const id = messageIdOf(msg)
+    if (id === undefined) return undefined
     if (isPluginUserText(plainMessageText(msg))) continue
     if (delivered(id)) deliveredUsers = true
     else pending.push(id)
@@ -810,10 +819,27 @@ export function summaryTailForAgy(
   return deliveredUsers ? done() : undefined
 }
 
-/** The text inside a checkpoint's outer `<summary>` tags, as the compaction hook returned it. */
+/** A reply this profile's agy gave (its marker), for callers outside this module. */
+export function hasAcpMarkerFor(msg: any, providerId: string): boolean {
+  return hasAcpMarker(msg, providerId)
+}
+
+/** A user message's OpenCode ID: its own, or the one the context hook tagged it with. */
+export function messageIdOf(msg: any): string | undefined {
+  const id = typeof msg?.id === "string" ? msg.id : (msg?.providerOptions ?? msg?.providerMetadata)?.antigravityAcp?.messageId
+  return typeof id === "string" ? id : undefined
+}
+
+/**
+ * The text inside a checkpoint's `<summary>` tags, as the compaction hook returned it. OpenCode
+ * appends the recent context after the summary, and that is the user's own text, which may
+ * contain the tags: the summary ends at the last `</summary>` before it.
+ */
 export function checkpointSummaryText(msg: any): string {
   const text = plainMessageText(msg)
-  return text.slice(text.indexOf("<summary>") + "<summary>".length, text.lastIndexOf("</summary>")).trim()
+  const recent = text.lastIndexOf("<recent-context>")
+  const end = recent >= 0 ? text.lastIndexOf("</summary>", recent) : text.lastIndexOf("</summary>")
+  return text.slice(text.indexOf("<summary>") + "<summary>".length, end).trim()
 }
 
 /** doStream: the foreign checkpoint annotated by this request's context hook, if any. */

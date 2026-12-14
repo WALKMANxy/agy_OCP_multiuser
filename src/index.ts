@@ -402,7 +402,8 @@ export default Plugin.define({
           }
           input.result = {
             summary,
-            ...(seen && seen.pending.length === 0
+            // Marked here only with no messages to put back: the restore puts them back otherwise.
+            ...(seen && seen.tail.length === 0
               ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId, ...(owner ? { acpSessionId: owner } : {}) } } }
               : {}),
           }

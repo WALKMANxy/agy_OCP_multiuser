@@ -70,6 +70,9 @@ import {
   findOwnCheckpointAnnotation,
   isCheckpointMessage,
   checkpointSummaryText,
+  hasAcpMarkerFor,
+  isLocalStatusMessage,
+  messageIdOf,
   AGY_COMPACTION_METADATA_KEY,
   plainMessageText,
   type AttachmentOptions,
@@ -520,7 +523,7 @@ function wakeTail(
   prompt: LanguageModelV3CallOptions["prompt"],
   answered: ReadonlySet<string> | undefined,
 ): "only" | "mixed" | undefined {
-  const boundary = prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool")
+  const boundary = prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m))
   const tail = prompt.slice(boundary + 1).filter((m) => m.role !== "system")
   if (!tail.some(isWakeMessage)) return undefined
   // A message an earlier turn already took (one cut short may have left no reply) is not new.
@@ -1841,8 +1844,9 @@ export class SessionBridgeManager {
         s.pendingPreambleSessionId = undefined
         s.settlingPrompt = undefined
         s.lastContextUsed = undefined
-        // The next agy session never got them.
+        // The next agy session never got them, nor made those summaries.
         s.deliveredUsers = undefined
+        for (const key of [...this.summaryTails.keys()]) if (key.startsWith(`${sessionID}\u0000`)) this.summaryTails.delete(key)
         this.untrackWarmedIdle(sessionID)
         await this.runStorageRemove(sessionID)
       } finally {
@@ -4287,7 +4291,7 @@ export class SessionBridgeManager {
   ): { readonly prompt: LanguageModelV3CallOptions["prompt"]; readonly answers: Array<{ readonly question: string; readonly answer: Promise<string> }>; readonly only: boolean } | undefined {
     const prompt = options.prompt
     const isLocal = (m: (typeof prompt)[number]) => m.role === "user" && isLocalCommand(plainMessageText(m))
-    const boundary = prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool")
+    const boundary = prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m))
     const tail = prompt.slice(boundary + 1)
     if (!tail.some(isLocal)) return undefined
     const cleaned = prompt.filter((m, i) => i <= boundary || !isLocal(m))
@@ -4552,7 +4556,7 @@ export class SessionBridgeManager {
     if (tail.length) this.summaryTails.set(key, tail.map((message) => ({ ...message })))
     while (this.summaryTails.size > MAX_SUMMARY_TAILS) this.summaryTails.delete(this.summaryTails.keys().next().value!)
     const records = (await this.ownedSummaries(sessionID)).filter((record) => record.hash !== hash)
-    records.push({ hash, acpSessionId, ...(pending.length ? { pending: [...pending] } : {}), ...(tail.length ? { tail: tail.map((m) => String(m.id)) } : {}) })
+    records.push({ hash, acpSessionId, ...(pending.length ? { pending: [...pending] } : {}), ...(tail.length ? { tail: tail.map((m) => String(messageIdOf(m))) } : {}) })
     try {
       await Effect.runPromise(this.ctx.storage.set(`${this.ownedStorageKeyPrefix}${sessionID}`, records.slice(-MAX_OWNED_SUMMARIES) as any))
     } catch {}
@@ -4591,13 +4595,22 @@ export class SessionBridgeManager {
     const hash = ownedSummaryHash(summary)
     const record = (await this.ownedSummaries(sessionID)).findLast((x) => x.hash === hash)
     if (!record) return
-    const after = new Set(messages.slice(index + 1).map((message) => message?.id).filter((id) => typeof id === "string"))
+    const rest = messages.slice(index + 1).filter((message) => message?.role === "user" || message?.role === "assistant")
     const tailIds = record.tail ?? []
-    const present = tailIds.filter((id) => after.has(id))
     const kept = this.summaryTails.get(`${sessionID}\u0000${hash}`)
-    if (present.length !== tailIds.length) {
-      if (present.length > 0 || kept?.length !== tailIds.length) return
-      messages.splice(index + 1, 0, ...kept.map((message) => ({ ...message })))
+    if (rest.length === 0) {
+      // The request right after the compaction: nothing follows the checkpoint yet.
+      if (tailIds.length > 0) {
+        if (kept?.length !== tailIds.length) return
+        messages.splice(index + 1, 0, ...kept.map((message) => ({ ...message })))
+      }
+    } else if (
+      // A later request: agy answered after the checkpoint (it had the tail), or the tail follows
+      // it as it would without the compaction.
+      !rest.some((message) => message.role === "assistant" && !isLocalStatusMessage(message) && hasAcpMarkerFor(message, this.profileId)) &&
+      !tailIds.every((id) => rest.some((message) => messageIdOf(message) === id))
+    ) {
+      return
     }
     messages[index] = {
       ...checkpoint,

@@ -9,6 +9,7 @@ import {
 } from "../src/history-sanitizer.js"
 import plugin from "../src/index.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { WAKE_TEXT } from "../src/background.js"
 
 let previousPreamble: string | undefined
 beforeEach(() => {
@@ -120,6 +121,22 @@ describe("agy compacts at the checkpoint OpenCode applied", () => {
       // The same checkpoint again (the next turn): agy is not asked twice.
       await run(bridge, promptFromCheckpoint("acp-1", "again"))
       expect(sent).toEqual(["/compact", "next", "again"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a wake-up or /bg put back after the checkpoint: the checkpoint is a boundary, never sent as a prompt", async () => {
+    const { bridge, sent } = makeBridge(async (_sid, blocks, update) => {
+      if (!isCompact(blocks)) update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "answer" } })
+      return { stopReason: "end_turn" }
+    })
+    try {
+      for (const text of [WAKE_TEXT, "/bg"]) {
+        const prompt = promptFromCheckpoint("acp-1", text, `msg_cp_${text.length}`)
+        await run(bridge, prompt)
+      }
+      expect(sent.some((t) => t.includes("conversation-checkpoint"))).toBe(false)
     } finally {
       await bridge.disposeAll()
     }
@@ -354,20 +371,31 @@ ${summary}
     }
   })
 
-  test("OpenCode's kept tail: a summary ending with a message agy was given is still its own", async () => {
+  test("one message agy hasn't had can be put back; two can't (agy's prompt carries only the latest)", async () => {
     const delivered = spyOn(SessionBridgeManager.prototype, "wasDelivered").mockImplementation((_sid: string, id: string) => id === "msg_u2")
+    const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
+    const wrapper = (summary: string) => ({
+      id: "msg_cp", role: "user", metadata: { keepID: "x" },
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n[User]: and test it\n</recent-context>\n</conversation-checkpoint>` }],
+    })
     try {
       await withPluginHooks((hooks) => Effect.gen(function* () {
         const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
         const reply = { role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { [PROFILE]: { acp: true } } }] }
-        // OpenCode keeps agy's reply to msg_u2 and what follows; the summary ends with msg_u2.
-        const seen: any = { sessionID: SID, model, messages: [{ id: "msg_u1", role: "user", content: [{ type: "text", text: "hi" }] }, reply, { id: "msg_u2", role: "user", content: [{ type: "text", text: "fix it" }] }] }
-        yield* hooks.get("compaction")!(seen)
-        expect(seen.result.metadata[AGY_COMPACTION_METADATA_KEY]).toEqual({ profileId: PROFILE, acpSessionId: "acp-1" })
-        // A message agy never got stays unseen: the next turn hands off.
-        const unseen: any = { sessionID: SID, model, messages: [...seen.messages, { id: "msg_u3", role: "user", content: [{ type: "text", text: "and test it" }] }] }
-        yield* hooks.get("compaction")!(unseen)
-        expect(unseen.result.metadata).toBeUndefined()
+        // msg_u2 was sent with Send now (agy has it); msg_u3 triggered the compaction.
+        const one: any = { sessionID: SID, model, messages: [user("msg_u1", "hi"), reply, user("msg_u2", "fix it"), user("msg_u3", "and test it")] }
+        yield* hooks.get("compaction")!(one)
+        const ctx1: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(one.result.summary)] }
+        yield* hooks.get("context")!(ctx1)
+        expect(findOwnCheckpointAnnotation(ctx1.messages)).toBeDefined()
+        expect(ctx1.messages.map((m: any) => m.id)).toEqual(["msg_cp", "msg_u2", "msg_u3"])
+        // Two messages agy hasn't had: foreign, so the history goes to agy as text.
+        const two: any = { sessionID: SID, model, messages: [user("msg_u1", "hi"), reply, user("msg_u4", "first"), user("msg_u5", "second")] }
+        yield* hooks.get("compaction")!(two)
+        const ctx2: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(two.result.summary)] }
+        yield* hooks.get("context")!(ctx2)
+        expect(findOwnCheckpointAnnotation(ctx2.messages)).toBeUndefined()
+        expect(findForeignCheckpointAnnotation(ctx2.messages)).toBeDefined()
       }))
     } finally {
       delivered.mockRestore()
