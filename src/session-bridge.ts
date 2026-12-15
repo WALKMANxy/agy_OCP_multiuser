@@ -60,6 +60,7 @@ import {
   API_ERROR_ABORT_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
+  endsWithOwnToolResults,
   extractToolResultsFromPrompt,
   hasUnseenNonAcpAssistantHistory,
   promptSinceOwnReply,
@@ -78,7 +79,7 @@ import {
   type AttachmentOptions,
 } from "./history-sanitizer.js"
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
-import { acquireConversationLock, LockHold } from "./conversation-lock.js"
+import { acquireConversationLock, closeLockFd, LockHold } from "./conversation-lock.js"
 import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
 import { type AcpRunnerConfig } from "./profiles.js"
@@ -1870,6 +1871,7 @@ export class SessionBridgeManager {
   }
 
   async deleteSession(sessionID: string): Promise<void> {
+    if (!this.sessions.has(sessionID)) return this.deleteColdSession(sessionID)
     this.handledCheckpoints.delete(sessionID)
     try {
       await this.resetSession(sessionID)
@@ -1883,6 +1885,26 @@ export class SessionBridgeManager {
       this.sessions.delete(sessionID)
     }
     this.notifyChanged(sessionID)
+  }
+
+  /**
+   * A deleted chat that isn't open in this process (e.g. deleted after a restart): what the plugin
+   * keeps for it goes too, without starting agy. On Linux another OpenCode on this profile may hold
+   * the chat: then its stored keys are left to that one.
+   */
+  private async deleteColdSession(sessionID: string): Promise<void> {
+    this.handledCheckpoints.delete(sessionID)
+    this.mcpRelay.revokeSession(sessionID)
+    for (const key of [...this.summaryTails.keys()]) if (key.startsWith(`${sessionID}\u0000`)) this.summaryTails.delete(key)
+    removeSessionAttachments(sessionID)
+    await Effect.runPromise(this.ctx.storage.remove(localTitleKey(sessionID))).catch(() => {})
+    const lock = await acquireConversationLock("session", sessionID)
+    if (lock.kind === "busy" || lock.kind === "unavailable") return
+    try {
+      await this.removeStoredKeys(sessionID)
+    } finally {
+      if (lock.kind === "held") closeLockFd(lock.fd)
+    }
   }
 
   /**
@@ -2250,20 +2272,18 @@ export class SessionBridgeManager {
     const claim = this.sessions.get(sessionID)?.hold?.ref()
     if (process.platform === "linux" && !claim) return
     try {
-      try {
-        await Effect.runPromise(this.ctx.storage.remove(`${this.storageKeyPrefix}${sessionID}`))
-      } catch {}
-      try {
-        await Effect.runPromise(this.ctx.storage.remove(`${this.preambleStorageKeyPrefix}${sessionID}`))
-      } catch {}
-      try {
-        await Effect.runPromise(this.ctx.storage.remove(`${this.compactedStorageKeyPrefix}${sessionID}`))
-      } catch {}
-      try {
-        await Effect.runPromise(this.ctx.storage.remove(`${this.ownedStorageKeyPrefix}${sessionID}`))
-      } catch {}
+      await this.removeStoredKeys(sessionID)
     } finally {
       claim?.()
+    }
+  }
+
+  /** Everything stored for one chat; each removal is tried even if another fails. */
+  private async removeStoredKeys(sessionID: string): Promise<void> {
+    for (const prefix of [this.storageKeyPrefix, this.preambleStorageKeyPrefix, this.compactedStorageKeyPrefix, this.ownedStorageKeyPrefix]) {
+      try {
+        await Effect.runPromise(this.ctx.storage.remove(`${prefix}${sessionID}`))
+      } catch {}
     }
   }
 
@@ -4932,6 +4952,16 @@ export class SessionBridgeManager {
         if (wakeTail(options.prompt, s.answeredMessages) === "only") {
           const said = bridge.takeIdleOutput(s)
           return { stream: said ? bridge.createImmediateTextStream(said, "background_report", "agy") : bridge.createEmptyStream("background_report") }
+        }
+        // Results of tools agy called in a turn that has since ended (agy stopped while OpenCode ran
+        // them): no turn waits for them, and a new one would send agy the message it already had.
+        if (endsWithOwnToolResults(options.prompt, bridge.profileId)) {
+          return {
+            stream: bridge.createImmediateTextStream(
+              "Antigravity's turn ended while OpenCode was running its tool, so the result wasn't passed on. Send a message to continue.",
+              "dead_turn_continuation",
+            ),
+          }
         }
         if (existingTurn) {
           // Mismatched turn (user interrupted & sent new prompt): tear down stale activeTurn

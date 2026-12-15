@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/effect"
-import { Effect, Option, Stream } from "effect"
+import { Cause, Effect, Option, Stream } from "effect"
 import { agyContextWindow, type AcpDiscoveredModel } from "./acp-client.js"
 import {
   ACP_PROVIDER_ID,
@@ -34,6 +34,7 @@ import {
 import { AcpRpc, type AcpProfileInfo, type AcpUsageSummary } from "./rpc.js"
 import type { AcpActivityChanged } from "./activity.js"
 import { SessionBridgeManager } from "./session-bridge.js"
+import { redactedErrorMessage } from "./redact.js"
 import { createAgyUsageFetcher, createUsagePushFilter } from "./usage.js"
 
 const PACKAGE_ID = "aisdk:antigravity-acp"
@@ -617,12 +618,15 @@ export default Plugin.define({
             ],
           })
           .pipe(
-            Stream.runForEach((evt: any) => {
+            // Each event on its own: a handler that throws or fails is logged, and the next events
+            // are still handled (one failure must not end the subscription for the plugin's life).
+            Stream.runForEach((evt: any) => Effect.suspend(() => {
               const sid = evt?.data?.sessionID
               if (typeof sid !== "string" || sid.length === 0) {
                 return Effect.void
               }
-              const targets = [...runtimes.values()].filter((rt) => rt.bridge.hasSession(sid))
+              // A deleted chat reaches every profile, open here or not: its stored data goes too.
+              const targets = [...runtimes.values()].filter((rt) => evt.type === "session.deleted" || rt.bridge.hasSession(sid))
               if (targets.length === 0) return Effect.void
               // Send now: a text-only message sent while a turn runs goes to agy at once (files,
               // skills and agents wait for OpenCode's own delivery).
@@ -660,7 +664,14 @@ export default Plugin.define({
                   ),
                 )
               })
-            }),
+            }).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Antigravity ACP: an OpenCode event handler failed", {
+                  eventType: evt?.type,
+                  error: redactedErrorMessage(Cause.squash(cause)),
+                }),
+              ),
+            )),
             Effect.catch(() => Effect.void),
           ),
       )
