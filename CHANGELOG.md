@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.5 (2026-12-15)
 
 ### Fixed
 - When agy stopped while OpenCode was running one of its tools (agy exited, or the turn was ended), the tool's result started a new turn that sent agy your last message again, so it redid what you'd asked. The result now ends with a short note, and agy gets nothing until you send a message.
