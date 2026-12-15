@@ -19,6 +19,18 @@ function hasProviderKey(holder: any, providerId: string): boolean {
 
 export const UNSAFE_INTERNAL_SIGNATURE = /\bsession_move\b|tools\.opencode\./i
 
+/**
+ * agy reports a failed turn as plain reply text: a single "⚠ ..." line ("⚠ NOT_FOUND (code 404):
+ * ...", "⚠ agent executor error: ..."). That line, standing as the whole reply, is the error's
+ * message; anything else (a real answer, even one quoting such a line) is not.
+ */
+export function agyErrorNotice(reply: string | undefined): string | undefined {
+  const text = reply?.trim()
+  if (!text || text.includes("\n")) return undefined
+  const match = /^⚠️?\s*(\S.*)$/.exec(text)
+  return match ? `Antigravity: ${match[1]}` : undefined
+}
+
 export const API_ERROR_ABORT_PATTERN =
   /API error \(attempt \d+\)|RESOURCE_EXHAUSTED|Individual quota reached|\(code 429\)|\(code 403\)|PERMISSION_DENIED/i
 

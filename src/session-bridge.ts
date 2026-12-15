@@ -57,6 +57,7 @@ import {
 import { logNativeTool } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
+  agyErrorNotice,
   API_ERROR_ABORT_PATTERN,
   buildTextOnlyHandoffPromptBlocks,
   buildThinAcpPromptBlocks,
@@ -265,6 +266,11 @@ interface ActiveTurn {
   controllerCleanup?: () => void
   readonly bufferedParts: LanguageModelV3StreamPart[]
   openTextId?: string
+  /** The start of agy's reply text in this turn (up to ~4 KB). */
+  replyText?: string
+  /** A subagent's turn agy ended while its commands ran: held open for them (see holdForCommands). */
+  awaitingCommands?: boolean
+  commandsTimer?: ReturnType<typeof setTimeout>
   openReasoningId?: string
   pendingReasoningWhitespace?: string
   partSeq: number
@@ -433,6 +439,8 @@ interface BridgeSession {
   approvalsWaiting?: number
   /** OpenCode IDs of user messages a turn was started for (bounded): a wake-up never re-sends them. */
   answeredMessages?: Set<string>
+  /** A subagent's chat (see lookupSubagent); undefined until OpenCode has said. */
+  subagent?: boolean
   /** User messages (OpenCode IDs) sent to agy session `acpSessionId`, newest last; bounded. */
   deliveredUsers?: { readonly acpSessionId: string; readonly ids: Set<string> }
 }
@@ -2031,13 +2039,20 @@ export class SessionBridgeManager {
     mode: "stop" | "supersede" | "force" = "stop",
   ): Promise<void> {
     const s = this.sessions.get(sessionID)
-    if (!s?.activeTurn) return
+    if (!s?.activeTurn) {
+      // A cancelled subagent with no turn running: what it left running (a daemon) goes too.
+      if (s?.subagent && mode !== "supersede" && s.commands?.size && s.proc && !s.proc.isClosed && s.acpSessionId) {
+        s.proc.notifyCancel(s.acpSessionId)
+      }
+      return
+    }
     const turn = s.activeTurn
     const commands = [...(s.commands?.values() ?? [])]
     // Only what this answer waits on is the answer's; everything else runs on its own.
     const waitedOn = commands.filter((c) => !c.background && turn.activeNativeTools.has(c.id))
     const background = commands.filter((c) => !waitedOn.includes(c))
-    const spare = mode !== "force" && background.length > 0
+    // A stopped subagent is stopped with its commands (its parent cancelled it).
+    const spare = mode !== "force" && background.length > 0 && !s.subagent
     this.endSubagentActivity(s, turn, subagentStatus)
     // Cut short: steered messages OpenCode hasn't delivered yet stay marked as sent. agy has them
     // in its history (the cancelled prompt carried them), so OpenCode's later delivery sends nothing.
@@ -3511,7 +3526,7 @@ export class SessionBridgeManager {
 
   /** `session/cancel`, unless background commands run: it would kill them too (the prompt ends anyway). */
   private cancelSparing(s: BridgeSession, proc: AcpProcess, acpSessionId: string): void {
-    if ([...(s.commands?.values() ?? [])].some((c) => c.background)) return
+    if (!s.subagent && [...(s.commands?.values() ?? [])].some((c) => c.background)) return
     proc.notifyCancel(acpSessionId)
   }
 
@@ -3520,6 +3535,39 @@ export class SessionBridgeManager {
     turn.watchdog = undefined
     clearTimeout(turn.heldTimer)
     turn.heldTimer = undefined
+    clearTimeout(turn.commandsTimer)
+    turn.commandsTimer = undefined
+  }
+
+  /**
+   * A subagent's parent takes the end of its turn as its result. agy ending its prompt while a
+   * command it ran still works ("waiting for the tests") isn't the end: the turn stays open, agy's
+   * report on the command streams into it, and it ends once no such command runs and agy is quiet.
+   * Daemons never end, so they don't hold it. False when the turn ends now.
+   */
+  private holdForCommands(s: BridgeSession, turn: ActiveTurn): boolean {
+    if (!s.subagent || turn.promptError || turn.abortedOnApiError || turn.promptResult?.stopReason !== "end_turn") return false
+    if (agyErrorNotice(turn.replyText) || !this.subagentWorkRunning(s)) return false
+    turn.awaitingCommands = true
+    this.armCommandsSettle(s, turn)
+    return true
+  }
+
+  private subagentWorkRunning(s: BridgeSession): boolean {
+    return [...(s.commands?.values() ?? [])].some((c) => !c.daemon)
+  }
+
+  /** Ends a held subagent turn once its commands are done and agy has been quiet for a moment. */
+  private armCommandsSettle(s: BridgeSession, turn: ActiveTurn): void {
+    clearTimeout(turn.commandsTimer)
+    turn.commandsTimer = setTimeout(() => {
+      turn.commandsTimer = undefined
+      if (s.activeTurn !== turn || !turn.awaitingCommands || this.disposed) return
+      if (this.subagentWorkRunning(s)) return
+      turn.awaitingCommands = false
+      this.finalizeTurnStop(s, turn)
+    }, this.wakeDelayMs)
+    turn.commandsTimer.unref?.()
   }
 
   /** A command agy didn't start as a daemon keeps its prompt open while it lives (probes 2, 8). */
@@ -3533,7 +3581,8 @@ export class SessionBridgeManager {
    * quiet for `heldQuietMs`, ends for OpenCode; whatever agy says later comes as a wake-up.
    */
   private armHeldCheck(s: BridgeSession, turn: ActiveTurn, delay = this.heldQuietMs): void {
-    if (!this.holdsPromptOpen(s)) return
+    // A subagent's turn stays open while its commands run: its parent takes the end as the result.
+    if (s.subagent || !this.holdsPromptOpen(s)) return
     clearTimeout(turn.heldTimer)
     turn.heldTimer = setTimeout(() => this.checkHeld(s, turn), Math.max(1, delay))
     turn.heldTimer.unref?.()
@@ -3624,7 +3673,9 @@ export class SessionBridgeManager {
 
   private requestWake(s: BridgeSession): void {
     const idle = s.idleOutput
-    if (!idle || idle.wakeRequested || !idle.text.trim() || s.activeTurn || this.disposed || !this.wakeSession) return
+    // A subagent's chat isn't woken: its parent already has its result, and each wake would hand
+    // it another. What agy said opens the reply to the parent's next message instead.
+    if (!idle || idle.wakeRequested || !idle.text.trim() || s.activeTurn || s.subagent || this.disposed || !this.wakeSession) return
     idle.wakeRequested = true
     // A wake that failed is asked for again on agy's next output.
     this.wakeSession(s.sessionID, WAKE_TEXT).catch(() => {
@@ -3662,6 +3713,8 @@ export class SessionBridgeManager {
     s.lastOutputAt = Date.now()
     this.trackCommand(s, update)
     if (s.activeTurn && !s.activeTurn.heldTimer) this.armHeldCheck(s, s.activeTurn)
+    // A held subagent turn: any word from agy (a command's end, its report) restarts the quiet wait.
+    if (s.activeTurn?.awaitingCommands) this.armCommandsSettle(s, s.activeTurn)
     const kind = update.sessionUpdate
     if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
       const title = update.title.trim()
@@ -3751,6 +3804,8 @@ export class SessionBridgeManager {
       const text = (update.content as any)?.text
       if (typeof text !== "string" || text.length === 0) return
       turn.pendingReasoningWhitespace = undefined
+      // Enough of the reply to tell an agy error notice standing as the whole reply (see agyErrorNotice).
+      if ((turn.replyText?.length ?? 0) < 4096) turn.replyText = (turn.replyText ?? "") + text
 
       if (API_ERROR_ABORT_PATTERN.test(text)) {
         turn.abortedOnApiError = true
@@ -3994,6 +4049,7 @@ export class SessionBridgeManager {
   }
 
   private finalizeTurnStop(s: BridgeSession, turn: ActiveTurn): void {
+    if (this.holdForCommands(s, turn)) return
     this.clearTurnTimers(turn)
     if (turn.flushTimer) {
       clearTimeout(turn.flushTimer)
@@ -4022,6 +4078,20 @@ export class SessionBridgeManager {
 
     this.closeOpenBlocks(turn)
     this.finishUnconfirmedNativeTools(s, turn)
+
+    // agy reported an error as its whole reply ("⚠ NOT_FOUND ...", "⚠ agent executor error: ..."):
+    // the turn failed, not answered (a subagent's parent would count it done). agy may still be at
+    // work on it, so its prompt is cancelled too (sparing a normal chat's background commands).
+    const failure = agyErrorNotice(turn.replyText)
+    if (failure) {
+      if (s.proc && !s.proc.isClosed && s.acpSessionId) this.cancelSparing(s, s.proc, s.acpSessionId)
+      this.endSubagentActivity(s, turn, "failed")
+      this.finishControllerWithError(turn, new Error(failure))
+      if (s.activeTurn === turn) s.activeTurn = undefined
+      this.releaseTurnCommands(s)
+      this.notifyChanged(s.sessionID)
+      return
+    }
 
     const stopReason = turn.promptResult?.stopReason
     const unified: LanguageModelV3FinishReason["unified"] =
@@ -4731,6 +4801,21 @@ export class SessionBridgeManager {
   }
 
   /** Directory of an OpenCode session, or the plugin's default when it can't be read. */
+  /**
+   * Whether the chat is a subagent's (OpenCode gave it a parent). Its parent counts it finished
+   * when a turn ends: such a turn stays open while agy's commands run, nothing wakes it later, and
+   * Stop ends its commands too. Undefined when OpenCode couldn't say.
+   */
+  async lookupSubagent(sessionID: string): Promise<boolean | undefined> {
+    try {
+      const info = await Effect.runPromise(this.ctx.session.get({ sessionID: sessionID as any }))
+      const parent = (info as any)?.parentID
+      return typeof parent === "string" && parent.length > 0
+    } catch {
+      return undefined
+    }
+  }
+
   async resolveSessionDirectory(sessionID: string): Promise<string> {
     const existing = this.sessions.get(sessionID)
     try {
@@ -4872,6 +4957,8 @@ export class SessionBridgeManager {
         }
 
         const s = bridge.getOrCreateSession(sessionID, true)
+        // Asked once per chat (a session's parent never changes); unanswered, asked again next time.
+        if (s.subagent === undefined && !isEphemeralSession(sessionID)) s.subagent = await bridge.lookupSubagent(sessionID)
 
         // A wake-up that came with the user's own message: that message is the turn (agy's report
         // opens its reply); the wake-up text is never agy's input.

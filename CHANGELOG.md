@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A subagent run on Antigravity (an OpenCode subagent chat) counted as finished while agy still worked: agy ending its prompt with "waiting for the tests" ended the turn, which hands the parent a "completed" result, and each later report woke the subagent and handed the parent another one. In a subagent's chat the turn now stays open while the commands agy ran are working, agy's report on them comes in the same reply, and nothing wakes it afterwards (what agy says later opens the reply to the parent's next message). Daemons like dev servers don't hold it open.
+- Stopping (or cancelling) a subagent run on Antigravity left its commands running; it now cancels them too.
+- An agy error reported as the whole reply ("⚠ NOT_FOUND (code 404): ...", "⚠ agent executor error: ...") ended the turn as a success, so a subagent's parent took it as done, and agy could carry on working by itself. The turn now ends as an error with that message, and agy's prompt is cancelled (a normal chat's background commands are still spared).
+
 ## 0.3.5 (2026-12-15)
 
 ### Fixed
