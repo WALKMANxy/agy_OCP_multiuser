@@ -848,6 +848,22 @@ export function summarizeTitleFromMessages(messages: readonly any[]): string | u
 }
 
 /** A reply this profile's agy gave (its marker), for callers outside this module. */
+/**
+ * The request ends with results of OpenCode tools this profile's agy called, with nothing after
+ * them: a turn's continuation (a new message from the user would follow the results).
+ */
+export function endsWithOwnToolResults(prompt: LanguageModelV3Prompt, providerId: string): boolean {
+  const messages = prompt.filter((m) => m.role !== "system")
+  if (messages.at(-1)?.role !== "tool") return false
+  for (let i = messages.length - 2; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg.role === "tool") continue
+    return msg.role === "assistant" && hasAcpMarker(msg, providerId) &&
+      (msg.content as any[]).some((part) => part?.type === "tool-call")
+  }
+  return false
+}
+
 export function hasAcpMarkerFor(msg: any, providerId: string): boolean {
   return hasAcpMarker(msg, providerId)
 }

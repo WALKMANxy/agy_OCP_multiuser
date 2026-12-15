@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- When agy stopped while OpenCode was running one of its tools (agy exited, or the turn was ended), the tool's result started a new turn that sent agy your last message again, so it redid what you'd asked. The result now ends with a short note, and agy gets nothing until you send a message.
+- Deleting a chat that wasn't open in the plugin (for example after a restart) left what the plugin keeps for it: the agy session it maps to, the preamble and compaction records, its provisional title and the files saved for agy. They are removed now, without starting agy. On Linux, if another OpenCode on the same profile has the chat open, its records are left to that one.
+- One OpenCode event handler failing (Stop, steer, delete) ended event handling for the rest of the plugin's life, so later Stops and deletes were ignored. Each event is handled on its own now, and a failure is logged.
+- If agy's input pipe failed while agy kept running, stopping it later did nothing, and the process could be left behind. It is stopped as usual now.
+
 ## 0.3.4 (2026-12-14)
 
 ### Fixed
