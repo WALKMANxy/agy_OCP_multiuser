@@ -587,6 +587,9 @@ export class AcpProcess {
   private stderr = new OutputTail()
   private wslStartupStdout?: OutputTail
   private closed = false
+  /** Teardown (killImmediate / dispose) has run. Separate from `closed`: a failed stdin closes
+   * the RPC side while the child may still run, and teardown must still signal it. */
+  private terminating = false
   private exitNotified = false
   private binary: string
   private readonly mapPath: (p: string) => string
@@ -631,6 +634,7 @@ export class AcpProcess {
     this.proc.stdin.on("error", (err) => {
       // WSL can close stdin before writing its startup diagnostics.
       if (this.wslStartupStdout && (err as NodeJS.ErrnoException).code === "EPIPE") return
+      // No more RPCs; the child itself is stopped by killImmediate / dispose, which still run.
       this.closed = true
       this.failAllPending(err)
     })
@@ -1086,13 +1090,15 @@ export class AcpProcess {
   }
 
   killImmediate(): void {
-    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
+    // Exited, or never started (spawn failed): nothing to signal.
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null || this.proc.pid === undefined) {
       this.closed = true
       this.failAllPending(new Error("AcpProcess halted immediately"))
       this.destroyStreams()
       return
     }
-    if (this.closed) return
+    if (this.terminating) return
+    this.terminating = true
     this.closed = true
     this.failAllPending(new Error("AcpProcess halted immediately"))
     this.signalProcess("SIGTERM")
@@ -1111,13 +1117,15 @@ export class AcpProcess {
   }
 
   async dispose(): Promise<void> {
-    if (this.proc.exitCode !== null || this.proc.signalCode !== null) {
+    // Exited, or never started (spawn failed): nothing to signal.
+    if (this.proc.exitCode !== null || this.proc.signalCode !== null || this.proc.pid === undefined) {
       this.closed = true
       this.failAllPending(new Error("AcpProcess disposed"))
       this.destroyStreams()
       return
     }
-    if (this.closed) return
+    if (this.terminating) return
+    this.terminating = true
     this.closed = true
     this.failAllPending(new Error("AcpProcess disposed"))
     try {
