@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.6 (2026-12-15)
 
 ### Fixed
 - A subagent run on Antigravity (an OpenCode subagent chat) counted as finished while agy still worked: agy ending its prompt with "waiting for the tests" ended the turn, which hands the parent a "completed" result, and each later report woke the subagent and handed the parent another one. In a subagent's chat the turn now stays open while the commands agy ran are working, agy's report on them comes in the same reply, and nothing wakes it afterwards (what agy says later opens the reply to the parent's next message). Daemons like dev servers don't hold it open.
