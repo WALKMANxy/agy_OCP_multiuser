@@ -5244,23 +5244,31 @@ export class SessionBridgeManager {
 
         // Apply model + thinking level target
         const target = resolveAcpModelTarget(bridge.catalog, modelID, variant)
-        const applyModelTarget = async (): Promise<void> => {
-          if (s.lastModelId !== target.acpModelId) {
+        const applyModelTarget = async () => {
+          if (s.lastModelId === target.acpModelId) return
+          // The fallback can change the base model before the thought level fails.
+          // Invalidate the old selection until the whole change has succeeded.
+          s.lastModelId = undefined
+          try {
             try {
               await proc.setModel(acpSessionId, target.acpModelId)
-            } catch {
-              // Fallback to configOptions if combined ID isn't accepted on a model update
-              await proc.setConfigOption(acpSessionId, "model", target.baseModelId).catch(() => {})
+            } catch (err) {
+              if (isStructuredQuotaError(err) || API_ERROR_ABORT_PATTERN.test(redactedErrorMessage(err))) throw err
+              await proc.setConfigOption(acpSessionId, "model", target.baseModelId)
               if (target.thoughtLevel) {
-                await proc
-                  .setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
-                  .catch(() => {})
+                await proc.setConfigOption(acpSessionId, "thought_level", target.thoughtLevel)
               }
             }
-            s.lastModelId = target.acpModelId
+            if (!isStaleInstall()) s.lastModelId = target.acpModelId
+          } catch (err) {
+            if (isStaleInstall()) return
+            const reason = redactedErrorMessage(err)
+            const quota = isStructuredQuotaError(err) || API_ERROR_ABORT_PATTERN.test(reason)
+            if (quota) bridge.tripCircuitBreaker(reason, isGlobalBreakerError(reason) ? "global" : quotaBucketForModel(target.acpModelId))
+            return unavailable(new Error(`Could not select ${target.acpModelId}. No prompt was sent. ${reason}`),
+              quota ? "quota_cooldown" : "agy_model_failed")
           }
         }
-        await applyModelTarget()
 
         // A resetSession landing during setModel disposes `proc` and clears the
         // session: revalidate BEFORE installing s.activeTurn or calling
@@ -5273,6 +5281,8 @@ export class SessionBridgeManager {
           s.startGeneration !== ensuredGeneration ||
           (s.proc !== undefined && s.proc !== proc) ||
           (s.acpSessionId !== undefined && s.acpSessionId !== acpSessionId)
+        const failure = await applyModelTarget()
+        if (failure) return failure
         if (isStaleInstall()) {
           let retry: EnsuredSession
           try { retry = await bridge.ensureAcpSession(s) } catch (err) {
@@ -5287,7 +5297,8 @@ export class SessionBridgeManager {
           freshSession = freshSession || retry.freshSession
           if (retry.freshSession) s.pendingFreshHandoff = true
           ensuredGeneration = retry.generation ?? s.startGeneration
-          await applyModelTarget()
+          const retryFailure = await applyModelTarget()
+          if (retryFailure) return retryFailure
           if (isStaleInstall()) {
             throw new StaleAcpStartError()
           }
@@ -5487,7 +5498,7 @@ export class SessionBridgeManager {
               const message = err instanceof Error ? err.message : String(err)
               if (
                 restorable && before !== undefined && !failedPrompts.has(before) &&
-                !proc.isClosed && !API_ERROR_ABORT_PATTERN.test(message)
+                !proc.isClosed && !isStructuredQuotaError(err) && !API_ERROR_ABORT_PATTERN.test(message)
               ) {
                 turn.promptSeq = before
                 if (steerId !== undefined) turn.handOverDue?.delete(steerId)
@@ -5509,7 +5520,7 @@ export class SessionBridgeManager {
                 turn.promptError = error
               }
 
-              if (API_ERROR_ABORT_PATTERN.test(error.message)) {
+              if (isStructuredQuotaError(err) || API_ERROR_ABORT_PATTERN.test(error.message)) {
                 const global = isGlobalBreakerError(error.message)
                 const rec = bridge.tripCircuitBreaker(
                   error.message,

@@ -3007,7 +3007,7 @@ describe("Token/context window usage reporting", () => {
     resetSharedCatalogForTests()
   })
 
-  function makeUsageBridge(promptImpl: (onUpdate: any) => (sid: string, prompt: any[]) => Promise<any>) {
+  function makeUsageBridge(promptImpl: (onUpdate: any) => (sid: string, prompt: any[]) => Promise<any>, overrides = {}) {
     let onUpdateRef: any
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate }) => {
@@ -3025,6 +3025,7 @@ describe("Token/context window usage reporting", () => {
           notifyCancel: () => {},
           cancel: async () => {},
           prompt: promptImpl(onUpdate),
+          ...overrides,
           dispose: async () => {},
         } as any
       },
@@ -3153,6 +3154,49 @@ describe("Token/context window usage reporting", () => {
     const parts2 = await readAllParts(res2.stream)
     expect(parts2.find((p) => p.type === "finish")?.usage.inputTokens.total).toBeUndefined()
     await bridge.disposeAll()
+  })
+
+  test("failed model change sends nothing and retries selection on the next request", async () => {
+    let prompts = 0, selections = 0
+    const { bridge } = makeUsageBridge(() => async () => {
+      prompts++
+      return { stopReason: "end_turn" }
+    }, {
+      setModel: async () => { if (++selections === 1) throw new Error("unsupported") },
+      setConfigOption: async () => { throw new Error("unavailable") },
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const run = async () => readAllParts((await lm.doStream({
+      prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+      headers: { "x-opencode-session-id": "model-failure" },
+    } as any)).stream)
+    try {
+      expect((await run()).at(-1)?.finishReason.raw).toBe("agy_model_failed")
+      expect(prompts).toBe(0)
+      await run()
+      expect(selections).toBe(2)
+      expect(prompts).toBe(1)
+    } finally { await bridge.disposeAll() }
+  })
+
+  test("structured quota rejection blocks the next prompt even with a generic message", async () => {
+    let prompts = 0
+    const { bridge } = makeUsageBridge(() => async () => {
+      prompts++
+      throw Object.assign(new Error("Request failed"), { acpData: { status: "RESOURCE_EXHAUSTED" } })
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    try {
+      for (const sid of ["first", "second"]) {
+        const { stream } = await lm.doStream({
+          prompt: [{ role: "user", content: [{ type: "text", text: "hello" }] }],
+          headers: { "x-opencode-session-id": sid },
+        } as any)
+        const parts = await readAllParts(stream)
+        expect(parts.at(-1)?.finishReason.unified).toBe("stop")
+      }
+      expect(prompts).toBe(1)
+    } finally { await bridge.disposeAll() }
   })
 
   test("d) finishTurnCleanStop preserves lastContextUsed after interrupt/error", async () => {
