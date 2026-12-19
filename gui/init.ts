@@ -127,9 +127,6 @@ const MODE_OPTIONS: { id: AcpMode; label: string; detail: string }[] = [
   { id: "plan", label: "Plan", detail: "Creates a plan before executing changes." },
 ]
 
-/** The popover switch's short hint. */
-const OPENCODE_TOOLS_HINT = "Subagents, execute, MCP"
-
 const OPENCODE_TOOLS_EXPLANATION =
   "The model also gets OpenCode's own tools, relayed over the plugin's local MCP relay: OpenCode subagents on any model, execute, OpenCode's web tools, and your MCP servers. " +
   "File and shell tools are not relayed: agy keeps using its own. Questions work either way (agy's question form is shown through OpenCode). " +
@@ -180,8 +177,10 @@ function fmtBucketWindow(window: string, fallback: string): string {
 }
 
 function fmtResetLabel(resetTime: string | null, nowMs: number): string {
-  if (!resetTime) return ""
-  const target = Date.parse(resetTime)
+  // Drop a trailing timezone in parentheses, e.g. "... (Europe/Rome)": the clock below is local anyway.
+  const raw = (resetTime ?? "").trim().replace(/\s*\([^()]*\)\s*$/, "").trim()
+  if (!raw) return ""
+  const target = Date.parse(raw)
   if (!Number.isFinite(target)) return ""
   const diffMs = target - nowMs
   const d = new Date(target)
@@ -608,7 +607,6 @@ export default plugin.defineWindow((ctx) => {
   // -------------------------------------------------------------------------- actions
   const pop = {
     modeSaving: null as AcpMode | null,
-    codeModeSaving: false,
     reloading: false,
     error: null as string | null,
     runningOpen: false,
@@ -631,36 +629,6 @@ export default plugin.defineWindow((ctx) => {
       pop.error = fmtErr(err)
     } finally {
       pop.modeSaving = null
-      bump()
-    }
-  }
-
-  async function selectCodeMode(sid: string, pid: string, dir: string, enabled: boolean) {
-    const k = stateKey(sid, pid)
-    if (pop.codeModeSaving || (sid && !states.has(k)) || (states.get(k)?.codeModeEnabled ?? defaults.codeModeEnabled) === enabled) return
-    pop.error = null
-    pop.codeModeSaving = true
-    bump()
-    const gen = nextGen(k)
-    try {
-      const next = await rpc<AcpSessionState>("setCodeMode", { sessionID: sid, profileId: pid, codeModeEnabled: enabled }, dir)
-      updateSessionState(sid, pid, next, gen)
-      if (defaults.rememberLast) void refreshDefaults(dir)
-      const stopped = stoppedCommandsText(next.stoppedCommands)
-      Toast.Show({
-        title: enabled ? "OpenCode tools on" : "OpenCode tools off",
-        description:
-          (enabled
-            ? "OpenCode subagents, execute, web tools and MCP are relayed to agy. This chat continues in a fresh agy session with a text handoff of the conversation."
-            : "agy keeps only its own tools (questions still work). This chat continues in a fresh agy session with a text handoff of the conversation.") +
-          (stopped ? ` ${stopped}` : ""),
-        variant: stopped ? "default" : "success",
-        ...(stopped ? { duration: 10 } : {}),
-      })
-    } catch (err) {
-      pop.error = fmtErr(err)
-    } finally {
-      pop.codeModeSaving = false
       bump()
     }
   }
@@ -734,53 +702,209 @@ export default plugin.defineWindow((ctx) => {
     }, 1_000)
   }
 
-  // -------------------------------------------------------------------------- popover UI
-  const sectionTitle = (text: string) => ui.text(text, { size: 11, weight: "semibold", color: "text-weak" })
-  const hint = (text: string) => ui.text(text, { size: 11, color: "text-weaker", wrap: true })
-  const alert = (text: string, tone: "danger" | "warning" | "success") =>
-    ui.row({ gap: 6, pad: 8, radius: 6, fill: "surface-2", align: "start", help: text }, [
-      ui.icon(tone === "danger" ? "circle-exclamation" : tone === "warning" ? "warning" : "check-small", { size: 14, tone }),
-      ui.text(text, { size: 12, wrap: true, maxLines: 3, grow: 1, shrink: true }),
+  // -------------------------------------------------------------------------- shared look
+  // The legacy GUI's CSS (src/gui.tsx, `agy-*` classes), as Psychoscript props: cards on `bg-base`
+  // with a hairline border, 11px section titles, muted 11.5px hints, small grey chips.
+  const sectionTitle = (text: string, hoverable = false) =>
+    ui.text(text, { size: 11, weight: 530, lineHeight: 15, color: "text-weaker", hoverGroupColor: hoverable ? "text-weak" : undefined })
+  const hint = (text: string, color: Color = "text-weak") => ui.text(text, { size: 11.5, lineHeight: 15, color, wrap: true })
+  /** `agy-usage-card` / `agy-settings-group` / `agy-profile-row`. */
+  const card = (props: UiBoxProps, children: (UiNode | null)[]) =>
+    ui.col({ gap: 8, px: 9, py: 8, radius: 7, fill: "bg-base", border: "border-weak", borderWidth: 0.5, ...props }, children)
+  /** `agy-chip`. */
+  const chip = (text: string) =>
+    ui.box({ px: 6, py: 1, radius: 5, fill: "surface-2" }, [ui.text(text, { size: 11, weight: 500, lineHeight: 16, color: "text-weak", noWrap: true })])
+  /** `agy-switch-label`. */
+  const switchLabel = (text: string) => ui.text(text, { size: 12.5, weight: 520, lineHeight: 16, color: "text-strong" })
+  /** `agy-field-label` / `agy-field-hint`. */
+  const fieldLabel = (text: string) => ui.text(text, { size: 12, weight: 500, color: "text-base" })
+  const fieldHint = (text: string) => ui.text(text, { size: 11, color: "text-weak", wrap: true })
+
+  type AlertTone = "danger" | "warning" | "success"
+  const ALERT_FILL: Record<AlertTone, Color> = { danger: "status-danger-bg", warning: "status-warning-bg", success: "status-success-bg" }
+  const ALERT_INK: Record<AlertTone, Color> = { danger: "status-danger", warning: "status-warning", success: "status-success" }
+  /** `agy-alert`: the popover's carries an icon and a tooltip; the dialogs' are text only. Clamped to 3 lines. */
+  const alert = (text: string, tone: AlertTone, opts: { icon?: boolean; help?: boolean; action?: UiNode | null } = {}) =>
+    ui.row(
+      {
+        gap: 7,
+        px: 9,
+        py: 7,
+        radius: 7,
+        align: "start",
+        fill: ALERT_FILL[tone],
+        border: ALERT_INK[tone],
+        borderWidth: 0.5,
+        role: tone === "success" ? undefined : "alert",
+        help: opts.help ? text : undefined,
+      },
+      [
+        opts.icon ? ui.icon(tone === "warning" ? "warning" : "circle-exclamation", { size: 14, color: ALERT_INK[tone], mt: 1 }) : null,
+        ui.text(text, { size: 12, lineHeight: 16, wrap: true, maxLines: 3, grow: 1, shrink: true, color: ALERT_INK[tone] }),
+        opts.action ?? null,
+      ],
+    )
+  /** `agy-usage-refresh`: the small bordered text button (Refresh, Stop). */
+  const smallButton = (text: string, opts: { icon?: IconName; loading?: boolean; disabled?: boolean; help?: string; onPress: () => void }) =>
+    ui.row(
+      {
+        gap: 4,
+        px: 6,
+        py: 1,
+        radius: 5,
+        align: "center",
+        border: "border-weak",
+        borderWidth: 0.5,
+        hover: "surface-hover",
+        cursor: "pointer",
+        role: "button",
+        label: text,
+        disabled: opts.disabled || opts.loading,
+        opacity: opts.disabled || opts.loading ? 0.6 : 1,
+        help: opts.help,
+        onPress: opts.onPress,
+      },
+      [
+        opts.loading ? ui.loader({ size: 12 }) : opts.icon ? ui.icon(opts.icon, { size: 12, color: "text-weak" }) : null,
+        ui.text(text, { size: 11, lineHeight: 15, color: "text-weak" }),
+      ],
+    )
+  /**
+   * `agy-mode-grid` of `agy-seg-btn`s: 2 columns in the popover, 4 in Manage. The picked mode has a
+   * stronger fill and border and a green check; the one being saved shows a loader.
+   */
+  const modeGrid = (
+    active: AcpMode,
+    saving: AcpMode | null,
+    disabled: boolean,
+    onPick: (m: AcpMode) => void,
+    opts: { cols: number; withHelp?: boolean },
+  ) =>
+    ui.col(
+      { gap: 5, cols: opts.cols },
+      MODE_OPTIONS.map((opt) => {
+        const selected = active === opt.id
+        return ui.row(
+          {
+            key: `mode-${opt.id}`,
+            gap: 6,
+            px: 9,
+            py: 5,
+            minH: 30,
+            radius: 6,
+            align: "center",
+            justify: "between",
+            fill: selected ? "surface-2" : "bg-base",
+            border: selected ? "border-strong" : "border-weak",
+            borderWidth: 0.5,
+            hover: selected || disabled ? undefined : "surface-hover",
+            cursor: "pointer",
+            role: "button",
+            label: opt.label,
+            help: opts.withHelp ? opt.detail : undefined,
+            disabled,
+            opacity: disabled ? 0.6 : 1,
+            onPress: () => onPick(opt.id),
+          },
+          [
+            ui.text(opt.label, { size: 12.5, lineHeight: 16, weight: selected ? 540 : 480, color: selected ? "text-strong" : "text-weak", truncate: true, shrink: true }),
+            saving === opt.id ? ui.loader({ size: 12 }) : selected ? ui.icon("check-small", { size: 14, color: "status-success" }) : null,
+          ],
+        )
+      }),
+    )
+  /** `AgySwitch`: a 30x18 track, green when on; a loader shows beside it while saving. */
+  const agySwitch = (checked: boolean, opts: { busy?: boolean; disabled?: boolean; label: string; onToggle: () => void }) => {
+    const off = Boolean(opts.busy || opts.disabled)
+    return ui.row({ gap: 6, align: "center" }, [
+      opts.busy ? ui.loader({ size: 12 }) : null,
+      ui.row(
+        {
+          w: 30,
+          h: 18,
+          px: 2,
+          radius: 9,
+          align: "center",
+          justify: checked ? "end" : "start",
+          fill: checked ? "status-success" : "surface-2",
+          border: checked ? "status-success" : "border-strong",
+          borderWidth: 0.5,
+          cursor: "pointer",
+          role: "switch",
+          label: `${opts.label}: ${checked ? "on" : "off"}`,
+          disabled: off,
+          opacity: off ? 0.6 : 1,
+          onPress: opts.onToggle,
+        },
+        [ui.box({ w: 13, h: 13, radius: 7, fill: "text-base" })],
+      ),
+    ])
+  }
+  /** `agy-switch-row`: the label and its hint on the left, the switch on the right. */
+  const switchRow = (label: string, detail: string, checked: boolean, opts: { busy?: boolean; disabled?: boolean; onToggle: () => void }) =>
+    ui.row({ gap: 12, align: "start", justify: "between" }, [
+      ui.col({ gap: 2, grow: 1, shrink: true, minW: 0 }, [switchLabel(label), hint(detail)]),
+      agySwitch(checked, { ...opts, label }),
+    ])
+  /** The host's `ui.Switch` (label + description), as the legacy dialog drew it. */
+  const hostSwitch = (label: string, description: string, checked: boolean, onChange: (v: boolean) => void) =>
+    ui.row({ gap: 12, align: "center" }, [
+      ui.col({ gap: 2, grow: 1, shrink: true }, [ui.text(label, { size: 13, weight: 540, color: "text-strong" }), fieldHint(description)]),
+      ui.switch({ checked, label, onChange: (e) => onChange(Boolean(e.checked)) }),
     ])
 
+  // -------------------------------------------------------------------------- popover UI
   function renderRunning(items: AcpActivityItem[], sid: string, pid: string, dir: string, now: number): UiNode | null {
     if (items.length === 0) return null
+    // Folded until opened; the elapsed clock ticks only while the open list shows anything.
     if (pop.runningOpen) ensureClock()
-    return ui.collapsible(
-      {
-        title: "Running now",
-        badge: agentsText(items.length),
-        open: pop.runningOpen,
-        size: "small",
-        onToggle: () => {
-          pop.runningOpen = !pop.runningOpen
-          bump()
+    return ui.col({ gap: 6 }, [
+      ui.row(
+        {
+          gap: 8,
+          align: "center",
+          justify: "between",
+          cursor: "pointer",
+          role: "button",
+          label: "Running now",
+          hoverGroup: true,
+          onPress: () => {
+            pop.runningOpen = !pop.runningOpen
+            bump()
+          },
         },
-      },
-      items.map((item) =>
-        ui.col({ key: `act-${item.id}`, gap: 2, py: 4 }, [
-          ui.row({ gap: 6, align: "center" }, [
-            ui.loader({ size: 12 }),
-            ui.text(item.label, { size: 12, truncate: true, grow: 1, shrink: true, help: item.description || item.label }),
-            // Estimates: agy doesn't say which subagent an inner call belongs to (and may send none).
-            ui.text(
-              `${formatActivityElapsed(now - item.startedAt)}${item.toolCount > 0 ? ` · ~${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""}`,
-              { size: 11, color: "text-weak", tabular: true },
-            ),
-            item.kind === "command"
-              ? ui.button({
-                  text: "Stop",
-                  size: "small",
-                  variant: "ghost",
-                  help: "Ask Antigravity to stop this command (not guaranteed); its other commands keep running",
-                  onPress: () => void stopCommand(sid, pid, dir, item.id),
-                })
-              : null,
+        [
+          ui.row({ gap: 4, align: "center" }, [
+            ui.box({ rotate: pop.runningOpen ? 90 : 0 }, [sectionTitle("▸", true)]),
+            sectionTitle("Running now", true),
           ]),
-          item.lastAction ? ui.text(item.lastAction, { size: 11, mono: true, color: "text-weaker", truncate: true, help: item.lastAction }) : null,
-        ]),
+          sectionTitle(agentsText(items.length), true),
+        ],
       ),
-    )
+      ...(pop.runningOpen
+        ? items.map((item) =>
+            ui.col({ key: `act-${item.id}`, gap: 2 }, [
+              ui.row({ gap: 8, align: "center" }, [
+                ui.text(item.label, { size: 12, truncate: true, grow: 1, shrink: true, help: item.description || item.label }),
+                // Estimates: agy doesn't say which subagent an inner call belongs to (and may send none).
+                ui.text(
+                  `${formatActivityElapsed(now - item.startedAt)}${item.toolCount > 0 ? ` · ~${item.toolCount} ${item.toolCount === 1 ? "tool" : "tools"}` : ""}`,
+                  { size: 12, color: "text-weak", tabular: true, noWrap: true },
+                ),
+              ]),
+              item.lastAction ? ui.text(item.lastAction, { size: 12, mono: true, color: "text-weak", truncate: true, help: item.lastAction }) : null,
+              item.kind === "command"
+                ? ui.row({ justify: "end" }, [
+                    smallButton("Stop", {
+                      help: "Ask Antigravity to stop this command (not guaranteed); its other commands keep running",
+                      onPress: () => void stopCommand(sid, pid, dir, item.id),
+                    }),
+                  ])
+                : null,
+            ]),
+          )
+        : []),
+    ])
   }
 
   function renderUsage(pid: string, dir: string, now: number): UiNode {
@@ -792,34 +916,36 @@ export default plugin.defineWindow((ctx) => {
     } else if (shown.error || shown.groups.length === 0) {
       body = [hint(shown.error ?? "No quota data available.")]
     } else {
-      body = shown.groups.map((group, gi) =>
-        ui.col({ key: `group-${gi}-${group.name}`, gap: 6 }, [
-          gi > 0 ? ui.divider() : null,
-          ui.text(group.name, { size: 12, weight: "semibold", truncate: true, help: group.description }),
+      body = shown.groups.map((group, gi) => {
+        const groupNode = ui.col({ gap: 5 }, [
+          ui.text(group.name, { size: 11.5, lineHeight: 15, weight: 540, color: "text-base", truncate: true, help: group.description }),
           ...group.buckets.map((b) => {
             // Usage, like the pill's circle: the bar fills as the limit is used.
             const used = bucketUsedPercent(b)
             const reset = fmtResetLabel(b.resetTime, now)
             return ui.col({ key: `bucket-${b.id}`, gap: 3, help: b.description }, [
-              ui.row({ gap: 6, align: "center" }, [
-                ui.text(fmtBucketWindow(b.window, b.name), { size: 11, color: "text-weak" }),
-                ui.text(`${used}% used`, { size: 11, weight: "semibold", tabular: true }),
-                ui.spacer(),
-                reset ? ui.text(reset, { size: 11, color: "text-weaker", truncate: true, shrink: true }) : null,
+              // Label and percent on the left, the reset on the right; the reset wraps below when it doesn't fit.
+              ui.row({ gap: 8, align: "end", justify: "between", wrap: true }, [
+                ui.row({ gap: 5, align: "end", shrink: true }, [
+                  ui.text(fmtBucketWindow(b.window, b.name), { size: 11.5, lineHeight: 15, color: "text-weak", wrap: true, shrink: true }),
+                  ui.text(`${used}% used`, { size: 11.5, lineHeight: 15, weight: 560, color: "text-strong", noWrap: true, tabular: true }),
+                ]),
+                reset ? ui.text(reset, { size: 11, lineHeight: 15, color: "text-weaker", noWrap: true }) : null,
               ]),
               ui.progressBar({ value: used, max: 100, tone: barTone(used), height: 4 }),
             ])
           }),
-        ]),
-      )
+        ])
+        // Groups after the first sit under a hairline.
+        return gi === 0 ? ui.col({ key: `group-${gi}-${group.name}` }, [groupNode]) : ui.col({ key: `group-${gi}-${group.name}`, gap: 7 }, [ui.divider(), groupNode])
+      })
     }
     return ui.col({ gap: 6 }, [
-      ui.row({ align: "center" }, [
+      ui.row({ gap: 8, align: "center", justify: "between" }, [
         sectionTitle("Quota & resets"),
-        ui.spacer(),
-        ui.button({ text: "Refresh", icon: "refresh", size: "small", variant: "ghost", loading, onPress: () => void loadUsage(pid, dir, true) }),
+        smallButton("Refresh", { icon: "refresh", loading, onPress: () => void loadUsage(pid, dir, true) }),
       ]),
-      ui.col({ gap: 8, pad: 8, radius: 6, fill: "surface-2" }, body),
+      card({}, body),
     ])
   }
 
@@ -845,9 +971,7 @@ export default plugin.defineWindow((ctx) => {
     const st = states.get(target)
     const info = profileInfo(pid)
     const items = activity.get(target) ?? []
-    const runningCommands = items.filter((i) => i.kind === "command").length
     const activeMode: AcpMode = st?.mode ?? defaults.mode
-    const codeMode = st?.codeModeEnabled ?? defaults.codeModeEnabled
     /** A saved chat whose first state hasn't arrived: its controls wait for it. */
     const stateLoading = sid.length > 0 && st === undefined
     const modeMeta = MODE_OPTIONS.find((m) => m.id === activeMode) ?? MODE_OPTIONS[0]
@@ -862,12 +986,16 @@ export default plugin.defineWindow((ctx) => {
     else if (cooldownSecs > 0) [statusText, dot] = [`Cooldown · ${cooldownSecs}s`, "status-warning"]
     else if (st?.lastError) [statusText, dot] = ["Error", "status-danger"]
     else if (st?.connected) [statusText, dot] = ["Connected", "status-success"]
+    const pulsing = Boolean(st?.busy || st?.starting)
 
     let alertNode: UiNode | null = null
-    if (pop.error) alertNode = alert(pop.error, "danger")
+    if (pop.error) alertNode = alert(pop.error, "danger", { icon: true, help: true })
     else if (cooldownSecs > 0)
-      alertNode = alert(`Circuit breaker paused requests for ${cooldownSecs}s after upstream API error${st?.lastError ? `: ${st.lastError}` : "."}`, "warning")
-    else if (st?.lastError) alertNode = alert(st.lastError, "danger")
+      alertNode = alert(`Circuit breaker paused requests for ${cooldownSecs}s after upstream API error${st?.lastError ? `: ${st.lastError}` : "."}`, "warning", {
+        icon: true,
+        help: true,
+      })
+    else if (st?.lastError) alertNode = alert(st.lastError, "danger", { icon: true, help: true })
 
     const bridgeBadge = !st
       ? defaults.codeModeEnabled ? "OpenCode tools" : "OpenCode tools off"
@@ -876,13 +1004,15 @@ export default plugin.defineWindow((ctx) => {
         : "OpenCode tools off"
     const isWsl = info?.runnerType === "wsl"
 
-    return ui.col({ key: "agy-panel", w: "full", pt: 4, px: 8, pb: 8, gap: 12 }, [
-      // Status header
-      ui.row({ gap: 8, align: "center", pad: 8, radius: 6, fill: "surface-2", help: `${info?.name ?? "Antigravity ACP"} — ${statusText}` }, [
-        ui.box({ w: 8, h: 8, radius: 4, fill: dot }),
-        ui.text(isWsl ? `${info!.name} · ${statusText}` : statusText, { size: 12, weight: "medium", truncate: true, grow: 1, shrink: true }),
-        isWsl ? ui.badge({ text: `WSL2 · ${info!.distro}`, variant: "subtle" }) : null,
-        ui.badge({ text: bridgeBadge, variant: "neutral" }),
+    // The OpenCode tools switch lives in Manage (defaults for new chats) only; the chip shows this chat's state.
+    return ui.col({ key: "agy-panel", w: "full", pt: 2, px: 4, pb: 4, gap: 10 }, [
+      // Status: the state dot and text, the WSL and OpenCode tools chips.
+      ui.row({ gap: 8, px: 9, py: 7, radius: 7, align: "center", justify: "between", fill: "bg-base", border: "border-weak", borderWidth: 0.5 }, [
+        ui.row({ gap: 7, align: "center", shrink: true, minW: 0 }, [
+          ui.box({ w: 7, h: 7, radius: 4, fill: dot, loop: pulsing ? "blink:1.5:0.42" : undefined }),
+          ui.text(isWsl ? `${info!.name} · ${statusText}` : statusText, { size: 12.5, weight: 530, color: "text-strong", truncate: true, shrink: true }),
+        ]),
+        ui.row({ gap: 4, align: "center" }, [isWsl ? chip(`WSL2 · ${info!.distro}`) : null, chip(bridgeBadge)]),
       ]),
 
       alertNode,
@@ -890,79 +1020,49 @@ export default plugin.defineWindow((ctx) => {
 
       // Approval mode
       ui.col({ gap: 6 }, [
-        ui.row({ gap: 6, align: "center" }, [sectionTitle("Approval mode"), pop.modeSaving ? ui.loader({ size: 12 }) : null]),
-        ui.segmented({
-          items: MODE_OPTIONS.map((m) => ({ id: m.id, label: m.label })),
-          value: pop.modeSaving ?? activeMode,
-          w: "full",
-          showLabels: true,
-          onChange: (e) => {
-            if (e.value) void selectMode(sid, pid, dir, e.value as AcpMode)
-          },
-        }),
+        sectionTitle("Approval mode"),
+        modeGrid(activeMode, pop.modeSaving, pop.modeSaving !== null || stateLoading, (m) => void selectMode(sid, pid, dir, m), { cols: 2 }),
         hint(modeMeta.detail),
-      ]),
-
-      // OpenCode tools (Code Mode)
-      ui.col({ gap: 4 }, [
-        ui.row({ gap: 8, align: "center" }, [
-          ui.col({ gap: 0, grow: 1, shrink: true }, [
-            ui.text(codeMode && (st?.relayedToolCount ?? 0) > 0 ? `OpenCode tools (${st!.relayedToolCount})` : "OpenCode tools", { size: 12, weight: "medium" }),
-            hint(OPENCODE_TOOLS_HINT),
-          ]),
-          pop.codeModeSaving ? ui.loader({ size: 12 }) : null,
-          ui.switch({
-            checked: codeMode,
-            disabled: stateLoading || pop.codeModeSaving,
-            onChange: (e) => void selectCodeMode(sid, pid, dir, Boolean(e.checked)),
-          }),
-        ]),
-        runningCommands > 0
-          ? ui.text(
-              `Switching stops the ${runningCommands === 1 ? "command" : `${runningCommands} commands`} Antigravity is running (see Running now).`,
-              { size: 11, color: "status-warning", wrap: true },
-            )
-          : null,
       ]),
 
       renderUsage(pid, dir, now),
 
-      // Actions
-      ui.col({ gap: 6 }, [
+      // Models, under a hairline.
+      ui.col({ gap: 8 }, [
+        ui.divider(),
         ui.button({
-          text: `Models (${st?.modelCount ?? info?.modelCount ?? 9})`,
+          text: `Models (${st?.modelCount ?? 9})`,
           icon: "refresh",
           size: "small",
           variant: "neutral",
           w: "full",
           loading: pop.reloading,
-          help: "Reload this profile's model list from agy",
           onPress: () => void reloadModels(pid, sid, dir, true),
         }),
-        ui.row({ gap: 6 }, [
-          ui.button({
-            text: "Add profile",
-            icon: "plus",
-            size: "small",
-            variant: "neutral",
-            grow: 1,
-            onPress: () => {
-              Popover.Close()
-              openAddProfile()
-            },
-          }),
-          ui.button({
-            text: "Manage",
-            icon: "sliders",
-            size: "small",
-            variant: "neutral",
-            grow: 1,
-            onPress: () => {
-              Popover.Close()
-              openManage()
-            },
-          }),
-        ]),
+      ]),
+
+      ui.row({ gap: 6, cols: 2 }, [
+        ui.button({
+          text: "Add profile",
+          icon: "plus",
+          size: "small",
+          variant: "neutral",
+          w: "full",
+          onPress: () => {
+            Popover.Close()
+            openAddProfile()
+          },
+        }),
+        ui.button({
+          text: "Manage",
+          size: "small",
+          variant: "neutral",
+          w: "full",
+          onPress: () => {
+            Popover.Close()
+            openManage()
+          },
+        }),
       ]),
     ])
   }
@@ -1097,94 +1197,86 @@ export default plugin.defineWindow((ctx) => {
     }
   }
 
-  const settingSwitch = (title: string, detail: string, key: "codeModeEnabled" | "rememberLast") =>
-    ui.row({ gap: 12, align: "start" }, [
-      ui.col({ gap: 2, grow: 1, shrink: true }, [ui.text(title, { size: 12, weight: "medium" }), hint(detail)]),
-      manage.savingDefault === key ? ui.loader({ size: 12 }) : null,
-      ui.switch({
-        checked: defaults[key],
-        disabled: manage.savingDefault !== null,
-        onChange: (e) => void saveDefault(key, Boolean(e.checked)),
-      }),
-    ])
-
   ctx.AddDialog({
     id: "manage",
     title: "Manage Antigravity Profiles",
-    size: "tall",
+    size: "normal",
     render: () => {
       void changed.Version()
-      const active = activeProfileId()
       const rows = profiles.map((p) =>
-        ui.row({ key: `p-${p.id}`, gap: 8, align: "center", pad: 10, radius: 8, fill: "surface-1", border: p.id === active ? "accent" : "border-weak" }, [
-          ui.col({ gap: 2, grow: 1, shrink: true }, [
-            ui.row({ gap: 6, align: "center" }, [
-              ui.text(p.name, { size: 13, weight: "semibold", truncate: true, shrink: true }),
-              ui.badge({ text: p.runnerType === "wsl" ? `WSL2 · ${p.distro}` : "Native", variant: "subtle" }),
-            ]),
-            ui.text(`${p.id} · ${p.modelCount} models`, { size: 11, mono: true, color: "text-weak", truncate: true }),
-          ]),
-          ui.button({
-            text: "Use",
-            size: "small",
-            variant: "neutral",
-            onPress: () => {
-              if (selectProfileInComposer(p.id)) Dialog.Close()
-              else Toast.Error(`Couldn't select ${p.name}`, "No models for this profile are listed yet.")
-            },
-          }),
-          p.removable
-            ? ui.button({ text: "Remove", size: "small", variant: "ghost", loading: manage.removingId === p.id, onPress: () => void removeProfile(p) })
-            : null,
-        ]),
-      )
-
-      let settings: (UiNode | null)[]
-      if (!defaultsLoaded) {
-        settings = manage.defaultsError
-          ? [
-              alert(manage.defaultsError, "danger"),
-              ui.button({ text: "Retry", size: "small", variant: "neutral", loading: manage.defaultsLoading, onPress: () => void loadManageDefaults() }),
-            ]
-          : [ui.loader({ size: 14 })]
-      } else {
-        settings = [
-          manage.defaultsError ? alert(manage.defaultsError, "danger") : null,
-          ui.col({ gap: 10, pad: 10, radius: 7, fill: "surface-1", border: "border-weak" }, [
-            ui.col({ gap: 2 }, [sectionTitle("Defaults for new chats"), hint("All profiles. Existing chats keep their own settings.")]),
-            settingSwitch("OpenCode tools", OPENCODE_TOOLS_EXPLANATION, "codeModeEnabled"),
-            ui.col({ gap: 4 }, [
+        ui.row(
+          { key: `p-${p.id}`, gap: 10, px: 11, py: 9, radius: 7, align: "center", justify: "between", fill: "bg-base", border: "border-weak", borderWidth: 0.5 },
+          [
+            ui.col({ gap: 2, grow: 1, shrink: true, minW: 0 }, [
               ui.row({ gap: 6, align: "center" }, [
-                ui.text("Approval mode", { size: 12, weight: "medium" }),
-                manage.savingDefault === "mode" ? ui.loader({ size: 12 }) : null,
+                ui.text(p.name, { size: 13, weight: 500, color: "text-strong", truncate: true, shrink: true }),
+                chip(p.runnerType === "wsl" ? `WSL2 · ${p.distro}` : "Native"),
               ]),
-              ui.segmented({
-                items: MODE_OPTIONS.map((m) => ({ id: m.id, label: m.label })),
-                value: defaults.mode,
-                w: "full",
-                showLabels: true,
-                onChange: (e) => {
-                  if (e.value) void saveDefault("mode", e.value as AcpMode)
+              ui.text(`${p.id} · ${p.modelCount} models`, { size: 11, color: "text-weak", truncate: true }),
+            ]),
+            ui.row({ gap: 6, align: "center" }, [
+              ui.button({
+                text: "Use",
+                size: "small",
+                variant: "neutral",
+                onPress: () => {
+                  selectProfileInComposer(p.id)
+                  Dialog.Close()
                 },
               }),
+              p.removable
+                ? ui.button({ text: "Remove", size: "small", variant: "ghost", loading: manage.removingId === p.id, onPress: () => void removeProfile(p) })
+                : null,
+            ]),
+          ],
+        ),
+      )
+
+      const saving = manage.savingDefault
+      const settings: (UiNode | null)[] = [
+        ui.text("Settings", { size: 13, weight: 560 }),
+        manage.defaultsError
+          ? alert(manage.defaultsError, "danger", {
+              action: !defaultsLoaded
+                ? ui.button({ text: "Retry", size: "small", variant: "neutral", loading: manage.defaultsLoading, onPress: () => void loadManageDefaults() })
+                : null,
+            })
+          : null,
+      ]
+      if (defaultsLoaded) {
+        settings.push(
+          card({ gap: 10, px: 11, py: 10 }, [
+            ui.col({ gap: 2 }, [sectionTitle("Defaults for new chats"), hint("All profiles. Existing chats keep their own settings.")]),
+            switchRow("OpenCode tools", OPENCODE_TOOLS_EXPLANATION, defaults.codeModeEnabled, {
+              busy: saving === "codeModeEnabled",
+              disabled: saving !== null,
+              onToggle: () => void saveDefault("codeModeEnabled", !defaults.codeModeEnabled),
+            }),
+            ui.col({ gap: 6 }, [
+              switchLabel("Approval mode"),
+              modeGrid(defaults.mode, null, saving !== null, (m) => void saveDefault("mode", m), { cols: 4, withHelp: true }),
               hint(DEFAULT_MODE_NOTE),
             ]),
           ]),
-          settingSwitch("Remember my last choice", REMEMBER_LAST_EXPLANATION, "rememberLast"),
-        ]
+          switchRow("Remember my last choice", REMEMBER_LAST_EXPLANATION, defaults.rememberLast, {
+            busy: saving === "rememberLast",
+            disabled: saving !== null,
+            onToggle: () => void saveDefault("rememberLast", !defaults.rememberLast),
+          }),
+        )
+      } else if (!manage.defaultsError) {
+        settings.push(ui.loader({ size: 14 }))
       }
 
       return ui.frame({ direction: "col", gap: 12, pad: 16, focusReturn: "manage-done" }, [
         ui.dialogHeader({ title: "Manage Antigravity Profiles", description: "Switch between or manage isolated Antigravity ACP profiles." }),
         manage.error ? alert(manage.error, "danger") : null,
-        ...rows,
-        ui.divider(),
-        ui.text("Settings", { size: 13, weight: "semibold" }),
-        ...settings,
-        ui.row({ gap: 8, justify: "end" }, [
+        ui.col({ gap: 8 }, rows),
+        // Settings, under a hairline.
+        ui.col({ gap: 10 }, [ui.divider(), ...settings]),
+        ui.row({ gap: 8, justify: "end", mt: 4 }, [
           ui.button({
-            text: "Add profile",
-            icon: "plus",
+            text: "+ Add profile",
             size: "small",
             variant: "neutral",
             onPress: () => {
@@ -1308,6 +1400,7 @@ export default plugin.defineWindow((ctx) => {
   ctx.AddDialog({
     id: "add-profile",
     title: "Add Antigravity Profile (WSL2)",
+    size: "normal",
     render: () => {
       void changed.Version()
       void nameEditor.Version()
@@ -1322,8 +1415,9 @@ export default plugin.defineWindow((ctx) => {
           ? alert(`Found agy in WSL2: ${check.resolvedPath}`, "success")
           : ui.col({ gap: 6 }, [
               alert(check.error || "agy not found in this WSL2 distro. Install and sign in first:", "warning"),
-              ui.row({ gap: 6, align: "center", pad: 8, radius: 6, fill: "surface-2" }, [
-                ui.text(setupCmd(), { size: 11, mono: true, wrap: true, grow: 1, shrink: true }),
+              // `agy-cmd-box`
+              ui.row({ gap: 8, px: 9, py: 7, radius: 6, align: "center", justify: "between", fill: "bg-base", border: "border-weak", borderWidth: 0.5 }, [
+                ui.text(setupCmd(), { size: 11, mono: true, wrap: true, selectable: true, grow: 1, shrink: true }),
                 ui.button({ text: add.copied ? "Copied" : "Copy", size: "small", variant: "ghost", onPress: () => copySetupCmd() }),
               ]),
             ])
@@ -1333,60 +1427,66 @@ export default plugin.defineWindow((ctx) => {
         !wslSupported ? alert("Adding a WSL2 Antigravity profile is currently supported on Windows only.", "warning") : null,
         add.error ? alert(add.error, "danger") : null,
         ui.col({ gap: 4 }, [
-          ui.text("Display name", { size: 12, weight: "medium" }),
-          ui.field({ key: "add-name", editor: nameEditor, placeholder: "Antigravity 2 (WSL)", onSubmit: () => void submitAddProfile() }),
+          fieldLabel("Display name"),
+          ui.field({ key: "add-name", editor: nameEditor, label: "Display name", placeholder: "Antigravity 2 (WSL)" }),
         ]),
         ui.col({ gap: 4 }, [
-          ui.text("Profile ID", { size: 12, weight: "medium" }),
-          ui.field({ editor: idEditor, placeholder: rid || "antigravity-acp-2", mono: true, onSubmit: () => void submitAddProfile() }),
-          hint(`Provider ID: ${rid || "(enter a name)"}`),
+          fieldLabel("Profile ID"),
+          ui.field({ editor: idEditor, label: "Profile ID", placeholder: rid || "antigravity-acp-2" }),
+          fieldHint(`Provider ID: ${rid || "(enter a name)"}`),
         ]),
         wslDistros.length > 0
           ? ui.col({ gap: 6 }, [
               sectionTitle("Detected WSL2 distributions"),
               ui.row(
                 { gap: 6, wrap: true },
+                // `agy-distro-chip`: the picked one has a blue border and tint.
                 wslDistros.map((d) =>
-                  ui.button({
-                    key: `distro-${d}`,
-                    text: d,
-                    size: "small",
-                    variant: distro === d ? "primary" : "neutral",
-                    onPress: () => distroEditor.SetText(d),
-                  }),
+                  ui.box(
+                    {
+                      key: `distro-${d}`,
+                      px: 10,
+                      py: 4,
+                      radius: 6,
+                      fill: distro === d ? "status-info-bg" : "surface-1",
+                      border: distro === d ? "status-info" : "border-weak",
+                      borderWidth: 0.5,
+                      cursor: "pointer",
+                      role: "button",
+                      label: d,
+                      onPress: () => {
+                        distroEditor.SetText(d)
+                        add.checkResult = null
+                        bump()
+                      },
+                    },
+                    [ui.text(d, { size: 12, color: "text-base" })],
+                  ),
                 ),
               ),
             ])
           : null,
         ui.col({ gap: 4 }, [
-          ui.text("WSL2 distribution", { size: 12, weight: "medium" }),
-          ui.field({ editor: distroEditor, placeholder: "Ubuntu", onSubmit: () => void submitAddProfile() }),
+          fieldLabel("WSL2 distribution"),
+          ui.field({ editor: distroEditor, label: "WSL2 distribution", placeholder: "Ubuntu" }),
         ]),
-        ui.row({ gap: 6 }, [
+        ui.row({ gap: 6, cols: 1 }, [
           ui.button({
             text: "Check WSL agy",
             size: "small",
             variant: "neutral",
+            w: "full",
             loading: add.checking,
             disabled: !wslSupported || !distro,
             onPress: () => void checkDistro(),
           }),
         ]),
         checkNode,
-        ui.row({ gap: 12, align: "start" }, [
-          ui.col({ gap: 2, grow: 1, shrink: true }, [
-            ui.text("Select in current composer", { size: 12, weight: "medium" }),
-            hint("Switch the active session's model selector to this profile after creating it."),
-          ]),
-          ui.switch({
-            checked: add.selectInComposer,
-            onChange: (e) => {
-              add.selectInComposer = Boolean(e.checked)
-              bump()
-            },
-          }),
-        ]),
-        ui.row({ gap: 8, justify: "end" }, [
+        hostSwitch("Select in current composer", "Switch the active session's model selector to this profile after creating it.", add.selectInComposer, (v) => {
+          add.selectInComposer = v
+          bump()
+        }),
+        ui.row({ gap: 8, justify: "end", mt: 4 }, [
           ui.button({ text: "Cancel", size: "small", variant: "ghost", onPress: () => Dialog.Close() }),
           ui.button({
             text: "Add profile",
