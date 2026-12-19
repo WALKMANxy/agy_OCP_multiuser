@@ -1,0 +1,9 @@
+#:schema ../node_modules/@opencode/plugin-psychoscript/gui-experimental/plugin.schema.json
+id = "antigravity-acp"
+name = "Antigravity ACP Multiuser"
+version = "0.3.6"
+contract = "1.22"
+description = "Google Antigravity (agy acp) profiles in OpenCode: composer pill, Antigravity controls popover, WSL2 profile manager and quota."
+entry = "init.ts"
+capabilities = ["server-rpc"]
+license = "MIT"

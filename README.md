@@ -151,7 +151,7 @@ Integrated upstream PRs:
 ## Development
 
 ```bash
-npm run typecheck   # tsc --noEmit
-npm run build       # rebuild dist/gui-experimental.cjs
+npm run typecheck   # tsc --noEmit for src/ and, against the 2.6 GUI SDK (@opencode/plugin-psychoscript/gui-experimental), for gui/
+npm run build       # rebuild dist/gui-experimental.cjs (the OpenCode <= 2.5 GUI); gui/ (2.6+) needs no build
 bun test            # run unit & integration tests
 ```
