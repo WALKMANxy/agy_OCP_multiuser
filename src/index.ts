@@ -37,6 +37,7 @@ import { SessionBridgeManager } from "./session-bridge.js"
 import { redactedErrorMessage } from "./redact.js"
 import { createAgyUsageFetcher, createUsagePushFilter } from "./usage.js"
 import { ensureGuiExport } from "./gui-compat.js"
+import { detectClaudeContextCap, isClaudeFamily } from "./context-caps.js"
 
 const PACKAGE_ID = "aisdk:antigravity-acp"
 
@@ -48,6 +49,7 @@ function buildModelEntries(
   models: readonly AcpDiscoveredModel[],
   bridgeGeneration: string,
   contextWindow: number,
+  claudeContextCap?: number,
 ): any[] {
   return models.map((m) => ({
     id: m.id,
@@ -78,8 +80,10 @@ function buildModelEntries(
     enabled: true,
     // The profile's compaction window, not agy's full 1M: OpenCode's meter and its compaction
     // trigger follow where agy compacts (see agyAutoCompactThreshold).
+    // OpenCode 2.6+ caps Claude-family models at 432k (unless the user opted out): report that
+    // for agy's Claude models, so the meter and compaction trigger match what OpenCode applies.
     limit: {
-      context: contextWindow,
+      context: claudeContextCap && isClaudeFamily(m.family ?? m.id) ? Math.min(contextWindow, claudeContextCap) : contextWindow,
       output: 65536,
     },
   }))
@@ -226,6 +230,24 @@ export default Plugin.define({
         if (cacheStatus.stale) staleRuntimes.push(rt)
       }
 
+      // Asked after setup (forked, never awaited here), so plugin loading can't wait on itself.
+      let claudeContextCap: number | undefined
+      yield* Effect.forkScoped(
+        Effect.promise(() =>
+          detectClaudeContextCap(
+            typeof ctx.plugin?.list === "function"
+              ? () => Effect.runPromise(ctx.plugin.list() as Effect.Effect<unknown, unknown>)
+              : undefined,
+          ),
+        ).pipe(
+          Effect.flatMap((cap) => {
+            if (cap === claudeContextCap) return Effect.void
+            claudeContextCap = cap
+            return ctx.provider.reload().pipe(Effect.catch(() => Effect.void))
+          }),
+        ),
+      )
+
       yield* ctx.provider.transform((editor) => {
         for (const oldId of managedProviderIds) {
           if (!runtimes.has(oldId) && editor.get(oldId as any)) {
@@ -246,7 +268,7 @@ export default Plugin.define({
               activation: "enabled",
               package: PACKAGE_ID,
             } as any,
-            models: buildModelEntries(rt.profile.id, rt.bridge.getModels(), rt.generation, agyContextWindow(rt.profile.runner)) as any,
+            models: buildModelEntries(rt.profile.id, rt.bridge.getModels(), rt.generation, agyContextWindow(rt.profile.runner), claudeContextCap) as any,
           })
         }
       })
