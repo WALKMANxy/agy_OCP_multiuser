@@ -36,6 +36,7 @@ import type { AcpActivityChanged } from "./activity.js"
 import { SessionBridgeManager } from "./session-bridge.js"
 import { redactedErrorMessage } from "./redact.js"
 import { createAgyUsageFetcher, createUsagePushFilter } from "./usage.js"
+import { ensureGuiExport } from "./gui-compat.js"
 
 const PACKAGE_ID = "aisdk:antigravity-acp"
 
@@ -111,6 +112,12 @@ export default Plugin.define({
   effect: (ctx) =>
     Effect.gen(function* () {
       const rawOptions = (ctx.options ?? {}) as Record<string, unknown>
+      // Desktop GUI: point ./gui-experimental at the format this OpenCode loads (Psychoscript plugin.toml
+      // from 2.6, the default; legacy .cjs before, applied with one automatic service restart, off with
+      // `guiAutoRestart: false`). Off entirely with `guiAutoSwitch: false`, and under tests.
+      if (rawOptions.guiAutoSwitch !== false && process.env.NODE_ENV !== "test") {
+        void ensureGuiExport("agy-opencode-multiuser", { autoRestart: rawOptions.guiAutoRestart !== false })
+      }
       const optionProfiles = Array.isArray(rawOptions.profiles) ? rawOptions.profiles : undefined
       const initial = resolveEffectiveProfiles({ optionProfiles })
       const registryPath = initial.registryPath

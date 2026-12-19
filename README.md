@@ -58,6 +58,8 @@ $oc = (Get-ChildItem "$env:APPDATA\ai.opencode.desktop\cli\*\*.exe" | Select-Obj
 & $oc service restart
 ```
 
+The plugin carries two desktop GUIs: `gui/` (a Psychoscript plugin, `gui/plugin.toml` + `gui/init.ts`, no build step) for OpenCode 2.6 and newer, which `./gui-experimental` points at, and `dist/gui-experimental.cjs` (built from `src/gui.tsx`) for OpenCode 2.5 and older. On 2.5 and older the plugin points `./gui-experimental` at the bundle and restarts OpenCode's background service once (only within a minute of the service starting, once per plugin version; off with `"guiAutoRestart": false`, after which `opencode service restart` applies it). A checkout used as a `file://` plugin shows `package.json` as changed while it runs on 2.5 or older. Turn the switch off with `"guiAutoSwitch": false`.
+
 ## Profiles and Setup (Windows via WSL2)
 
 Additional isolated Antigravity profiles can run concurrently alongside your native Windows `Antigravity (ACP)` profile by spawning an unmodified Linux `agy acp` binary inside WSL2. Each profile keeps its own isolated OS credentials, model catalog, session history, cooldowns, and Quota & resets tracker, with no automatic cross-account fallback. Multi-profile support is currently supported on Windows with WSL2 only.
