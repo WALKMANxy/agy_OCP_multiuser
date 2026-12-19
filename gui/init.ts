@@ -907,7 +907,7 @@ export default plugin.defineWindow((ctx) => {
     ])
   }
 
-  function renderUsage(pid: string, dir: string, now: number): UiNode {
+  function renderUsage(pid: string, dir: string | undefined, now: number): UiNode {
     const shown = usageShown.get(pid)
     const loading = usageLoading.has(pid)
     let body: (UiNode | null)[]
@@ -1134,6 +1134,40 @@ export default plugin.defineWindow((ctx) => {
     defaultsError: null as string | null,
     defaultsLoading: false,
     savingDefault: null as keyof AcpDefaultsInfo | null,
+    usageOpen: new Set<string>(),
+  }
+
+  // Manage's "Check usage": the cached figures first, then a live fetch when there are none.
+  async function openProfileUsage(pid: string) {
+    const dir = currentDirectory()
+    const cached = usageShown.get(pid) ?? (await loadUsage(pid, dir, false))
+    if (!cached || (!cached.error && cached.groups.length === 0)) await loadUsage(pid, dir, true)
+  }
+
+  function renderUsageToggle(p: { id: string; name: string }): UiNode {
+    const open = manage.usageOpen.has(p.id)
+    return ui.col({ gap: 6 }, [
+      ui.row(
+        {
+          gap: 4,
+          align: "center",
+          cursor: "pointer",
+          role: "button",
+          label: `Check usage for ${p.name}`,
+          hoverGroup: true,
+          onPress: () => {
+            if (open) manage.usageOpen.delete(p.id)
+            else {
+              manage.usageOpen.add(p.id)
+              void openProfileUsage(p.id)
+            }
+            bump()
+          },
+        },
+        [ui.box({ rotate: open ? 90 : 0 }, [sectionTitle("▸", true)]), sectionTitle("Check usage", true)],
+      ),
+      open ? renderUsage(p.id, currentDirectory(), Date.now()) : null,
+    ])
   }
 
   async function loadManageDefaults() {
@@ -1204,8 +1238,9 @@ export default plugin.defineWindow((ctx) => {
     render: () => {
       void changed.Version()
       const rows = profiles.map((p) =>
+        ui.col({ key: `p-${p.id}`, gap: 8, px: 11, py: 9, radius: 7, fill: "bg-base", border: "border-weak", borderWidth: 0.5 }, [
         ui.row(
-          { key: `p-${p.id}`, gap: 10, px: 11, py: 9, radius: 7, align: "center", justify: "between", fill: "bg-base", border: "border-weak", borderWidth: 0.5 },
+          { gap: 10, align: "center", justify: "between" },
           [
             ui.col({ gap: 2, grow: 1, shrink: true, minW: 0 }, [
               ui.row({ gap: 6, align: "center" }, [
@@ -1230,6 +1265,8 @@ export default plugin.defineWindow((ctx) => {
             ]),
           ],
         ),
+        renderUsageToggle(p),
+        ]),
       )
 
       const saving = manage.savingDefault
