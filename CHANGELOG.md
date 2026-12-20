@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- A `subagents` tool, for any model in OpenCode: it lists the subagent sessions the chat started, newest first, with each one's state (running, succeeded, failed, interrupted), agent, description, session ID and when its latest run started and ended (`running_only` to see just the running ones). If another plugin (the Claude or Codex one) already registered it, that one is kept.
+
 ## 0.4.0 (2026-12-19)
 
 ### Added

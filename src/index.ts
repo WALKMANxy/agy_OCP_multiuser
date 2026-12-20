@@ -37,6 +37,7 @@ import { SessionBridgeManager } from "./session-bridge.js"
 import { redactedErrorMessage } from "./redact.js"
 import { createAgyUsageFetcher, createUsagePushFilter } from "./usage.js"
 import { ensureGuiExport } from "./gui-compat.js"
+import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
 import { detectClaudeContextCap, isClaudeFamily } from "./context-caps.js"
 
 const PACKAGE_ID = "aisdk:antigravity-acp"
@@ -272,6 +273,32 @@ export default Plugin.define({
           })
         }
       })
+
+      // `subagents`: the chat's subagent sessions and their state, for any model. The Claude and
+      // Codex plugins may register the same tool: the first one registered is kept.
+      const toolDomain = (ctx as any).tool
+      if (typeof toolDomain?.transform === "function" && typeof ctx.session?.list === "function") {
+        yield* toolDomain.transform((editor: any) => {
+          if (editor.get(SUBAGENTS_TOOL_NAME)) return
+          editor.add({
+            name: SUBAGENTS_TOOL_NAME,
+            description: SUBAGENTS_TOOL_DESCRIPTION,
+            input: SUBAGENTS_TOOL_INPUT,
+            execute: (input: any, context: any) =>
+              Effect.promise(async () => {
+                try {
+                  const { entries, truncated } = await listSubagents(
+                    (query) => Effect.runPromise(ctx.session.list(query as any) as Effect.Effect<any, unknown, never>),
+                    String(context.sessionID),
+                  )
+                  return { content: formatSubagents(entries, Date.now(), Boolean(input?.running_only), truncated) }
+                } catch (err) {
+                  return { content: `Couldn't list this chat's subagents: ${redactedErrorMessage(err)}` }
+                }
+              }),
+          })
+        }).pipe(Effect.catch(() => Effect.void)) as Effect.Effect<void>
+      }
 
       // Register unscoped AISDK hooks once during setup so dynamically added profiles
       // resolve immediately without falling back to npm-installing the virtual package ID.
