@@ -198,6 +198,39 @@ test("prepends only once per session/new, including warmed sessions and handoffs
   }
 })
 
+test("a chat with the session tools is told its OpenCode session once, after the owner's preamble", async () => {
+  writeFileSync(preamblePath, "opening")
+  const { bridge, prompts, send } = mockBridge()
+  try {
+    await bridge.setCodeMode(sessionID, true)
+    bridge.updateContextSnapshot(sessionID, {
+      systemText: "",
+      agent: "build",
+      tools: { session_spawn: { description: "Start a session", input: { type: "object" } }, question: { description: "Ask" } } as any,
+    })
+    await send([user("first")])
+    await send([user("second")])
+    expect(prompts[0].blocks[0]).toEqual(text(expect.stringMatching(new RegExp(`^opening\\n\\nYou are in OpenCode session ${sessionID}\\.`)) as any))
+    expect(prompts[0].blocks[1]).toEqual(text("first"))
+    expect(prompts[1].blocks).toEqual([text("second")])
+  } finally {
+    await bridge.disposeAll()
+  }
+})
+
+test("no session note without the session tools", async () => {
+  writeFileSync(preamblePath, "opening")
+  const { bridge, prompts, send } = mockBridge()
+  try {
+    await bridge.setCodeMode(sessionID, true)
+    bridge.updateContextSnapshot(sessionID, { systemText: "", agent: "build", tools: { question: { description: "Ask" } } as any })
+    await send([user("first")])
+    expect(prompts[0].blocks).toEqual([text("opening"), text("first")])
+  } finally {
+    await bridge.disposeAll()
+  }
+})
+
 test("an abort during setup does not read or consume the pending preamble", async () => {
   writeFileSync(preamblePath, "opening")
   const controller = new AbortController()

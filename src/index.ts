@@ -1,4 +1,4 @@
-import { Plugin } from "@opencode/plugin/effect"
+import { Plugin, Tool } from "@opencode/plugin/effect"
 import { Cause, Effect, Option, Stream } from "effect"
 import { agyContextWindow, type AcpDiscoveredModel } from "./acp-client.js"
 import {
@@ -38,6 +38,7 @@ import { redactedErrorMessage } from "./redact.js"
 import { createAgyUsageFetcher, createUsagePushFilter } from "./usage.js"
 import { ensureGuiExport } from "./gui-compat.js"
 import { SUBAGENTS_TOOL_DESCRIPTION, SUBAGENTS_TOOL_INPUT, SUBAGENTS_TOOL_NAME, formatSubagents, listSubagents } from "./subagents-tool.js"
+import { blockedSessionTool, insertSessionLinkAsk, sessionLinkTools } from "./session-link.js"
 import { detectClaudeContextCap, isClaudeFamily } from "./context-caps.js"
 
 const PACKAGE_ID = "aisdk:antigravity-acp"
@@ -300,6 +301,41 @@ export default Plugin.define({
         }).pipe(Effect.catch(() => Effect.void)) as Effect.Effect<void>
       }
 
+      // Session linking (session_spawn, session_send, session_list): for any model. The Claude and
+      // Codex plugins register the same tools: the first one registered is kept.
+      const session = ctx.session as any
+      if (typeof toolDomain?.transform === "function" && typeof session?.create === "function" && typeof session?.synthetic === "function") {
+        const run = <A>(effect: unknown) => Effect.runPromise(effect as Effect.Effect<A, unknown, never>)
+        const linkTools = sessionLinkTools({
+          get: (sessionID) => run(session.get({ sessionID })),
+          list: (query) => run(session.list(query)),
+          create: (input) => run(session.create(input)),
+          synthetic: (input) => run(session.synthetic(input)),
+          context: (sessionID) => run(session.context({ sessionID })),
+          assert: (input) => run((ctx as any).permission.assert(input)),
+        })
+        yield* toolDomain.transform((editor: any) => {
+          for (const tool of linkTools) {
+            if (editor.get(tool.name)) continue
+            editor.add({
+              name: tool.name,
+              description: tool.description,
+              input: tool.input,
+              options: tool.options,
+              execute: (input: any, context: any) => Effect.promise(() => tool.execute(input, context)),
+            })
+          }
+        }).pipe(Effect.catch(() => Effect.void)) as Effect.Effect<void>
+      }
+      // OpenCode's own session create and move, refused when called (also from Code Mode): a new
+      // session goes through session_spawn, which links it to the chat.
+      if (typeof toolDomain?.hook === "function") {
+        yield* toolDomain.hook("execute.before", (event: any) => {
+          const reason = blockedSessionTool(String(event?.tool ?? ""))
+          return reason ? Effect.fail(new Tool.Error({ message: reason })) : Effect.void
+        }).pipe(Effect.catch(() => Effect.void)) as Effect.Effect<void>
+      }
+
       // Register unscoped AISDK hooks once during setup so dynamically added profiles
       // resolve immediately without falling back to npm-installing the virtual package ID.
       yield* ctx.aisdk.hook("sdk", (input) =>
@@ -339,6 +375,8 @@ export default Plugin.define({
           for (const agent of editor.list()) {
             editor.update(agent.id, (a) => {
               insertDefaultAsk(a.permissions as any, ANTIGRAVITY_APPROVAL_ACTIONS)
+              // Messaging a session the chat isn't linked to asks first (session_send).
+              insertSessionLinkAsk(a.permissions as any)
             })
           }
         })

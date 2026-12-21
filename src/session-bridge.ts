@@ -83,6 +83,7 @@ import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "
 import { acquireConversationLock, closeLockFd, LockHold } from "./conversation-lock.js"
 import { mapNativeTool } from "./native-tool-map.js"
 import { readAcpPreamble } from "./preamble.js"
+import { SESSION_SPAWN_TOOL, sessionLinkNote } from "./session-link.js"
 import { type AcpRunnerConfig } from "./profiles.js"
 import { resolveWslPowershell, wslRelayStdioServer } from "./wsl-stdio-bridge.js"
 import { WslStartupError } from "./wsl-output.js"
@@ -5406,8 +5407,12 @@ export class SessionBridgeManager {
         const sendPrompt = () => {
           if (s.pendingPreambleSessionId === acpSessionId) {
             s.pendingPreambleSessionId = undefined
-            const preamble = bridge.readPreamble(s.sessionID, s.cwd)
-            if (preamble !== undefined) promptBlocks.unshift({ type: "text", text: preamble })
+            // The owner's preamble, and the chat's OpenCode session when it has the session tools.
+            const sessionNote = s.codeModeEnabled && [...(s.contextSnapshot?.mcpSafeToOriginal.values() ?? [])].includes(SESSION_SPAWN_TOOL)
+              ? sessionLinkNote(s.sessionID)
+              : undefined
+            const preamble = [bridge.readPreamble(s.sessionID, s.cwd), sessionNote].filter((part) => part !== undefined).join("\n\n")
+            if (preamble) promptBlocks.unshift({ type: "text", text: preamble })
             void bridge.runPreambleDeliveredSet(s.sessionID, acpSessionId)
           }
           turn.promptSent = true
