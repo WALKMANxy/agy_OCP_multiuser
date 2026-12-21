@@ -572,6 +572,26 @@ describe("delivery walk and persistence", () => {
     }
   })
 
+  test("4f: a handoff through a checkpoint settles the prompts sent before it, and keeps one queued since", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_2990a0000001")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      for (const id of ["msg_2990b0000001", "msg_2990b0000002", "msg_2990e0000001"]) bridge.rememberPrompt(SID, { id, text: id, attachments: false })
+      const checkpoint = { role: "user", content: [{ type: "text", text: "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\nearlier\n</summary>\n</conversation-checkpoint>" }], providerOptions: { antigravityAcp: { messageId: "msg_2990c0000001" } } }
+      const other = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
+      const next = await step(bridge, [checkpoint, other, user("back to agy", "msg_2990d0000001")])
+      await tick(5)
+      expect(prompts.at(-1)!.text).toContain("from another model")
+      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_2990e0000001"])
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("4b: a checkpoint too big for the handoff loses part of its summary, never its recent messages", () => {
     const checkpoint = { role: "user", content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${"old detail. ".repeat(3_000)}\n</summary>\n<recent-context>\n[Assistant]: done\n[User]: now rename the file\n</recent-context>\n</conversation-checkpoint>` }], providerOptions: { antigravityAcp: { messageId: "cp" } } }
     const blocks = buildTextOnlyHandoffPromptBlocks([checkpoint, user("newest", "msg_new")] as any, { maxChars: 4_000 })
