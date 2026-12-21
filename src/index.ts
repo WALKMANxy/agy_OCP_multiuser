@@ -523,8 +523,12 @@ export default Plugin.define({
           const derived = summarizeTitleFromMessages(input.messages as any[])
           if (derived) {
             input.result = derived
+            // A regenerate that found nothing different leaves the title as it is (it may be the
+            // user's own): not provisional then.
+            const unchanged = (input.messages as any[]).some((m) => Array.isArray(m?.content) &&
+              m.content.some((p: any) => typeof p?.text === "string" && p.text.includes(`\nCurrent title: ${derived}\n`)))
             // Provisional: agy's own title suggestion may still replace it (a title the user set may not).
-            runtimes.get(input.model.providerID)?.bridge.noteLocalTitle(input.sessionID, derived)
+            if (!unchanged) runtimes.get(input.model.providerID)?.bridge.noteLocalTitle(input.sessionID, derived)
           }
         }),
       )

@@ -910,13 +910,47 @@ export function summaryTailForAgy(
 }
 
 /**
- * OpenCode's title request wraps the chat's first message: "Here is the first message of the
- * conversation: <message>...</message>" (plus its instructions). The title comes from the message.
+ * A title from OpenCode's title request, without a model. The request wraps the chat's first
+ * message (`<message>`) or, to regenerate, the conversation (`<conversation>`, "Original request:"
+ * then "Recent conversation:" with `User:` / `Assistant:` turns) and the current title, which the
+ * answer must differ from. Empty when the request has no usable text (an attachment-only first
+ * message). A plain message (no wrapper) gives its own first line.
  */
-export function titleRequestText(text: string): string {
-  const start = text.indexOf("<message>")
-  const end = text.lastIndexOf("</message>")
-  return start >= 0 && end > start ? text.slice(start + "<message>".length, end) : text
+export function titleFromRequest(text: string): string {
+  const clip = (value: string) => {
+    const line = value.replace(/\s+/g, " ").trim()
+    return line.length > 60 ? `${line.slice(0, 57)}...` : line
+  }
+  const lines = (value: string) => value.split(/\r?\n/).map(clip).filter(Boolean)
+  // Only OpenCode's own closing line counts: a "Current title:" line in the user's message doesn't.
+  const current = /\nCurrent title: ([^\n]*)\nReply with only a different title\.\s*$/.exec(text)?.[1]?.trim()
+  // From the first opening tag to the last closing one: the user's text may contain the tags.
+  const between = (tag: string) => {
+    const start = text.indexOf(`<${tag}>`)
+    const end = text.lastIndexOf(`</${tag}>`)
+    return start >= 0 && end > start ? text.slice(start + tag.length + 2, end).replace(/^\n/, "").replace(/\n$/, "") : undefined
+  }
+  const message = between("message")
+  const conversation = between("conversation")
+  const candidates: string[] = []
+  if (conversation !== undefined) {
+    const [original, recent = ""] = conversation.replace(/^Original request:\n/, "").split("\n\nRecent conversation:\n")
+    // The latest request first: a regenerated title should say where the chat is now.
+    const users = recent.split(/\n\n(?=User: |Assistant: )/).filter((turn) => turn.startsWith("User: "))
+    for (const turn of users.reverse()) candidates.push(clip(turn.slice("User: ".length)))
+    candidates.push(clip(original), ...lines(original).slice(1))
+  } else if (message !== undefined) {
+    candidates.push(clip(message), ...lines(message))
+  } else {
+    candidates.push(clip(text))
+  }
+  const usable = candidates.filter(Boolean)
+  return usable.find((title) => title !== current) ?? usable[0] ?? ""
+}
+
+/** OpenCode's title request for an attachment-only first message: its `<message>` is empty. */
+function isEmptyTitleRequest(text: string): boolean {
+  return /<message>\s*<\/message>/.test(text)
 }
 
 /** A local title from the title request's first user message ("Attachment" for files only). */
@@ -924,14 +958,13 @@ export function summarizeTitleFromMessages(messages: readonly any[]): string | u
   let hasNonTextUserPart = false
   for (const msg of messages) {
     if (msg?.role !== "user" || !Array.isArray(msg.content)) continue
-    const text = titleRequestText(msg.content
+    const text = msg.content
       .filter((p: any) => p?.type === "text" && typeof p.text === "string")
       .map((p: any) => p.text)
-      .join(" "))
-      .replace(/\s+/g, " ")
-      .trim()
-    if (text) return text.length > 60 ? `${text.slice(0, 57)}...` : text
-    if (msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
+      .join("\n")
+    const title = titleFromRequest(text)
+    if (title) return title
+    if (isEmptyTitleRequest(text) || msg.content.some((p: any) => p?.type !== "text")) hasNonTextUserPart = true
   }
   // An image- or file-only first message still gets a local title instead of an agy turn.
   return hasNonTextUserPart ? "Attachment" : undefined
@@ -1211,9 +1244,10 @@ function previousDigest(checkpoint: any): { objective?: string; active?: string;
 export function deriveTitleFromPrompt(prompt: LanguageModelV3Prompt): string {
   for (const msg of prompt) {
     if (msg.role !== "user") continue
-    const text = extractHistoryText(msg).replace(/\s+/g, " ").trim()
-    if (!text) continue
-    return text.length > 60 ? `${text.slice(0, 57)}...` : text
+    const text = extractHistoryText(msg)
+    const title = titleFromRequest(text)
+    if (title) return title
+    if (isEmptyTitleRequest(text)) return "Attachment"
   }
   return "Antigravity session"
 }

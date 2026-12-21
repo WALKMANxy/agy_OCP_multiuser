@@ -122,6 +122,8 @@ describe("OpenCode request kinds", () => {
     expect(text(await readAllParts(res.stream))).toBe("Refactor the ingestion pipeline")
     expect(prompts).toHaveLength(0)
     expect(deriveTitleFromPrompt([user("x".repeat(80))] as any)).toHaveLength(60)
+    expect(deriveTitleFromPrompt([user("Here is the first message of the conversation:\n\n<message>\nShip the release\n</message>\n\nReply with only the title.")] as any)).toBe("Ship the release")
+    expect(deriveTitleFromPrompt([user("Here is the first message of the conversation:\n\n<message>\n\n</message>\n\nReply with only the title.")] as any)).toBe("Attachment")
     await bridge.disposeAll()
   })
 

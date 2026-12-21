@@ -40,6 +40,8 @@ async function waitFor(cond: () => boolean, ms = 5000): Promise<void> {
   }
 }
 
+/** Keys the plugin stored through ctx.storage.set in withPluginHooks. */
+const storedKeys: string[] = []
 async function withPluginHooks(body: (hooks: Map<string, (input: any) => Effect.Effect<void>>) => Promise<void>) {
   const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
   const ctx = {
@@ -49,7 +51,7 @@ async function withPluginHooks(body: (hooks: Map<string, (input: any) => Effect.
       get: (key: string) => Effect.succeed(key.endsWith(":model-catalog:v1")
         ? { updatedAt: Date.now(), models: [{ id: "gemini-4-neon", name: "Neon", family: "gemini", defaultAcpModelId: "gemini-4-neon", variants: [] }] }
         : undefined),
-      set: () => Effect.void,
+      set: (key: string) => Effect.sync(() => void storedKeys.push(key)),
     },
     provider: { transform: () => Effect.void, reload: () => Effect.void },
     aisdk: { hook: () => Effect.void },
@@ -195,6 +197,34 @@ describe("local titles", () => {
       }
       Effect.runSync(hooks.get("title")!(input) as any)
       expect(input.result).toBe("What is a git worktree?")
+    })
+  })
+
+  test("a regenerated title, an attachment-only first message, and a title that stays the user's", async () => {
+    await withPluginHooks(async (hooks) => {
+      const title = (text: string, sessionID = "ses-t3") => {
+        const input: any = { sessionID, model: { providerID: PROFILE }, messages: [{ role: "user", content: [{ type: "text", text }] }] }
+        Effect.runSync(hooks.get("title")!(input) as any)
+        return input.result
+      }
+      const wrap = (message: string) => `Here is the first message of the conversation:\n\n<message>\n${message}\n</message>\n\nReply with only the title.`
+      expect(title(wrap("Refactor the ingestion pipeline"))).toBe("Refactor the ingestion pipeline")
+      // An attachment-only first message: OpenCode's request carries an empty message.
+      expect(title(wrap(""))).toBe("Attachment")
+      // Regenerate: the latest request, different from the current title.
+      const regen = "Here is the conversation so far:\n\n<conversation>\nOriginal request:\nFix the login page\n\nRecent conversation:\nUser: Now add dark mode\n\nAssistant: Added.\n</conversation>\n\nCurrent title: Fix the login page\nReply with only a different title."
+      expect(title(regen)).toBe("Now add dark mode")
+      // A "Current title:" line in the user's own message isn't OpenCode's.
+      expect(title(wrap("Current title: draft\nShip it"))).toBe("Current title: draft Ship it")
+      // A regenerate that finds nothing different keeps the title and doesn't make it provisional.
+      storedKeys.length = 0
+      const same = "Here is the first message of the conversation:\n\n<message>\nShip it\n</message>\n\nCurrent title: Ship it\nReply with only a different title."
+      expect(title(same, "ses-t4")).toBe("Ship it")
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(storedKeys.filter((key) => key.includes("local-title"))).toEqual([])
+      expect(title(wrap("Ship it"), "ses-t4")).toBe("Ship it")
+      await new Promise((resolve) => setTimeout(resolve, 10))
+      expect(storedKeys.filter((key) => key.includes("local-title"))).toHaveLength(1)
     })
   })
 })
