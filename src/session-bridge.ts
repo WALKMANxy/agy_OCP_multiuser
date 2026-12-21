@@ -5632,7 +5632,7 @@ export class SessionBridgeManager {
           ? undefined
           : buildThinAcpPromptBlocks(options.prompt, attachments, missed)
         // Catch-up into the running session: what agy was already given isn't repeated.
-        /** What the catch-up text carries whole (the builder reports it): only those count as sent. */
+        /** What a handoff's or catch-up's text carries whole (the builder reports it): only those count as sent. */
         const catchUpCarried: typeof options.prompt[number][] = []
         const catchUpMessages = catchUp
           ? promptSinceOwnReply(options.prompt, bridge.profileId).filter((m) => {
@@ -5644,7 +5644,7 @@ export class SessionBridgeManager {
         const promptBlocks =
           thinBlocks ??
           (needsHandoff || freshHandoff
-            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 }, attachments)
+            ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000, onSent: (m) => catchUpCarried.push(m) }, attachments)
             : buildTextOnlyHandoffPromptBlocks(catchUpMessages, { maxChars: 16_000, onSent: (m) => catchUpCarried.push(m) }, attachments))
 
         // The catch-up is text with a size budget: a message counts as sent only when the builder
@@ -5669,15 +5669,14 @@ export class SessionBridgeManager {
           answered.add(id)
           if (answered.size > MAX_STEER_IDS) answered.delete(answered.values().next().value!)
         }
-        // The messages this turn's prompt carries: only the latest on the thin path, everything
-        // since agy's (or anyone's) last reply as text on a handoff or catch-up. Recorded as sent
-        // to this agy session once the prompt goes out, and forgotten if agy refuses it.
+        // The messages this turn's prompt carries: the missed ones and the latest on the thin path;
+        // on a handoff or catch-up, each its text carries whole (earlier ones another model
+        // answered too: the new agy session has them now). Recorded as sent to this agy session
+        // once the prompt goes out, and forgotten if agy refuses it.
         const latestId = latestUserMessageId(options)
         const sentIds = promptBlocks === thinBlocks
           ? [...missed.flatMap((m) => messageIdOf(m) ?? []), ...(latestId ? [latestId] : [])]
-          : catchUp
-            ? catchUpSentIds()
-            : userMessageIds({ ...options, prompt: options.prompt.slice(replied + 1) })
+          : catchUpSentIds()
         bridge.notifyChanged(sessionID)
 
         const sendPrompt = () => {

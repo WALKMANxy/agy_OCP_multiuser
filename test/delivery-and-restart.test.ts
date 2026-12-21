@@ -488,6 +488,25 @@ describe("delivery walk and persistence", () => {
     expect(keptTailFromPrompts("[Assistant]: ok\n[User]: continue", [p("u2", "continue")], [], none, new Set(["u2"]))).toBeUndefined()
   })
 
+  test("4c: a handoff records what its text carried whole: earlier messages another model answered too", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const other = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
+      const next = await step(bridge, [user("hi", "msg_u1"), reply("hello"), user("for the other model", "msg_x"), other, user("back to agy", "msg_u2")])
+      await tick(5)
+      expect(prompts.at(-1)!.text).toContain("for the other model")
+      expect(bridge.wasDelivered(SID, "msg_x")).toBe(true)
+      expect(bridge.wasDelivered(SID, "msg_u2")).toBe(true)
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("4b: a checkpoint too big for the handoff loses part of its summary, never its recent messages", () => {
     const checkpoint = { role: "user", content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${"old detail. ".repeat(3_000)}\n</summary>\n<recent-context>\n[Assistant]: done\n[User]: now rename the file\n</recent-context>\n</conversation-checkpoint>` }], providerOptions: { antigravityAcp: { messageId: "cp" } } }
     const blocks = buildTextOnlyHandoffPromptBlocks([checkpoint, user("newest", "msg_new")] as any, { maxChars: 4_000 })
