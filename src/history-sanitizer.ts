@@ -930,11 +930,13 @@ export function checkpointRecent(checkpoint: any): string | undefined {
   return /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/.exec(plainMessageText(checkpoint))?.[1]
 }
 
-const sameStart = (a: string, b: string) => {
-  const norm = (value: string) => value.replace(/\s+/g, " ").trim().slice(0, 120)
-  const x = norm(a)
-  const y = norm(b)
-  return x.length > 0 && (x.startsWith(y) || y.startsWith(x))
+// OpenCode folds a user message in whole (its text parts, then any it adds on lines of its own):
+// the prompt as sent, or that followed by a line break. Never a shorter entry for a longer prompt.
+const keptAs = (prompt: string, entry: string) => {
+  const norm = (value: string) => value.replace(/\r\n?/g, "\n").trim()
+  const x = norm(prompt)
+  const y = norm(entry)
+  return x.length > 0 && (y === x || y.startsWith(`${x}\n`))
 }
 
 /**
@@ -955,13 +957,21 @@ export function keptTailFromPrompts(
   if (!recent) return undefined
   const entries = recentEntries(recent)
   const lastReply = entries.findLastIndex((entry) => entry.role === "assistant")
-  const trailing = entries.slice(lastReply + 1)
-  const unseen = prompts.filter((prompt) => !delivered(prompt.id))
-  if (!trailing.length || unseen.length !== trailing.length) return undefined
-  if (unseen.some((prompt, i) => prompt.attachments || !sameStart(prompt.text, trailing[i].text))) return undefined
-  const ids = new Set(unseen.map((prompt) => prompt.id))
+  // /btw and /bg are answered beside the chat and never given to agy: not to put back.
+  const trailing = entries.slice(lastReply + 1).filter((entry) => !isPluginUserText(entry.text))
+  // The prompts since the last one agy was given (the record is in order: anything before it was
+  // behind agy's latest turn, answered by another model or another agy session, say), other than
+  // the plugin's own.
+  const since = prompts.findLastIndex((prompt) => delivered(prompt.id)) + 1
+  const unseen = prompts.slice(since).filter((prompt) => !isPluginUserText(prompt.text))
+  if (!trailing.length || unseen.length < trailing.length) return undefined
+  // The oldest of them must be exactly the folded entries. Any recorded after those came after the
+  // compaction (after the checkpoint already, behind a notice, or queued): they aren't put back.
+  const folded = unseen.slice(0, trailing.length)
+  if (folded.some((prompt, i) => prompt.attachments || !keptAs(prompt.text, trailing[i].text))) return undefined
+  const ids = new Set(folded.map((prompt) => prompt.id))
   if (!pending.every((id) => ids.has(id) || delivered(id))) return undefined
-  return unseen.map((prompt) => ({ id: prompt.id, role: "user", content: [{ type: "text", text: prompt.text }] }))
+  return folded.map((prompt) => ({ id: prompt.id, role: "user", content: [{ type: "text", text: prompt.text }] }))
 }
 
 /**
@@ -985,8 +995,14 @@ export function titleFromRequest(text: string): string {
     const end = text.lastIndexOf(`</${tag}>`)
     return start >= 0 && end > start ? text.slice(start + tag.length + 2, end).replace(/^\n/, "").replace(/\n$/, "") : undefined
   }
-  const message = between("message")
-  const conversation = between("conversation")
+  // The wrapper is whichever tag opens first: the user's own text may quote the other one.
+  const opens = (tag: string) => {
+    const at = text.indexOf(`<${tag}>`)
+    return at < 0 ? Infinity : at
+  }
+  const outer = opens("conversation") < opens("message") ? "conversation" : "message"
+  const message = outer === "message" ? between("message") : undefined
+  const conversation = outer === "conversation" ? between("conversation") : undefined
   const candidates: string[] = []
   if (conversation !== undefined) {
     const [original, recent = ""] = conversation.replace(/^Original request:\n/, "").split("\n\nRecent conversation:\n")
@@ -1000,7 +1016,12 @@ export function titleFromRequest(text: string): string {
     candidates.push(clip(text))
   }
   const usable = candidates.filter(Boolean)
-  return usable.find((title) => title !== current) ?? usable[0] ?? ""
+  // Candidates are clipped: so is the current title they're compared with. When none differs, the
+  // current title comes back whole, so the caller sees it unchanged.
+  const same = current === undefined ? undefined : clip(current)
+  const different = usable.find((title) => title !== same)
+  if (different !== undefined) return different
+  return current && usable[0] === same ? current : usable[0] ?? ""
 }
 
 /** OpenCode's title request for an attachment-only first message: its `<message>` is empty. */

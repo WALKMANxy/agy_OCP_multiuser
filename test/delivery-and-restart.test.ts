@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks } from "../src/history-sanitizer.js"
+import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks, keptTailFromPrompts, titleFromRequest } from "../src/history-sanitizer.js"
 import { WAKE_TEXT } from "../src/background.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { SID, makeHost, reply, step, tick, user } from "./session-host-helpers.js"
@@ -435,5 +435,60 @@ describe("delivery walk and persistence", () => {
     } finally {
       await bridge.disposeAll()
     }
+  })
+
+  test("5b: a notice right after such a compaction: the folded message goes back before the newer one", async () => {
+    const summaryText = "## Objective\n- Kept stretch, then a notice"
+    const checkpointMsg = {
+      id: "cp_5b",
+      role: "user",
+      metadata: { keepID: "msg_answer" },
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${summaryText}\n</summary>\n<recent-context>\n[Assistant]: Done, removed it.\n[User]: now rename the file\n</recent-context>\n</conversation-checkpoint>` }],
+    }
+    const ids = (messages: any[]) => messages.map((m) => m.id ?? m.providerOptions?.antigravityAcp?.messageId ?? "notice")
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("remove the phrase", "msg_old")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      for (const [id, text] of [["msg_old", "remove the phrase"], ["msg_new", "now rename the file"], ["msg_b", "and the folder"], ["msg_q", "queued"]]) {
+        bridge.rememberPrompt(SID, { id, text, attachments: false })
+      }
+      await bridge.rememberOwnedSummary(SID, summaryText, "acp-host", [], [user("remove the phrase", "msg_old")])
+      // msg_new hit a cooldown; msg_b came after it; msg_q is queued, not in this request yet.
+      const messages: any[] = [checkpointMsg, localNotice("cooldown"), user("and the folder", "msg_b")]
+      await bridge.restoreOwnedCheckpoint(SID, messages)
+      expect(ids(messages)).toEqual(["cp_5b", "msg_new", "notice", "msg_b"])
+      expect(messages[0].metadata?.[AGY_COMPACTION_METADATA_KEY]).toBeDefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("5c: a kept entry matches only the prompt as sent: not a shorter or empty entry, and /btw is left out", () => {
+    const p = (id: string, text: string) => ({ id, text, attachments: false })
+    const none = () => false
+    const ids = (tail: any[] | undefined) => tail?.map((m) => m.id)
+    // A newer prompt whose text starts with the folded one's: not the folded message.
+    expect(keptTailFromPrompts("[Assistant]: ok\n[User]: delete", [p("u1", "delete all files")], [], none)).toBeUndefined()
+    expect(keptTailFromPrompts("[Assistant]: ok\n[User]: ", [p("u1", "delete")], [], none)).toBeUndefined()
+    // OpenCode's own lines after the text (an attachment note) still match.
+    expect(ids(keptTailFromPrompts("[Assistant]: ok\n[User]: look\n[Attached image/png: a.png]", [p("u1", "look")], [], none))).toEqual(["u1"])
+    // A /btw answered beside the chat, before and as the last entry: not in the way, not put back.
+    expect(ids(keptTailFromPrompts("[Assistant]: ok\n[User]: go on\n[User]: /btw status?", [p("b1", "/btw old?"), p("u1", "go on"), p("b2", "/btw status?")], [], none))).toEqual(["u1"])
+    // An older prompt agy wasn't given and isn't in the stretch: a handoff.
+    expect(keptTailFromPrompts("[Assistant]: ok\n[User]: go on", [p("u0", "lost"), p("u1", "go on")], [], none)).toBeUndefined()
+    // One another model answered before agy's latest turn: behind what agy was given, not in the way.
+    const given = (id: string) => id === "u1"
+    expect(ids(keptTailFromPrompts("[Assistant]: ok\n[User]: next", [p("x0", "for the other model"), p("u1", "go on"), p("u2", "next")], [], given))).toEqual(["u2"])
+  })
+
+  test("title: the wrapper is the outer tag, even when the first message quotes the other one", () => {
+    const request = "Generate a title for this conversation:\n<message>\nexplain <conversation>example</conversation> tags\n</message>"
+    expect(titleFromRequest(request)).toBe("explain <conversation>example</conversation> tags")
+    // A long current title, clipped among the candidates: still recognised, and given back whole.
+    const long = "a".repeat(70)
+    const regen = `Generate a title for this conversation:\n<conversation>\nOriginal request:\n${long}\n</conversation>\nCurrent title: ${long}\nReply with only a different title.`
+    expect(titleFromRequest(regen)).toBe(long)
   })
 })

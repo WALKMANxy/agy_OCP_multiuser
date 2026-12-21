@@ -4912,8 +4912,8 @@ export class SessionBridgeManager {
     if (!agyAnswered && keepID !== undefined && !tailIds.includes(keepID)) {
       const tail = keptTailFromPrompts(checkpointRecent(checkpoint), this.recordedPrompts.get(sessionID) ?? [], record.pending ?? [], (id) => this.wasDelivered(sessionID, id))
       if (!tail) return
-      const back = tail.filter((message) => !rest.some((other) => messageIdOf(other) === message.id))
-      messages.splice(index + 1, 0, ...back)
+      // The folded messages come before anything sent since the compaction.
+      messages.splice(index + 1, 0, ...tail)
       messages[index] = {
         ...checkpoint,
         metadata: {
