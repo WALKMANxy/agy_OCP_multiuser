@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks, keptTailFromPrompts, titleFromRequest } from "../src/history-sanitizer.js"
+import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks, findUnansweredForeignCheckpoint, keptTailFromPrompts, titleFromRequest } from "../src/history-sanitizer.js"
 import { WAKE_TEXT } from "../src/background.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { SID, makeHost, reply, step, tick, user } from "./session-host-helpers.js"
@@ -505,6 +505,21 @@ describe("delivery walk and persistence", () => {
     } finally {
       await bridge.disposeAll()
     }
+  })
+
+  test("4d: an earlier message with a file isn't counted as given by a text handoff; agy's wake-up report doesn't answer a foreign checkpoint", () => {
+    const sent: string[] = []
+    const shot = { role: "user", content: [{ type: "text", text: "what is this?" }, { type: "file", mediaType: "image/png", data: PNG }], providerOptions: { antigravityAcp: { messageId: "msg_shot" } } }
+    buildTextOnlyHandoffPromptBlocks([user("hi", "msg_u1"), shot, user("newest", "msg_new")] as any, {
+      maxChars: 16_000,
+      onSent: (m: any) => sent.push(m.providerOptions.antigravityAcp.messageId),
+    })
+    expect(sent).toEqual(["msg_u1", "msg_new"])
+    const checkpoint = { id: "cp_f", role: "user", content: [{ type: "text", text: "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\nother\n</summary>\n</conversation-checkpoint>" }] }
+    const report = { role: "assistant", content: [{ type: "text", text: "build finished" }], providerOptions: { "antigravity-acp": { acp: true } } }
+    expect(findUnansweredForeignCheckpoint([checkpoint, user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")], "antigravity-acp")).toBe("cp_f")
+    // A real reply of agy's after it still answers it.
+    expect(findUnansweredForeignCheckpoint([checkpoint, user("go", "msg_g"), report, user("next", "msg_n")], "antigravity-acp")).toBeUndefined()
   })
 
   test("4b: a checkpoint too big for the handoff loses part of its summary, never its recent messages", () => {

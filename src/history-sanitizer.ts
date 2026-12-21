@@ -829,6 +829,17 @@ export function isSlashCommand(text: string): boolean {
  * go on from (before the message it answered), or undefined for a real reply. The delivery walk
  * and the compaction record use this one rule.
  */
+function hasFilePart(message: any): boolean {
+  return Array.isArray(message?.content) && message.content.some((part: any) => part?.type === "file")
+}
+
+/** An assistant message answering the plugin's wake-up (local notices in between skipped). */
+function isWakeReport(messages: readonly any[], index: number): boolean {
+  let before = index - 1
+  while (before >= 0 && messages[before]?.role === "assistant" && isLocalStatusMessage(messages[before])) before--
+  return before >= 0 && messages[before]?.role === "user" && plainMessageText(messages[before]) === WAKE_TEXT
+}
+
 export function skipNonReply(messages: readonly any[], index: number): number | undefined {
   if (isLocalStatusMessage(messages[index])) return index - 1
   let before = index - 1
@@ -1206,6 +1217,8 @@ export function findUnansweredForeignCheckpoint(messages: readonly any[], provid
   for (let i = idx + 1; i < messages.length; i++) {
     // A local status reply (cooldown, missing CLI) is not an answer from agy.
     if (isLocalStatusMessage(messages[i])) continue
+    // agy's report shown on a wake-up: nothing was sent to agy for it (no handoff either).
+    if (messages[i]?.role === "assistant" && isWakeReport(messages, i)) continue
     if (hasAcpMarker(messages[i], providerId)) return undefined
   }
   return String(checkpoint?.id ?? `checkpoint-${plainMessageText(checkpoint).length}`)
@@ -1477,7 +1490,8 @@ export function buildTextOnlyHandoffPromptBlocks(
     lineMessages.length = 0
   }
   if (options?.onSent) {
-    for (const message of lineMessages) options.onSent(message)
+    // An earlier message's files don't go (text only): it isn't given whole, it goes again.
+    for (const message of lineMessages) if (!hasFilePart(message)) options.onSent(message)
     if (currentUserMsg) options.onSent(currentUserMsg)
   }
 
