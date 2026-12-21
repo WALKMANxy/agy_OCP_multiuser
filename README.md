@@ -131,6 +131,19 @@ agy's own subagents (`invoke_subagent`) appear as `agy_subagent` tool cards (rol
 
 Images are sent inline. Text-like files (text, JSON, CSV, Markdown, source, up to 1 MB) are embedded as ACP resources (agy advertises `embeddedContext`). Other files such as PDFs are saved under the temp folder (`agy-acp-attachments/<session>`) and passed by path (translated to `/mnt/...` for WSL), so agy can open them with its own tools.
 
+## Other Sessions of the Project
+
+Every model in OpenCode gets these session tools (shared by the Claude, Codex and Antigravity plugins and registered once). They are regular tools, so they work with OpenCode tools off too:
+
+- `session_spawn` starts a session in the same project. By default it is a child of the chat that started it: it shows under that chat, and its reply comes back to it. Ask for a separate session to get a top-level one in your session list instead; it answers you, not the chat that started it.
+- `session_send` sends a message to another session, named by ID or title, saying which session it comes from. The chat's parent, its children, their siblings, sessions it started and sessions that wrote to it need no approval; any other session asks you first. After 20 messages from other sessions without one from you, a chat stops sending until you write.
+- `session_list` lists the project's sessions.
+- `subagents` lists the subagent sessions the chat started, with each one's state.
+
+Only sessions of the same project can be reached (outside git, only those of the same folder), and a fork gets none of the original's links. OpenCode's own session create and move calls are refused: new sessions go through `session_spawn`.
+
+In Antigravity chats, agy is told its OpenCode session and what "session" means there, once per agy session, after your preamble.
+
 ## Authentication
 
 `agy acp` signs in with `oauth-personal` (your own Google login) unless `ANTIGRAVITY_ACP_AUTH_METHOD` selects another method (`oauth-business`, `gemini-api-key`, `agent-platform`). An ambient `GEMINI_API_KEY` no longer switches to API-key auth by itself, and `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `GOOGLE_APPLICATION_CREDENTIALS` are passed to `agy` only when `ANTIGRAVITY_ACP_AUTH_METHOD=gemini-api-key` or `agent-platform`.

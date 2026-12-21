@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- Chats can start and message other OpenCode sessions of the same project, on any model (three tools shared with the Claude and Codex plugins, registered once). `session_spawn` starts a session, by default a child of the chat, so it shows under that chat and its reply comes back; asked for a separate session, it starts a top-level one in your session list, which answers you. `session_send` messages another session by ID or title, naming the sender: the chat's parent, children, siblings, the sessions it started and those that wrote to it need no approval, any other session asks you first. `session_list` lists the project's sessions. Only sessions of the same project can be reached (outside git, of the same folder), a fork gets none of the original's links, and a chat that takes in 20 messages from other sessions without you stops sending until you write. OpenCode's own session create and move calls are refused: new sessions go through `session_spawn`.
+- In Antigravity chats, agy is told its OpenCode session and what "session" means there, once per agy session, after your preamble.
+
+### Changed
+- Profiles show their family in OpenCode's model picker: a profile named "work" now appears as "Antigravity · work", so profiles of the Antigravity, Claude and Codex plugins with the same name are told apart. A name that already says it is shown as it is. Only the displayed name changes: provider IDs, and so existing chats and settings, stay the same.
+
+### Fixed
+- Messages agy never got were lost. When the plugin answered a request itself (a cooldown notice, for example), the next turn sent agy only the newest message, so everything in between was dropped. The plugin now keeps a record of which messages it gave agy (kept across a restart) and every turn sends, before the new message and in order, each message since agy's last real reply that agy hasn't had, files included. A local notice, agy's output for a slash command and its report after a wake-up don't count as replies. A message counts as given only once it is written to agy; if that write fails, the next turn sends it. `/btw`, `/bg` and wake-ups are never sent again, and a slash command still runs on its own, with what waited sent next.
+- An OpenCode compaction after a plugin or service restart started a new agy session from the plugin's digest instead of having agy compact its own, which has the whole conversation: the proof that the summary was agy's own was kept in memory. It is now kept with the plugin's record of the summary, with the messages agy hadn't been given, and agy compacts in place after a restart too.
+- After an automatic compaction that kept several recent messages word for word, agy could get an old message it had already answered instead of your new one. The plugin now remembers each message as you send it and, when the kept stretch goes past what it recorded, gives agy the messages it hasn't had if they are exactly the kept stretch's last ones; otherwise the chat is handed over to a new agy session with the history, as before.
+- A handoff that had to shorten a long checkpoint from another model cut its end, where OpenCode keeps the recent messages, your newest request among them. The summary is cut instead, and the recent messages are kept.
+- agy's report after a wake-up counted as agy having seen the chat: another model's turn or checkpoint before it was never handed over, and a message a failed turn had taken was never sent again. The plugin marks that report and no longer counts it as a reply.
+- The compaction digest (kept for other models, and given to a new agy session after a handoff) nested the previous digest in its objective, cut short, so after a few compactions it held a summary of a summary. It now carries the previous digest's objective forward and keeps the newest part of its context, ahead of what was said since.
+- Regenerating a chat's title gave OpenCode's own instruction text ("Here is the conversation so far: ..."), and a chat whose first message was only an attachment got no title. A regenerated title now comes from your latest request, an attachment-only chat is titled "Attachment", and a title you set yourself is kept when nothing different is found.
+
 ## 0.4.1 (2026-12-20)
 
 ### Added
