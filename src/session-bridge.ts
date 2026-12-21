@@ -4910,7 +4910,8 @@ export class SessionBridgeManager {
     // is the prompts agy wasn't given, checked against the kept stretch's text; else a handoff.
     const keepID = typeof checkpoint.metadata?.keepID === "string" ? checkpoint.metadata.keepID : undefined
     if (!agyAnswered && keepID !== undefined && !tailIds.includes(keepID)) {
-      const tail = keptTailFromPrompts(checkpointRecent(checkpoint), this.recordedPrompts.get(sessionID) ?? [], record.pending ?? [], (id) => this.wasDelivered(sessionID, id))
+      const after = new Set(rest.map(messageIdOf).filter((id): id is string => id !== undefined))
+      const tail = keptTailFromPrompts(checkpointRecent(checkpoint), this.recordedPrompts.get(sessionID) ?? [], record.pending ?? [], (id) => this.wasDelivered(sessionID, id), after)
       if (!tail) return
       // The folded messages come before anything sent since the compaction.
       messages.splice(index + 1, 0, ...tail)

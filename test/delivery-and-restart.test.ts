@@ -472,15 +472,18 @@ describe("delivery walk and persistence", () => {
     // A newer prompt whose text starts with the folded one's: not the folded message.
     expect(keptTailFromPrompts("[Assistant]: ok\n[User]: delete", [p("u1", "delete all files")], [], none)).toBeUndefined()
     expect(keptTailFromPrompts("[Assistant]: ok\n[User]: ", [p("u1", "delete")], [], none)).toBeUndefined()
-    // OpenCode's own lines after the text (an attachment note) still match.
-    expect(ids(keptTailFromPrompts("[Assistant]: ok\n[User]: look\n[Attached image/png: a.png]", [p("u1", "look")], [], none))).toEqual(["u1"])
+    // More lines after the recorded text: another message, not this one.
+    expect(keptTailFromPrompts("[Assistant]: ok\n[User]: delete\nonly the temporary files", [p("u1", "delete")], [], none)).toBeUndefined()
     // A /btw answered beside the chat, before and as the last entry: not in the way, not put back.
     expect(ids(keptTailFromPrompts("[Assistant]: ok\n[User]: go on\n[User]: /btw status?", [p("b1", "/btw old?"), p("u1", "go on"), p("b2", "/btw status?")], [], none))).toEqual(["u1"])
     // An older prompt agy wasn't given and isn't in the stretch: a handoff.
     expect(keptTailFromPrompts("[Assistant]: ok\n[User]: go on", [p("u0", "lost"), p("u1", "go on")], [], none)).toBeUndefined()
-    // One another model answered before agy's latest turn: behind what agy was given, not in the way.
-    const given = (id: string) => id === "u1"
-    expect(ids(keptTailFromPrompts("[Assistant]: ok\n[User]: next", [p("x0", "for the other model"), p("u1", "go on"), p("u2", "next")], [], given))).toEqual(["u2"])
+    // One agy missed before a slash command it ran alone, the command, its output, then B: a handoff,
+    // never B alone (the missed one would be lost).
+    const ran = (id: string) => id === "c1"
+    expect(keptTailFromPrompts("[User]: fix A\n[User]: /context\n[Assistant]: context 10%\n[User]: B", [p("u1", "fix A"), p("c1", "/context"), p("u2", "B")], [], ran)).toBeUndefined()
+    // A message already after the checkpoint isn't a folded one (after a restart, one recorded with the same text).
+    expect(keptTailFromPrompts("[Assistant]: ok\n[User]: continue", [p("u2", "continue")], [], none, new Set(["u2"]))).toBeUndefined()
   })
 
   test("title: the wrapper is the outer tag, even when the first message quotes the other one", () => {

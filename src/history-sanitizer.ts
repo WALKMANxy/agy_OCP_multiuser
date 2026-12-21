@@ -930,13 +930,11 @@ export function checkpointRecent(checkpoint: any): string | undefined {
   return /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/.exec(plainMessageText(checkpoint))?.[1]
 }
 
-// OpenCode folds a user message in whole (its text parts, then any it adds on lines of its own):
-// the prompt as sent, or that followed by a line break. Never a shorter entry for a longer prompt.
+// OpenCode folds a user message in whole: its text, then only lines for attachments (never put
+// back). So the entry is exactly the prompt as sent.
 const keptAs = (prompt: string, entry: string) => {
   const norm = (value: string) => value.replace(/\r\n?/g, "\n").trim()
-  const x = norm(prompt)
-  const y = norm(entry)
-  return x.length > 0 && (y === x || y.startsWith(`${x}\n`))
+  return norm(prompt).length > 0 && norm(prompt) === norm(entry)
 }
 
 /**
@@ -953,20 +951,19 @@ export function keptTailFromPrompts(
   prompts: readonly RecordedPrompt[],
   pending: readonly string[],
   delivered: (messageId: string) => boolean,
+  present: ReadonlySet<string> = new Set(),
 ): any[] | undefined {
   if (!recent) return undefined
   const entries = recentEntries(recent)
   const lastReply = entries.findLastIndex((entry) => entry.role === "assistant")
   // /btw and /bg are answered beside the chat and never given to agy: not to put back.
   const trailing = entries.slice(lastReply + 1).filter((entry) => !isPluginUserText(entry.text))
-  // The prompts since the last one agy was given (the record is in order: anything before it was
-  // behind agy's latest turn, answered by another model or another agy session, say), other than
-  // the plugin's own.
-  const since = prompts.findLastIndex((prompt) => delivered(prompt.id)) + 1
-  const unseen = prompts.slice(since).filter((prompt) => !isPluginUserText(prompt.text))
+  // Every prompt agy wasn't given (one another model answered, too: a handoff then, never a message
+  // lost), other than the plugin's own and those already after the checkpoint (not folded, then).
+  const unseen = prompts.filter((prompt) => !delivered(prompt.id) && !present.has(prompt.id) && !isPluginUserText(prompt.text))
   if (!trailing.length || unseen.length < trailing.length) return undefined
   // The oldest of them must be exactly the folded entries. Any recorded after those came after the
-  // compaction (after the checkpoint already, behind a notice, or queued): they aren't put back.
+  // compaction and aren't in this request yet (queued): they aren't put back.
   const folded = unseen.slice(0, trailing.length)
   if (folded.some((prompt, i) => prompt.attachments || !keptAs(prompt.text, trailing[i].text))) return undefined
   const ids = new Set(folded.map((prompt) => prompt.id))
