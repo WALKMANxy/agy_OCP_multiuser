@@ -909,6 +909,61 @@ export function summaryTailForAgy(
   return deliveredUsers ? done() : undefined
 }
 
+/** A user prompt as OpenCode received it (the `prompt` hook): what a kept stretch can't carry. */
+export interface RecordedPrompt {
+  readonly id: string
+  readonly text: string
+  readonly attachments: boolean
+}
+
+/** The checkpoint's kept stretch, as OpenCode folds it in: `[User]: ...` / `[Assistant]: ...` entries. */
+export function recentEntries(recent: string): { role: "user" | "assistant"; text: string }[] {
+  const parts = recent.split(/^\[(User|Assistant)\]: ?/m).slice(1)
+  const entries: { role: "user" | "assistant"; text: string }[] = []
+  for (let i = 0; i + 1 < parts.length; i += 2) entries.push({ role: parts[i] === "User" ? "user" : "assistant", text: parts[i + 1].trim() })
+  return entries
+}
+
+/** The kept stretch of a checkpoint: its metadata's `recent`, else the `<recent-context>` in its text. */
+export function checkpointRecent(checkpoint: any): string | undefined {
+  if (typeof checkpoint?.metadata?.recent === "string") return checkpoint.metadata.recent
+  return /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/.exec(plainMessageText(checkpoint))?.[1]
+}
+
+const sameStart = (a: string, b: string) => {
+  const norm = (value: string) => value.replace(/\s+/g, " ").trim().slice(0, 120)
+  const x = norm(a)
+  const y = norm(b)
+  return x.length > 0 && (x.startsWith(y) || y.startsWith(x))
+}
+
+/**
+ * After a compaction that kept a stretch of recent messages verbatim (from OpenCode's `keepID`),
+ * the summary request ended before them, so the messages recorded with the summary are stale (an
+ * old message whose answer is in the stretch). OpenCode sends the stretch only as text (`recent`):
+ * the messages still to be answered are the prompts agy wasn't given, provided they are exactly the
+ * stretch's last user entries, after its last reply. Undefined (a handoff) otherwise: another
+ * turn in the stretch the plugin can't match, a message it didn't see (a restart), attachments, or
+ * a message agy wasn't given that would be left out. As the Claude and Codex plugins do.
+ */
+export function keptTailFromPrompts(
+  recent: string | undefined,
+  prompts: readonly RecordedPrompt[],
+  pending: readonly string[],
+  delivered: (messageId: string) => boolean,
+): any[] | undefined {
+  if (!recent) return undefined
+  const entries = recentEntries(recent)
+  const lastReply = entries.findLastIndex((entry) => entry.role === "assistant")
+  const trailing = entries.slice(lastReply + 1)
+  const unseen = prompts.filter((prompt) => !delivered(prompt.id))
+  if (!trailing.length || unseen.length !== trailing.length) return undefined
+  if (unseen.some((prompt, i) => prompt.attachments || !sameStart(prompt.text, trailing[i].text))) return undefined
+  const ids = new Set(unseen.map((prompt) => prompt.id))
+  if (!pending.every((id) => ids.has(id) || delivered(id))) return undefined
+  return unseen.map((prompt) => ({ id: prompt.id, role: "user", content: [{ type: "text", text: prompt.text }] }))
+}
+
 /**
  * A title from OpenCode's title request, without a model. The request wraps the chat's first
  * message (`<message>`) or, to regenerate, the conversation (`<conversation>`, "Original request:"

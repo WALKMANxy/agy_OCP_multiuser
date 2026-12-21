@@ -374,8 +374,9 @@ ${summary}
   test("the messages agy hasn't had are put back after its own checkpoint, two as well as one", async () => {
     const delivered = spyOn(SessionBridgeManager.prototype, "deliveredTo").mockImplementation(async () => (id: string) => id === "msg_u2")
     const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
-    const wrapper = (summary: string) => ({
-      id: "msg_cp", role: "user", metadata: { keepID: "x" },
+    // OpenCode keeps the message that triggered the compaction (its keepID), folded into the checkpoint.
+    const wrapper = (summary: string, keepID: string) => ({
+      id: "msg_cp", role: "user", metadata: { keepID },
       content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>\n\n<recent-context>\n[User]: and test it\n</recent-context>\n</conversation-checkpoint>` }],
     })
     try {
@@ -385,7 +386,7 @@ ${summary}
         // msg_u2 was sent with Send now (agy has it); msg_u3 triggered the compaction.
         const one: any = { sessionID: SID, model, messages: [user("msg_u1", "hi"), reply, user("msg_u2", "fix it"), user("msg_u3", "and test it")] }
         yield* hooks.get("compaction")!(one)
-        const ctx1: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(one.result.summary)] }
+        const ctx1: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(one.result.summary, "msg_u3")] }
         yield* hooks.get("context")!(ctx1)
         expect(findOwnCheckpointAnnotation(ctx1.messages)).toBeDefined()
         expect(ctx1.messages.map((m: any) => m.id)).toEqual(["msg_cp", "msg_u2", "msg_u3"])
@@ -393,7 +394,7 @@ ${summary}
         const notice = { role: "assistant", content: [{ type: "text", text: "limit", providerMetadata: { [PROFILE]: { localStatus: true } } }] }
         const two: any = { sessionID: SID, model, messages: [user("msg_u1", "hi"), reply, user("msg_u4", "first"), notice, user("msg_u5", "second")] }
         yield* hooks.get("compaction")!(two)
-        const ctx2: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(two.result.summary)] }
+        const ctx2: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(two.result.summary, "msg_u5")] }
         yield* hooks.get("context")!(ctx2)
         expect(findOwnCheckpointAnnotation(ctx2.messages)).toBeDefined()
         expect(ctx2.messages.map((m: any) => m.id)).toEqual(["msg_cp", "msg_u4", "msg_u5"])
@@ -401,7 +402,7 @@ ${summary}
         const foreign = { role: "assistant", content: [{ type: "text", text: "other" }] }
         const three: any = { sessionID: SID, model, messages: [user("msg_u1", "hi"), reply, user("msg_u6", "first"), foreign, user("msg_u7", "second")] }
         yield* hooks.get("compaction")!(three)
-        const ctx3: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(three.result.summary)] }
+        const ctx3: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(three.result.summary, "msg_u7")] }
         yield* hooks.get("context")!(ctx3)
         expect(findOwnCheckpointAnnotation(ctx3.messages)).toBeUndefined()
       }))

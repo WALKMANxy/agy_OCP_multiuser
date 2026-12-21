@@ -76,6 +76,9 @@ import {
   isLocalStatusMessage,
   isSlashCommand,
   skipNonReply,
+  checkpointRecent,
+  keptTailFromPrompts,
+  type RecordedPrompt,
   messageIdOf,
   AGY_COMPACTION_METADATA_KEY,
   plainMessageText,
@@ -990,6 +993,8 @@ export class SessionBridgeManager {
   /** Summaries this profile made as agy's own, settled when their checkpoint comes back. */
   private readonly ownedStorageKeyPrefix: string
   private readonly deliveredStorageKeyPrefix: string
+  /** A chat's latest prompts as OpenCode received them (the `prompt` hook), by chat. */
+  private readonly recordedPrompts = new Map<string, RecordedPrompt[]>()
   /** The user messages after agy's last reply in a summary it made, by chat and summary hash. */
   private readonly summaryTails = new Map<string, any[]>()
   private readonly cooldownStorageKey: string
@@ -4670,6 +4675,16 @@ export class SessionBridgeManager {
     return userMessageIds(options).some((id) => turn.awaitingDelivery!.has(id))
   }
 
+  /** Remembers a prompt sent in a chat (the latest few): a compaction may keep it only as text. */
+  rememberPrompt(sessionID: string, prompt: RecordedPrompt): void {
+    if (isEphemeralSession(sessionID)) return
+    const list = (this.recordedPrompts.get(sessionID) ?? []).filter((x) => x.id !== prompt.id)
+    list.push(prompt)
+    this.recordedPrompts.delete(sessionID)
+    this.recordedPrompts.set(sessionID, list.slice(-MAX_OWNED_TAIL))
+    while (this.recordedPrompts.size > MAX_SUMMARY_TAILS) this.recordedPrompts.delete(this.recordedPrompts.keys().next().value!)
+  }
+
   /**
    * For the compaction hook: whether agy session `owner` was given a message, with the record
    * persisted before a restart read in (the chat may not be open in this process yet).
@@ -4890,6 +4905,24 @@ export class SessionBridgeManager {
     // or a wake-up: skipNonReply, the delivery walk's rule).
     const agyAnswered = messages.some((message, i) =>
       i > index && message?.role === "assistant" && hasAcpMarkerFor(message, this.profileId) && skipNonReply(messages, i) === undefined)
+    // OpenCode kept recent messages verbatim from keepID, which the summary request never had: the
+    // recorded tail is stale (an old message already answered there). What is still to be answered
+    // is the prompts agy wasn't given, checked against the kept stretch's text; else a handoff.
+    const keepID = typeof checkpoint.metadata?.keepID === "string" ? checkpoint.metadata.keepID : undefined
+    if (!agyAnswered && keepID !== undefined && !tailIds.includes(keepID)) {
+      const tail = keptTailFromPrompts(checkpointRecent(checkpoint), this.recordedPrompts.get(sessionID) ?? [], record.pending ?? [], (id) => this.wasDelivered(sessionID, id))
+      if (!tail) return
+      const back = tail.filter((message) => !rest.some((other) => messageIdOf(other) === message.id))
+      messages.splice(index + 1, 0, ...back)
+      messages[index] = {
+        ...checkpoint,
+        metadata: {
+          ...checkpoint.metadata,
+          [AGY_COMPACTION_METADATA_KEY]: { profileId: this.profileId, acpSessionId: record.acpSessionId, checkpointId: checkpoint.id ?? `summary-${hash}` },
+        },
+      }
+      return
+    }
     const missing = tailIds.filter((id) => !rest.some((message) => messageIdOf(message) === id))
     if (!agyAnswered && missing.length > 0) {
       // Right after the compaction, or with only the plugin's notices and newer messages after it

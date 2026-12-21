@@ -398,4 +398,42 @@ describe("delivery walk and persistence", () => {
     })
     expect(sent).toEqual(["msg_big", "msg_new"])
   })
+  test("5: after a compaction that kept recent messages, the new message goes back, never the old answered one", async () => {
+    const summaryText = "## Objective\n- Kept stretch"
+    // OpenCode kept agy's answer to "old" and the new message verbatim (from keepID), folded into
+    // the checkpoint's recent context; the summary request ended with "old", already answered.
+    const checkpointMsg = () => ({
+      id: "cp_5",
+      role: "user",
+      metadata: { keepID: "msg_answer" },
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${summaryText}\n</summary>\n<recent-context>\n[Assistant]: Done, removed it.\n[User]: now rename the file\n</recent-context>\n</conversation-checkpoint>` }],
+    })
+    const ids = (messages: any[]) => messages.map((m) => m.id ?? m.providerOptions?.antigravityAcp?.messageId ?? m.role)
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("remove the phrase", "msg_old")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      bridge.rememberPrompt(SID, { id: "msg_old", text: "remove the phrase", attachments: false })
+      bridge.rememberPrompt(SID, { id: "msg_new", text: "now rename the file", attachments: false })
+      await bridge.rememberOwnedSummary(SID, summaryText, "acp-host", [], [user("remove the phrase", "msg_old")])
+      const messages: any[] = [checkpointMsg()]
+      await bridge.restoreOwnedCheckpoint(SID, messages)
+      expect(ids(messages)).toEqual(["cp_5", "msg_new"])
+      expect(messages[1].content).toEqual([{ type: "text", text: "now rename the file" }])
+      expect(messages[0].metadata?.[AGY_COMPACTION_METADATA_KEY]).toBeDefined()
+      // Without the new message on record (a restart): nothing goes back, it stays foreign.
+      const fresh = makeHost({ ctx: (bridge as any).ctx })
+      try {
+        const after: any[] = [checkpointMsg()]
+        await fresh.bridge.restoreOwnedCheckpoint(SID, after)
+        expect(ids(after)).toEqual(["cp_5"])
+        expect(after[0].metadata?.[AGY_COMPACTION_METADATA_KEY]).toBeUndefined()
+      } finally {
+        await fresh.bridge.disposeAll()
+      }
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
 })

@@ -397,6 +397,21 @@ export default Plugin.define({
           Effect.catchCause(() => Effect.succeed(undefined)),
         )
 
+      // Each prompt as OpenCode receives it: after a compaction that keeps recent messages verbatim,
+      // the new message reaches the plugin only as text, and this is where its ID and text are known.
+      yield* ctx.session.hook("prompt", (input) =>
+        Effect.sync(() => {
+          const prompt = input.prompt as any
+          if (typeof input.sessionID !== "string" || typeof input.messageID !== "string" || typeof prompt?.text !== "string") return
+          const record = {
+            id: input.messageID,
+            text: prompt.text,
+            attachments: Boolean(prompt.files?.length || prompt.agents?.length || prompt.skills?.length),
+          }
+          // The chat may run on any profile: each keeps its own record.
+          for (const rt of runtimes.values()) rt.bridge.rememberPrompt(input.sessionID, record)
+        }),
+      )
       yield* ctx.session.hook("context", (input) =>
         Effect.gen(function* () {
           const rt = runtimes.get(input.model.providerID)
