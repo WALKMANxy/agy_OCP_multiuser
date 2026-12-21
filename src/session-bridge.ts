@@ -4685,11 +4685,18 @@ export class SessionBridgeManager {
     while (this.recordedPrompts.size > MAX_SUMMARY_TAILS) this.recordedPrompts.delete(this.recordedPrompts.keys().next().value!)
   }
 
-  /** Drops a chat's recorded prompts up to and including `id` (a handoff carried them all). */
-  settlePromptsThrough(sessionID: string, id: string): void {
+  /**
+   * Drops a chat's recorded prompts up to and including `id`, or all of them when `id` isn't
+   * among them (a turn whose latest message is a checkpoint): a handoff or catch-up carried them.
+   * Never unsafe: a restore needs the prompts agy wasn't given to be exactly the kept entries, so
+   * fewer on record can only mean a handoff.
+   */
+  settlePromptsThrough(sessionID: string, id: string | undefined): void {
     const list = this.recordedPrompts.get(sessionID)
-    const at = list?.findIndex((prompt) => prompt.id === id) ?? -1
-    if (list && at >= 0) this.recordedPrompts.set(sessionID, list.slice(at + 1))
+    if (!list) return
+    const at = id === undefined ? -1 : list.findIndex((prompt) => prompt.id === id)
+    if (at >= 0) this.recordedPrompts.set(sessionID, list.slice(at + 1))
+    else this.recordedPrompts.delete(sessionID)
   }
 
   /**
@@ -5710,10 +5717,10 @@ export class SessionBridgeManager {
               written = ok
               if (ok) bridge.confirmDelivered(s, added)
               else bridge.forgetDelivered(s, acpSessionId, added)
-              // A handoff gave the new agy session the whole chat as text, prompts folded into a
-              // checkpoint too (they are no messages, so not among sentIds): none of the prompts
-              // recorded up to this turn's is still to be given.
-              if (ok && (needsHandoff || freshHandoff) && latestId) bridge.settlePromptsThrough(sessionID, latestId)
+              // A handoff gave the new agy session the whole chat as text, and a catch-up what it
+              // missed, prompts folded into a checkpoint too (they are no messages, so not among
+              // sentIds): none of the prompts recorded up to this turn's is still to be given.
+              if (ok && (needsHandoff || freshHandoff || catchUp)) bridge.settlePromptsThrough(sessionID, latestId)
             },
           })
           if (written !== false) added = bridge.noteDelivered(s, acpSessionId, sentIds, written === true)

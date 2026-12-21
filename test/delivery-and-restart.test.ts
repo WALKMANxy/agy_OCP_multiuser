@@ -503,6 +503,9 @@ describe("delivery walk and persistence", () => {
       expect(bridge.wasDelivered(SID, "msg_u2")).toBe(true)
       // Prompts recorded up to this turn's (folded ones too, which are no messages) are settled; a later one stays.
       expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_later"])
+      // A turn whose latest message is a checkpoint (not a recorded prompt): all of them are settled.
+      bridge.settlePromptsThrough(SID, "msg_checkpoint")
+      expect((bridge as any).recordedPrompts.get(SID)).toBeUndefined()
       prompts.at(-1)!.resolve({ stopReason: "end_turn" })
       await next.done
     } finally {
