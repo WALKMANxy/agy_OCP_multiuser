@@ -413,7 +413,21 @@ describe("compaction checkpoints", () => {
     // What OpenCode really passes: the new message that triggered the compaction comes last.
     const real = summaryTailForAgy([withId("u1", "a"), markedReply(WSL_ID, "x"), withId("w1", WAKE_TEXT), withId("u3", "c")], WSL_ID, delivered)
     expect(real?.pending).toEqual(["u3"])
-    expect(real?.tail.map((m: any) => m.id)).toEqual(["w1", "u3"])
+    // The wake-up isn't put back: it is never agy's input.
+    expect(real?.tail.map((m: any) => m.id)).toEqual(["u3"])
+  })
+
+  test("the compaction record looks past a notice and a slash command's output, as the delivery walk does", () => {
+    const withId = (id: string, text: string) => ({ ...user(text), id })
+    const notice = { role: "assistant", content: [{ type: "text", text: "limit", providerMetadata: { [WSL_ID]: { localStatus: true } } }] }
+    const given = new Set(["u1", "c1"])
+    const real = summaryTailForAgy(
+      [withId("u1", "a"), markedReply(WSL_ID, "x"), withId("u2", "waited"), notice, withId("c1", "/context"), markedReply(WSL_ID, "context: 10%"), withId("u3", "new")],
+      WSL_ID,
+      (id) => given.has(id),
+    )
+    expect(real?.pending).toEqual(["u2", "u3"])
+    expect(real?.tail.map((m: any) => m.id)).toEqual(["u2", "u3"])
   })
 
   test("local status replies don't answer a checkpoint, and pasted tag text isn't one", () => {

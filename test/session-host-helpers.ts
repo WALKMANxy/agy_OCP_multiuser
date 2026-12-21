@@ -22,11 +22,18 @@ function makeMockCtx() {
 interface SentPrompt {
   readonly sid: string
   readonly text: string
+  readonly blocks: any[]
   readonly resolve: (value: any) => void
   readonly reject: (error: Error) => void
 }
 
-export function makeHost(options: Record<string, unknown> = {}) {
+/**
+ * `ctx` shares plugin storage with an earlier host (a restart); `written` decides whether a prompt
+ * reaches agy's stdin (the client's onWritten), true by default; undefined: not heard yet.
+ */
+export function makeHost(allOptions: Record<string, unknown> & { ctx?: any; written?: (blocks: any[]) => boolean | undefined } = {}) {
+  const { ctx: sharedCtx, written, ...options } = allOptions
+  const ctx = sharedCtx ?? makeMockCtx()
   const prompts: SentPrompt[] = []
   const cancels: string[] = []
   const notifyCancels: string[] = []
@@ -39,7 +46,7 @@ export function makeHost(options: Record<string, unknown> = {}) {
   let onPermission!: (params: any) => Promise<any>
   let onElicitation!: (params: any) => Promise<any>
   let forkCount = 0
-  const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+  const bridge = new SessionBridgeManager(ctx, "/tmp/acp-test-dir", undefined, {
     discoverModels: async () => [],
     onActivityChanged: (event: any) => activity.push(event),
     wakeSession: async (sessionID: string, text: string) => void wakes.push(`${sessionID}:${text}`),
@@ -65,8 +72,11 @@ export function makeHost(options: Record<string, unknown> = {}) {
           cancels.push(sid)
           for (const p of prompts) if (p.sid === sid) p.resolve({ stopReason: "cancelled" })
         },
-        prompt: (sid: string, blocks: any[], opts?: { timeoutMs?: number }) => new Promise((resolve, reject) => {
-          prompts.push({ sid, text: blocks.map((b) => b.text).join(""), resolve, reject })
+        prompt: (sid: string, blocks: any[], opts?: { timeoutMs?: number; onWritten?: (ok: boolean) => void }) => new Promise((resolve, reject) => {
+          prompts.push({ sid, text: blocks.map((b) => b.text ?? "").join(""), blocks, resolve, reject })
+          // Like the real client: whether the line was written is heard asynchronously.
+          const ok = written ? written(blocks) : true
+          if (ok !== undefined) queueMicrotask(() => opts?.onWritten?.(ok))
           // Like the real client: a request with a timeout rejects when it runs out.
           if (opts?.timeoutMs !== undefined && opts.timeoutMs < 60_000) {
             setTimeout(() => reject(new Error(`session/prompt timed out after ${opts.timeoutMs}ms`)), opts.timeoutMs)
@@ -77,7 +87,7 @@ export function makeHost(options: Record<string, unknown> = {}) {
   } as any)
   const update = (u: any, sid = ACP) => onUpdate(sid, u)
   return {
-    bridge, prompts, cancels, notifyCancels, closed, forks, modes, activity, wakes, update,
+    bridge, ctx, prompts, cancels, notifyCancels, closed, forks, modes, activity, wakes, update,
     permission: (params: any) => onPermission(params),
     elicitation: (params: any) => onElicitation(params),
   }

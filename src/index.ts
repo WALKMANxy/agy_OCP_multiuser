@@ -478,10 +478,12 @@ export default Plugin.define({
           // OpenCode passes the new message that triggered the compaction too, and keeps it (folded
           // into the checkpoint): agy not having it yet doesn't make the summary foreign.
           const owner = yield* Effect.promise(() => rt.bridge.checkpointOwner(input.sessionID).catch(() => undefined))
+          // Given to that agy session, the record from before a restart included.
+          const given = yield* Effect.promise(() => rt.bridge.deliveredTo(input.sessionID, owner).catch(() => () => false))
           const seen =
             !hasUnseenNonAcpAssistantHistory(messages as any, providerId) &&
             !findUnansweredForeignCheckpoint(messages, providerId)
-              ? summaryTailForAgy(messages, providerId, (id) => rt.bridge.wasDelivered(input.sessionID, id))
+              ? summaryTailForAgy(messages, providerId, given)
               : undefined
           const summary = buildCompactionSummary(messages)
           // Whether the summary is agy's own is settled when the checkpoint comes back (the new

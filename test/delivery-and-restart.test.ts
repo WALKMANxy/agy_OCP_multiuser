@@ -1,0 +1,401 @@
+import { Effect } from "effect"
+import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks } from "../src/history-sanitizer.js"
+import { WAKE_TEXT } from "../src/background.js"
+import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { SID, makeHost, reply, step, tick, user } from "./session-host-helpers.js"
+
+let previousPreamble: string | undefined
+beforeEach(() => {
+  previousPreamble = process.env.ANTIGRAVITY_ACP_PREAMBLE
+  process.env.ANTIGRAVITY_ACP_PREAMBLE = "off"
+})
+afterEach(() => {
+  if (previousPreamble === undefined) delete process.env.ANTIGRAVITY_ACP_PREAMBLE
+  else process.env.ANTIGRAVITY_ACP_PREAMBLE = previousPreamble
+  resetSharedCatalogForTests()
+})
+
+/** A 1x1 PNG, long enough to count as inline image data. */
+const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+
+const localNotice = (text: string) => ({
+  role: "assistant",
+  content: [{ type: "text", text }],
+  metadata: { opencode: { providerID: "antigravity-acp", localStatus: true } },
+  providerOptions: { "antigravity-acp": { localStatus: true } },
+})
+
+describe("delivery walk and persistence", () => {
+  test("2a: a local notice between messages carries the earlier undelivered message forward in order", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+
+      const next = await step(bridge, [
+        user("hi", "msg_u1"),
+        reply("hello"),
+        user("second", "msg_u2"),
+        localNotice("Antigravity ACP cooldown active (30s remaining)"),
+        user("third", "msg_u3"),
+      ])
+      await tick()
+      const sent = prompts.at(-1)!.text
+      // As the user's own words, in order: not as history.
+      expect(sent).toBe("second\n\nthird")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("2b: agy's real reply stops the walk so earlier undelivered messages are not resent", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+
+      const next = await step(bridge, [
+        user("hi", "msg_u1"),
+        reply("hello"),
+        user("unrecorded", "msg_u2"),
+        reply("real reply"),
+        user("newest", "msg_u3"),
+      ])
+      await tick()
+      expect(prompts.at(-1)!.text).toBe("newest")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("2c: after a restart, a message agy was given before it isn't sent again; one it wasn't given is", async () => {
+    const before = makeHost()
+    try {
+      const first = await step(before.bridge, [user("hi", "msg_u1")])
+      before.prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      // msg_u2 is written to agy; the plugin restarts before agy's reply reaches OpenCode.
+      await step(before.bridge, [user("hi", "msg_u1"), reply("hello"), user("given", "msg_u2")])
+      await tick()
+    } finally {
+      await before.bridge.disposeAll()
+    }
+    const after = makeHost({ ctx: before.ctx })
+    try {
+      const next = await step(after.bridge, [
+        user("hi", "msg_u1"), reply("hello"), user("given", "msg_u2"), localNotice("Antigravity stopped"), user("ungiven", "msg_u3"), localNotice("limit"), user("newest", "msg_u4"),
+      ])
+      await tick()
+      expect(after.prompts.at(-1)!.text).toBe("ungiven\n\nnewest")
+      after.prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await after.bridge.disposeAll()
+    }
+  })
+
+  test("2d: a prompt whose write fails isn't counted, on disk either, and goes with the next turn", async () => {
+    const { bridge, ctx, prompts } = makeHost({ written: (blocks) => !blocks.some((b) => b.text === "will fail") })
+    const stored = async () => ((await Effect.runPromise(ctx.storage.get(`antigravity-acp:delivered:${SID}`))) as any)?.ids ?? []
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const failing = await step(bridge, [user("hi", "msg_u1"), reply("hello"), user("will fail", "msg_u2")])
+      await tick(5)
+      expect(bridge.wasDelivered(SID, "msg_u2")).toBe(false)
+      expect(await stored()).toContain("msg_u1")
+      expect(await stored()).not.toContain("msg_u2")
+      prompts.at(-1)!.reject(new Error("Cannot write session/prompt: agy acp pipe is closed"))
+      await failing.done.catch(() => {})
+      const next = await step(bridge, [user("hi", "msg_u1"), reply("hello"), user("will fail", "msg_u2"), localNotice("error"), user("retry", "msg_u3")])
+      await tick()
+      expect(prompts.at(-1)!.text).toBe("will fail\n\nretry")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("2e: an answered /btw, a wake-up and an earlier slash command are never sent as missed", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const next = await step(bridge, [
+        user("hi", "msg_u1"),
+        reply("hello"),
+        user("/btw what is this", "msg_btw"),
+        localNotice("side answer"),
+        user(WAKE_TEXT, "msg_wake"),
+        user("/compact", "msg_cmd"),
+        localNotice("limit"),
+        user("missed", "msg_u2"),
+        localNotice("Antigravity ACP cooldown active (30s remaining)"),
+        user("newest", "msg_u3"),
+      ])
+      await tick()
+      expect(prompts.at(-1)!.text).toBe("missed\n\nnewest")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("2f: a slash command runs alone; what waited goes with the next message, past the command's output", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const history = [user("hi", "msg_u1"), reply("hello"), user("waited", "msg_u2"), localNotice("limit")]
+      const command = await step(bridge, [...history, user("/compact", "msg_cmd")])
+      await tick()
+      expect(prompts.at(-1)!.text).toBe("/compact")
+      expect(bridge.wasDelivered(SID, "msg_u2")).toBe(false)
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await command.done
+      const next = await step(bridge, [...history, user("/compact", "msg_cmd"), reply("Compacted."), user("newest", "msg_u3")])
+      await tick()
+      expect(prompts.at(-1)!.text).toBe("waited\n\nnewest")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("2g: a missed message keeps its attachment", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const screenshot = {
+        role: "user",
+        content: [{ type: "file", mediaType: "image/png", data: PNG, filename: "shot.png" }],
+        providerOptions: { antigravityAcp: { messageId: "msg_img" } },
+      }
+      const next = await step(bridge, [user("hi", "msg_u1"), reply("hello"), screenshot, localNotice("limit"), user("what is in it?", "msg_u3")])
+      await tick()
+      const blocks = prompts.at(-1)!.blocks
+      expect(blocks.at(-1)).toEqual({ type: "text", text: "what is in it?" })
+      expect(blocks[0]).toEqual({ type: "image", data: PNG, mimeType: "image/png" })
+      expect(bridge.wasDelivered(SID, "msg_img")).toBe(true)
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("3: owned compaction tail survives a restart and restoreOwnedCheckpoint puts it back", async () => {
+    const summaryText = "## Objective\n- Keep tail across restart"
+    const checkpointMsg = {
+      id: "cp_1",
+      role: "user",
+      content: [
+        {
+          type: "text",
+          text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${summaryText}\n</summary>\n</conversation-checkpoint>`,
+        },
+      ],
+    }
+    const tailMsg = user("tail question", "msg_tail")
+
+    const host1 = makeHost()
+    const sharedCtx = (host1.bridge as any).ctx
+    const bridge1 = host1.bridge
+    try {
+      await bridge1.rememberOwnedSummary(SID, summaryText, "acp-session-1", ["msg_tail"], [tailMsg])
+    } finally {
+      await bridge1.disposeAll()
+    }
+
+    const bridge2 = new SessionBridgeManager(sharedCtx, "/tmp/acp-test-dir")
+    try {
+      const messages: any[] = [checkpointMsg]
+      await bridge2.restoreOwnedCheckpoint(SID, messages)
+      expect(messages).toHaveLength(2)
+      expect(messages[0].metadata?.[AGY_COMPACTION_METADATA_KEY]).toMatchObject({
+        acpSessionId: "acp-session-1",
+      })
+      expect(messages[1]).toMatchObject({
+        id: "msg_tail",
+        role: "user",
+        content: [{ type: "text", text: "tail question" }],
+      })
+    } finally {
+      await bridge2.disposeAll()
+    }
+  })
+  test("2h: a message counts as given on disk only once agy's stdin took it", async () => {
+    let hear = false
+    const { bridge, ctx, prompts } = makeHost({ written: () => (hear ? true : undefined) })
+    const stored = async () => ((await Effect.runPromise(ctx.storage.get(`antigravity-acp:delivered:${SID}`))) as any)?.ids ?? []
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      await tick(5)
+      // Written but not confirmed: given in memory (a steer may follow), not yet on disk.
+      expect(bridge.wasDelivered(SID, "msg_u1")).toBe(true)
+      expect(await stored()).not.toContain("msg_u1")
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      hear = true
+      const next = await step(bridge, [user("hi", "msg_u1"), reply("hello"), user("two", "msg_u2")])
+      await tick(5)
+      expect(await stored()).toContain("msg_u2")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("2i: a new chat whose first turns hit a limit sends those messages as they were, files included", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const screenshot = { role: "user", content: [{ type: "file", mediaType: "image/png", data: PNG, filename: "shot.png" }], providerOptions: { antigravityAcp: { messageId: "msg_img" } } }
+      const next = await step(bridge, [screenshot, localNotice("Antigravity ACP cooldown active"), user("what is in it?", "msg_u2")])
+      await tick()
+      const blocks = prompts.at(-1)!.blocks
+      expect(blocks[0]).toEqual({ type: "image", data: PNG, mimeType: "image/png" })
+      expect(blocks.at(-1)).toEqual({ type: "text", text: "what is in it?" })
+      expect(prompts.at(-1)!.text).not.toContain("Historical")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("2j: agy's report after a wake-up doesn't strand a message that waited", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const next = await step(bridge, [
+        user("hi", "msg_u1"), reply("hello"), user("waited", "msg_u2"), localNotice("limit"), user(WAKE_TEXT, "msg_wake"), reply("The tests passed."), user("newest", "msg_u3"),
+      ])
+      await tick()
+      expect(prompts.at(-1)!.text).toBe("waited\n\nnewest")
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("3b: a notice right after an own compaction: the tail goes back after the checkpoint and it stays agy's", async () => {
+    const summaryText = "## Objective\n- Notice after the checkpoint"
+    const checkpointMsg = {
+      id: "cp_2",
+      role: "user",
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${summaryText}\n</summary>\n</conversation-checkpoint>` }],
+    }
+    const { bridge } = makeHost()
+    try {
+      await bridge.rememberOwnedSummary(SID, summaryText, "acp-session-1", ["msg_tail"], [user("tail question", "msg_tail")])
+      const messages: any[] = [checkpointMsg, localNotice("limit"), user("newer", "msg_new")]
+      await bridge.restoreOwnedCheckpoint(SID, messages)
+      expect(messages[0].metadata?.[AGY_COMPACTION_METADATA_KEY]).toMatchObject({ acpSessionId: "acp-session-1" })
+      expect(messages.map((m) => m.id ?? m.providerOptions?.antigravityAcp?.messageId ?? "notice")).toEqual(["cp_2", "msg_tail", "notice", "msg_new"])
+      // Another model's reply after it: not put back, not agy's.
+      const foreign: any[] = [{ ...checkpointMsg }, { role: "assistant", content: [{ type: "text", text: "other" }] }, user("newer", "msg_new")]
+      await bridge.restoreOwnedCheckpoint(SID, foreign)
+      expect(foreign).toHaveLength(3)
+      expect(foreign[0].metadata?.[AGY_COMPACTION_METADATA_KEY]).toBeUndefined()
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+  test("2k: confirming one prompt's write doesn't put another prompt's unconfirmed messages on disk", async () => {
+    const { bridge, ctx, prompts } = makeHost()
+    const stored = async () => ((await Effect.runPromise(ctx.storage.get(`antigravity-acp:delivered:${SID}`))) as any)?.ids ?? []
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      await tick(5)
+      const s = (bridge as any).sessions.get(SID)
+      bridge.noteDelivered(s, s.acpSessionId, ["msg_a"], false)
+      bridge.noteDelivered(s, s.acpSessionId, ["msg_b"], false)
+      bridge.confirmDelivered(s, ["msg_b"])
+      await tick(5)
+      expect(await stored()).toContain("msg_b")
+      expect(await stored()).not.toContain("msg_a")
+      expect(bridge.wasDelivered(SID, "msg_a")).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("3c: restoring looks past agy's output for a slash command, and keeps the tail's order", async () => {
+    const summaryText = "## Objective\n- Slash output after the checkpoint"
+    const checkpointMsg = () => ({
+      id: "cp_3",
+      role: "user",
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${summaryText}\n</summary>\n</conversation-checkpoint>` }],
+    })
+    const ids = (messages: any[]) => messages.map((m) => m.id ?? m.providerOptions?.antigravityAcp?.messageId ?? m.role)
+    const { bridge } = makeHost()
+    try {
+      await bridge.rememberOwnedSummary(SID, summaryText, "acp-session-1", ["msg_a", "msg_b"], [user("a", "msg_a"), user("b", "msg_b")])
+      const afterCommand: any[] = [checkpointMsg(), user("/context", "msg_cmd"), reply("context: 10%"), user("c", "msg_c")]
+      await bridge.restoreOwnedCheckpoint(SID, afterCommand)
+      expect(ids(afterCommand)).toEqual(["cp_3", "msg_a", "msg_b", "msg_cmd", "assistant", "msg_c"])
+      expect(afterCommand[0].metadata?.[AGY_COMPACTION_METADATA_KEY]).toBeDefined()
+      const partly: any[] = [checkpointMsg(), user("a", "msg_a"), user("c", "msg_c")]
+      await bridge.restoreOwnedCheckpoint(SID, partly)
+      expect(ids(partly)).toEqual(["cp_3", "msg_a", "msg_b", "msg_c"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+  test("2l: a retry of a message agy already had, whose write fails, keeps the earlier record", async () => {
+    let failRetry = false
+    const { bridge, ctx, prompts } = makeHost({ written: () => !failRetry })
+    const stored = async () => ((await Effect.runPromise(ctx.storage.get(`antigravity-acp:delivered:${SID}`))) as any)?.ids ?? []
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      await tick(5)
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      expect(await stored()).toContain("msg_u1")
+      // OpenCode retries the same request; this time the write fails.
+      failRetry = true
+      const retry = await step(bridge, [user("hi", "msg_u1")])
+      await tick(5)
+      expect(bridge.wasDelivered(SID, "msg_u1")).toBe(true)
+      expect(await stored()).toContain("msg_u1")
+      prompts.at(-1)!.reject(new Error("Cannot write session/prompt: agy acp pipe is closed"))
+      await retry.done.catch(() => {})
+      await tick(5)
+      expect(bridge.wasDelivered(SID, "msg_u1")).toBe(true)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+  test("4: the text handoff reports only what it carries whole: not a message cut for room, nor one with only a file", () => {
+    const sent: string[] = []
+    const old = user("yes", "msg_old")
+    const big = user(`${"x".repeat(900)} yes`, "msg_big")
+    const fileOnly = { role: "user", content: [{ type: "file", mediaType: "image/png", data: PNG }], providerOptions: { antigravityAcp: { messageId: "msg_file" } } }
+    buildTextOnlyHandoffPromptBlocks([old, fileOnly, big, user("newest", "msg_new")] as any, {
+      maxChars: 1_044, // the header (114) plus room for the big line only
+      onSent: (m: any) => sent.push(m.providerOptions.antigravityAcp.messageId),
+    })
+    expect(sent).toEqual(["msg_big", "msg_new"])
+  })
+})

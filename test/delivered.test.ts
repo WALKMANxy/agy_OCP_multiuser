@@ -25,9 +25,10 @@ describe("messages given to agy", () => {
       // msg_u2 never got a reply (its turn failed before agy got it); msg_u3 follows.
       const next = await step(bridge, [user("hi", "msg_u1"), reply("hello"), user("lost", "msg_u2"), user("fix it", "msg_u3")])
       await tick()
-      expect(prompts.at(-1)!.text).toBe("fix it")
+      expect(prompts.at(-1)!.text).toBe("lost\n\nfix it")
+      expect(prompts.at(-1)!.text).toContain("fix it")
       expect(bridge.wasDelivered(SID, "msg_u3")).toBe(true)
-      expect(bridge.wasDelivered(SID, "msg_u2")).toBe(false)
+      expect(bridge.wasDelivered(SID, "msg_u2")).toBe(true)
       expect(bridge.wasDelivered(SID, "msg_u1")).toBe(true)
       prompts.at(-1)!.resolve({ stopReason: "end_turn" })
       await next.done

@@ -877,7 +877,8 @@ export class AcpProcess {
     return { outcome: "cancelled" }
   }
 
-  private write(payload: unknown): boolean {
+  /** `onWritten` hears whether the line reached agy's stdin (false when it couldn't be written). */
+  private write(payload: unknown, onWritten?: (written: boolean) => void): boolean {
     if (
       this.closed ||
       this.proc.exitCode !== null ||
@@ -885,24 +886,29 @@ export class AcpProcess {
       !this.proc.stdin.writable ||
       (this.proc.stdin as unknown as { destroyed?: boolean }).destroyed
     ) {
+      onWritten?.(false)
       return false
     }
     try {
       let ok = true
       this.proc.stdin.write(`${JSON.stringify(payload)}\n`, (err) => {
         if (err) ok = false
+        onWritten?.(!err)
       })
       return ok
     } catch {
+      onWritten?.(false)
       return false
     }
   }
 
-  request<T = any>(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal): Promise<T> {
+  request<T = any>(method: string, params: unknown, timeoutMs?: number, signal?: AbortSignal, onWritten?: (written: boolean) => void): Promise<T> {
     if (this.closed) {
+      onWritten?.(false)
       return Promise.reject(new Error(`Cannot call ${method}: agy acp process is closed`))
     }
     if (signal?.aborted) {
+      onWritten?.(false)
       return Promise.reject(
         (signal.reason as Error | undefined) ?? new Error(`ACP request ${method} aborted`),
       )
@@ -949,7 +955,7 @@ export class AcpProcess {
           signal.addEventListener("abort", onAbort, { once: true })
         } catch {}
       }
-      const ok = this.write({ jsonrpc: "2.0", id, method, params })
+      const ok = this.write({ jsonrpc: "2.0", id, method, params }, onWritten)
       if (!ok) {
         cleanup()
         this.pending.delete(id)
@@ -1075,9 +1081,9 @@ export class AcpProcess {
   prompt(
     sessionId: string,
     prompt: readonly AcpContentBlock[],
-    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
+    options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number; readonly onWritten?: (written: boolean) => void },
   ): Promise<AcpPromptResult> {
-    return this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal)
+    return this.request("session/prompt", { sessionId, prompt }, options?.timeoutMs ?? 0, options?.signal, options?.onWritten)
   }
 
   notifyCancel(sessionId: string): void {

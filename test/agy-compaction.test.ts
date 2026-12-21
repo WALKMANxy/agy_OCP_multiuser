@@ -371,8 +371,8 @@ ${summary}
     }
   })
 
-  test("one message agy hasn't had can be put back; two can't (agy's prompt carries only the latest)", async () => {
-    const delivered = spyOn(SessionBridgeManager.prototype, "wasDelivered").mockImplementation((_sid: string, id: string) => id === "msg_u2")
+  test("the messages agy hasn't had are put back after its own checkpoint, two as well as one", async () => {
+    const delivered = spyOn(SessionBridgeManager.prototype, "deliveredTo").mockImplementation(async () => (id: string) => id === "msg_u2")
     const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
     const wrapper = (summary: string) => ({
       id: "msg_cp", role: "user", metadata: { keepID: "x" },
@@ -389,13 +389,21 @@ ${summary}
         yield* hooks.get("context")!(ctx1)
         expect(findOwnCheckpointAnnotation(ctx1.messages)).toBeDefined()
         expect(ctx1.messages.map((m: any) => m.id)).toEqual(["msg_cp", "msg_u2", "msg_u3"])
-        // Two messages agy hasn't had: foreign, so the history goes to agy as text.
-        const two: any = { sessionID: SID, model, messages: [user("msg_u1", "hi"), reply, user("msg_u4", "first"), user("msg_u5", "second")] }
+        // Two messages agy hasn't had (one behind a usage-limit notice): still agy's own, both put back.
+        const notice = { role: "assistant", content: [{ type: "text", text: "limit", providerMetadata: { [PROFILE]: { localStatus: true } } }] }
+        const two: any = { sessionID: SID, model, messages: [user("msg_u1", "hi"), reply, user("msg_u4", "first"), notice, user("msg_u5", "second")] }
         yield* hooks.get("compaction")!(two)
         const ctx2: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(two.result.summary)] }
         yield* hooks.get("context")!(ctx2)
-        expect(findOwnCheckpointAnnotation(ctx2.messages)).toBeUndefined()
-        expect(findForeignCheckpointAnnotation(ctx2.messages)).toBeDefined()
+        expect(findOwnCheckpointAnnotation(ctx2.messages)).toBeDefined()
+        expect(ctx2.messages.map((m: any) => m.id)).toEqual(["msg_cp", "msg_u4", "msg_u5"])
+        // A reply from another model in between: foreign, so the history goes to agy as text.
+        const foreign = { role: "assistant", content: [{ type: "text", text: "other" }] }
+        const three: any = { sessionID: SID, model, messages: [user("msg_u1", "hi"), reply, user("msg_u6", "first"), foreign, user("msg_u7", "second")] }
+        yield* hooks.get("compaction")!(three)
+        const ctx3: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [wrapper(three.result.summary)] }
+        yield* hooks.get("context")!(ctx3)
+        expect(findOwnCheckpointAnnotation(ctx3.messages)).toBeUndefined()
       }))
     } finally {
       delivered.mockRestore()

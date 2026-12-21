@@ -74,6 +74,8 @@ import {
   checkpointSummaryText,
   hasAcpMarkerFor,
   isLocalStatusMessage,
+  isSlashCommand,
+  skipNonReply,
   messageIdOf,
   AGY_COMPACTION_METADATA_KEY,
   plainMessageText,
@@ -444,6 +446,14 @@ interface BridgeSession {
   subagent?: boolean
   /** User messages (OpenCode IDs) sent to agy session `acpSessionId`, newest last; bounded. */
   deliveredUsers?: { readonly acpSessionId: string; readonly ids: Set<string> }
+  /** The persisted record of deliveredUsers, read once per process (retried after a failed read). */
+  deliveredLoad?: Promise<boolean>
+  /** Writes of the persisted record, chained so they land in order. */
+  deliveredWrites?: Promise<void>
+  /** The persisted record was read (until then nothing is written, so it can't be overwritten). */
+  deliveredLoadOk?: boolean
+  /** Messages in deliveredUsers whose write agy's stdin hasn't confirmed yet: kept off the disk. */
+  unconfirmedDelivered?: Set<string>
 }
 
 interface WarmSpare {
@@ -485,7 +495,7 @@ const SETTLING_PROMPT_TIMEOUT_MS = 2000
 const STEER_ATTACH_MS = 15_000
 /** Steered message IDs remembered per chat. */
 const MAX_STEER_IDS = 64
-/** User messages remembered per chat as given to agy (see summarySeenByAgy). */
+/** User messages remembered per chat as given to agy (see wasDelivered). */
 const MAX_DELIVERED_USERS = 500
 /** Summaries recorded per chat as agy's own, user messages per summary, and tails kept in memory. */
 const MAX_OWNED_SUMMARIES = 20
@@ -497,6 +507,7 @@ interface OwnedSummary {
   readonly acpSessionId: string
   readonly pending?: string[]
   readonly tail?: string[]
+  readonly tailMessages?: { readonly id: string; readonly role: "user"; readonly text: string }[]
 }
 
 function ownedSummaryHash(summary: string): string {
@@ -550,8 +561,41 @@ function withStopped(state: SessionPublicState, stopped: readonly string[]): Ses
   return stopped.length ? { ...state, stoppedCommands: [...stopped] } : state
 }
 
-function isSlashCommand(text: string): boolean {
-  return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
+
+/**
+ * The user messages before the newest one that agy missed: since agy's last real reply, those
+ * `given` doesn't know, oldest first. A plugin notice isn't a reply, nor is what agy printed for a
+ * slash command or reported after a wake-up (skipNonReply), so what waited behind them is found. /btw, /bg,
+ * wake-ups and slash commands are never among them, and none when the newest message is itself a
+ * slash command (agy runs it on its own). Stops at a checkpoint, a tool step, or a message without
+ * an ID (whether agy has it can't be told).
+ */
+export function missedUserMessages(
+  prompt: LanguageModelV3CallOptions["prompt"],
+  given: (messageId: string) => boolean,
+): LanguageModelV3CallOptions["prompt"] {
+  const latest = prompt.findLastIndex((m) => m.role === "user")
+  if (latest < 0 || isSlashCommand(plainMessageText(prompt[latest]))) return []
+  const missed: LanguageModelV3CallOptions["prompt"] = []
+  for (let i = latest - 1; i >= 0; i--) {
+    const m = prompt[i]
+    if (m.role === "system") continue
+    if (m.role === "tool") break
+    if (m.role === "assistant") {
+      // A notice, or what a slash command printed / a wake-up reported, with the message it answered.
+      const next = skipNonReply(prompt, i)
+      if (next === undefined) break
+      i = next + 1
+      continue
+    }
+    if (isCheckpointMessage(m)) break
+    const text = plainMessageText(m)
+    if (isPluginUserText(text) || isSlashCommand(text)) continue
+    const id = messageIdOf(m)
+    if (id === undefined) break
+    if (!given(id)) missed.unshift(m)
+  }
+  return missed
 }
 
 /** OpenCode's IDs for the request's user messages (tagged by the context hook), plus the request's own. */
@@ -945,6 +989,7 @@ export class SessionBridgeManager {
   private readonly compactedStorageKeyPrefix: string
   /** Summaries this profile made as agy's own, settled when their checkpoint comes back. */
   private readonly ownedStorageKeyPrefix: string
+  private readonly deliveredStorageKeyPrefix: string
   /** The user messages after agy's last reply in a summary it made, by chat and summary hash. */
   private readonly summaryTails = new Map<string, any[]>()
   private readonly cooldownStorageKey: string
@@ -1014,6 +1059,7 @@ export class SessionBridgeManager {
     this.preambleStorageKeyPrefix = `${this.profileId}:preamble:`
     this.compactedStorageKeyPrefix = `${this.profileId}:compacted:`
     this.ownedStorageKeyPrefix = `${this.profileId}:owned:`
+    this.deliveredStorageKeyPrefix = `${this.profileId}:delivered:`
     this.cooldownStorageKey = `${this.profileId}:cooldown`
     this.modelCatalogStorageKey = `${this.profileId}:model-catalog:v1`
     this.onStateChanged = onStateChanged
@@ -2296,7 +2342,9 @@ export class SessionBridgeManager {
 
   /** Everything stored for one chat; each removal is tried even if another fails. */
   private async removeStoredKeys(sessionID: string): Promise<void> {
-    for (const prefix of [this.storageKeyPrefix, this.preambleStorageKeyPrefix, this.compactedStorageKeyPrefix, this.ownedStorageKeyPrefix]) {
+    // A record write still on its way would put the key back after the removal.
+    await this.sessions.get(sessionID)?.deliveredWrites
+    for (const prefix of [this.storageKeyPrefix, this.preambleStorageKeyPrefix, this.compactedStorageKeyPrefix, this.ownedStorageKeyPrefix, this.deliveredStorageKeyPrefix]) {
       try {
         await Effect.runPromise(this.ctx.storage.remove(`${prefix}${sessionID}`))
       } catch {}
@@ -4221,15 +4269,25 @@ export class SessionBridgeManager {
     const acpSessionId = s.acpSessionId
     if (!proc || proc.isClosed || !acpSessionId) return false
     let pending: Promise<AcpPromptResult>
+    // Given once written: a write that fails, or a prompt agy refuses ("prompt already in
+    // progress", an unknown session), is sent again with the next turn.
+    let written: boolean | undefined
+    let added: string[] = []
     try {
-      pending = proc.prompt(acpSessionId, [{ type: "text", text }])
+      pending = proc.prompt(acpSessionId, [{ type: "text", text }], {
+        onWritten: (ok) => {
+          written = ok
+          if (ok) this.confirmDelivered(s, added)
+          else this.forgetDelivered(s, acpSessionId, added)
+        },
+      })
     } catch {
       return false
     }
     steered.add(id)
     if (steered.size > MAX_STEER_IDS) steered.delete(steered.values().next().value!)
-    this.noteDelivered(s, acpSessionId, [id])
-    pending.catch(() => this.forgetDelivered(s, acpSessionId, [id]))
+    if (written !== false) added = this.noteDelivered(s, acpSessionId, [id], written === true)
+    pending.catch(() => this.forgetDelivered(s, acpSessionId, added))
     ;(turn.awaitingDelivery ??= new Set()).add(id)
     ;(turn.handOverDue ??= new Set()).add(id)
     turn.watchPrompt(pending, id)
@@ -4579,17 +4637,25 @@ export class SessionBridgeManager {
     const attachments = this.attachmentOptions(s.sessionID, proc)
     const blocks = fresh.flatMap((message) => buildThinAcpPromptBlocks([message], attachments))
     let pending: Promise<AcpPromptResult>
+    const freshIds = fresh.map((message) => tagged(message)!)
+    let written: boolean | undefined
+    let added: string[] = []
     try {
-      pending = proc.prompt(acpSessionId, blocks)
+      pending = proc.prompt(acpSessionId, blocks, {
+        onWritten: (ok) => {
+          written = ok
+          if (ok) this.confirmDelivered(s, added)
+          else this.forgetDelivered(s, acpSessionId, added)
+        },
+      })
     } catch {
       return
     }
     // Delivered by this request: agy has them for the rest of the turn.
     const delivered = (turn.deliveredSteers ??= new Set())
     for (const message of fresh) delivered.add(tagged(message)!)
-    const freshIds = fresh.map((message) => tagged(message)!)
-    this.noteDelivered(s, acpSessionId, freshIds)
-    pending.catch(() => this.forgetDelivered(s, acpSessionId, freshIds))
+    if (written !== false) added = this.noteDelivered(s, acpSessionId, freshIds, written === true)
+    pending.catch(() => this.forgetDelivered(s, acpSessionId, added))
     if (turn.promptSettled) {
       turn.promptSettled = false
       turn.promptResult = undefined
@@ -4605,6 +4671,27 @@ export class SessionBridgeManager {
   }
 
   /**
+   * For the compaction hook: whether agy session `owner` was given a message, with the record
+   * persisted before a restart read in (the chat may not be open in this process yet).
+   */
+  async deliveredTo(sessionID: string, owner: string | undefined): Promise<(messageId: string) => boolean> {
+    if (!owner) return () => false
+    const s = this.sessions.get(sessionID)
+    let record: { acpSessionId?: unknown; ids?: unknown } | undefined
+    if (s) {
+      await this.loadDelivered(s)
+      record = s.deliveredUsers ? { acpSessionId: s.deliveredUsers.acpSessionId, ids: s.deliveredUsers.ids } : undefined
+    } else if (!isEphemeralSession(sessionID)) {
+      try {
+        record = (await Effect.runPromise(this.ctx.storage.get(`${this.deliveredStorageKeyPrefix}${sessionID}`))) as typeof record
+      } catch {}
+    }
+    if (!record || record.acpSessionId !== owner) return () => false
+    const ids = record.ids instanceof Set ? record.ids : new Set(Array.isArray(record.ids) ? record.ids : [])
+    return (messageId) => ids.has(messageId)
+  }
+
+  /**
    * The plugin gave this user message (by OpenCode message ID) to the chat's current agy session:
    * sent in a prompt agy didn't refuse. Messages another (earlier) agy session got don't count.
    */
@@ -4614,22 +4701,92 @@ export class SessionBridgeManager {
     return Boolean(delivered && s.acpSessionId === delivered.acpSessionId && delivered.ids.has(messageId))
   }
 
+  /**
+   * The record of messages given to agy, as persisted before a restart: merged under what this
+   * process recorded since. Read once; a failed read is tried again on the next turn.
+   */
+  async loadDelivered(s: BridgeSession): Promise<void> {
+    if (isEphemeralSession(s.sessionID)) return
+    s.deliveredLoad ??= (async () => {
+      let value: { acpSessionId?: unknown; ids?: unknown } | undefined
+      try {
+        value = (await Effect.runPromise(this.ctx.storage.get(`${this.deliveredStorageKeyPrefix}${s.sessionID}`))) as typeof value
+      } catch {
+        return false
+      }
+      s.deliveredLoadOk = true
+      if (!value || typeof value.acpSessionId !== "string" || !Array.isArray(value.ids)) return true
+      const acpSessionId = value.acpSessionId
+      const persisted = value.ids.filter((id): id is string => typeof id === "string")
+      if (!persisted.length) return true
+      if (s.deliveredUsers && s.deliveredUsers.acpSessionId !== acpSessionId) return true
+      const merged = new Set(persisted)
+      for (const id of s.deliveredUsers?.ids ?? []) {
+        merged.delete(id)
+        merged.add(id)
+      }
+      while (merged.size > MAX_DELIVERED_USERS) merged.delete(merged.values().next().value!)
+      s.deliveredUsers = { acpSessionId, ids: merged }
+      return true
+    })()
+    if (!(await s.deliveredLoad)) s.deliveredLoad = undefined
+  }
+
+  /**
+   * Persists the record (chained, so a note and the forget after it land in that order). On Linux
+   * only the process holding the chat writes, as for the chat's other keys.
+   */
+  persistDelivered(s: BridgeSession): void {
+    if (!s.deliveredUsers || isEphemeralSession(s.sessionID) || !s.deliveredLoadOk || this.sessions.get(s.sessionID) !== s) return
+    const unconfirmed = s.unconfirmedDelivered
+    const snapshot = { acpSessionId: s.deliveredUsers.acpSessionId, ids: [...s.deliveredUsers.ids].filter((id) => !unconfirmed?.has(id)) }
+    const claim = s.hold?.ref()
+    if (process.platform === "linux" && !claim) return
+    const key = `${this.deliveredStorageKeyPrefix}${s.sessionID}`
+    s.deliveredWrites = (s.deliveredWrites ?? Promise.resolve())
+      .then(() => Effect.runPromise(this.ctx.storage.set(key, snapshot as any)))
+      .catch(() => {})
+      .finally(() => claim?.())
+  }
+
   /** Records user messages as sent to agy session `acpSessionId` (see wasDelivered). */
-  private noteDelivered(s: BridgeSession, acpSessionId: string, ids: Iterable<string>): void {
-    if (s.deliveredUsers?.acpSessionId !== acpSessionId) s.deliveredUsers = { acpSessionId, ids: new Set() }
+  /**
+   * Returns the IDs this call newly recorded: a prompt confirms or forgets only those, so a retry
+   * of a message agy already had can't undo the earlier record.
+   */
+  noteDelivered(s: BridgeSession, acpSessionId: string, ids: Iterable<string>, persist = true): string[] {
+    if (s.deliveredUsers?.acpSessionId !== acpSessionId) {
+      s.deliveredUsers = { acpSessionId, ids: new Set() }
+      s.unconfirmedDelivered = undefined
+    }
     const set = s.deliveredUsers.ids
+    const added: string[] = []
     for (const id of ids) {
+      if (!set.has(id)) added.push(id)
       set.delete(id)
       set.add(id)
     }
     while (set.size > MAX_DELIVERED_USERS) set.delete(set.values().next().value!)
+    if (persist) this.persistDelivered(s)
+    else for (const id of added) (s.unconfirmedDelivered ??= new Set()).add(id)
+    return added
   }
 
   /** A prompt agy refused, or that failed: its messages were not received after all. */
   private forgetDelivered(s: BridgeSession, acpSessionId: string, ids: Iterable<string>): void {
     // A later agy session may have been sent the same messages since: its record stays.
     if (s.deliveredUsers?.acpSessionId !== acpSessionId) return
-    for (const id of ids) s.deliveredUsers.ids.delete(id)
+    for (const id of ids) {
+      s.deliveredUsers.ids.delete(id)
+      s.unconfirmedDelivered?.delete(id)
+    }
+    this.persistDelivered(s)
+  }
+
+  /** agy's stdin took the prompt carrying `ids`: they go on the disk too. */
+  confirmDelivered(s: BridgeSession, ids: Iterable<string>): void {
+    for (const id of ids) s.unconfirmedDelivered?.delete(id)
+    this.persistDelivered(s)
   }
 
   /**
@@ -4647,7 +4804,32 @@ export class SessionBridgeManager {
     if (tail.length) this.summaryTails.set(key, tail.map((message) => ({ ...message })))
     while (this.summaryTails.size > MAX_SUMMARY_TAILS) this.summaryTails.delete(this.summaryTails.keys().next().value!)
     const records = (await this.ownedSummaries(sessionID)).filter((record) => record.hash !== hash)
-    records.push({ hash, acpSessionId, ...(pending.length ? { pending: [...pending] } : {}), ...(tail.length ? { tail: tail.map((m) => String(messageIdOf(m))) } : {}) })
+    const persistedTail: { id: string; role: "user"; text: string }[] = []
+    let tailChars = 0
+    let canPersistTail = tail.length > 0
+    for (const m of tail) {
+      const id = messageIdOf(m)
+      const parts = Array.isArray(m?.content) ? m.content : []
+      const hasAttachment = parts.some((p: any) => p && p.type !== "text")
+      if (!id || m?.role !== "user" || hasAttachment) {
+        canPersistTail = false
+        break
+      }
+      const text = parts.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("")
+      tailChars += text.length
+      if (tailChars > 16_000) {
+        canPersistTail = false
+        break
+      }
+      persistedTail.push({ id: String(id), role: "user", text })
+    }
+    records.push({
+      hash,
+      acpSessionId,
+      ...(pending.length ? { pending: [...pending] } : {}),
+      ...(tail.length ? { tail: tail.map((m) => String(messageIdOf(m))) } : {}),
+      ...(canPersistTail ? { tailMessages: persistedTail } : {}),
+    })
     try {
       await Effect.runPromise(this.ctx.storage.set(`${this.ownedStorageKeyPrefix}${sessionID}`, records.slice(-MAX_OWNED_SUMMARIES) as any))
     } catch {}
@@ -4663,6 +4845,15 @@ export class SessionBridgeManager {
             acpSessionId: x.acpSessionId,
             ...(Array.isArray(x.pending) ? { pending: x.pending.filter((id: unknown) => typeof id === "string") } : {}),
             ...(Array.isArray(x.tail) ? { tail: x.tail.filter((id: unknown) => typeof id === "string") } : {}),
+            ...(Array.isArray(x.tailMessages)
+              ? {
+                  tailMessages: x.tailMessages.flatMap((m: any) =>
+                    m && typeof m.id === "string" && m.role === "user" && typeof m.text === "string"
+                      ? [{ id: m.id, role: "user" as const, text: m.text }]
+                      : [],
+                  ),
+                }
+              : {}),
           }]
         : [])
     } catch {
@@ -4688,20 +4879,38 @@ export class SessionBridgeManager {
     if (!record) return
     const rest = messages.slice(index + 1).filter((message) => message?.role === "user" || message?.role === "assistant")
     const tailIds = record.tail ?? []
-    const kept = this.summaryTails.get(`${sessionID}\u0000${hash}`)
-    if (rest.length === 0) {
-      // The request right after the compaction: nothing follows the checkpoint yet.
-      if (tailIds.length > 0) {
-        if (kept?.length !== tailIds.length) return
-        messages.splice(index + 1, 0, ...kept.map((message) => ({ ...message })))
+    const kept =
+      this.summaryTails.get(`${sessionID}\u0000${hash}`) ??
+      record.tailMessages?.map((m) => ({
+        id: m.id,
+        role: m.role,
+        content: [{ type: "text", text: m.text }],
+      }))
+    // A real reply of agy's after the checkpoint (not a notice, nor its output for a slash command
+    // or a wake-up: skipNonReply, the delivery walk's rule).
+    const agyAnswered = messages.some((message, i) =>
+      i > index && message?.role === "assistant" && hasAcpMarkerFor(message, this.profileId) && skipNonReply(messages, i) === undefined)
+    const missing = tailIds.filter((id) => !rest.some((message) => messageIdOf(message) === id))
+    if (!agyAnswered && missing.length > 0) {
+      // Right after the compaction, or with only the plugin's notices and newer messages after it
+      // (a usage-limit notice, say): the tail goes back right after the checkpoint, and the turn
+      // gives agy what it hasn't had. Not without the tail's messages (a plugin reload with a tail
+      // that couldn't be kept): then it stays foreign, a handoff.
+      if (kept?.length !== tailIds.length) return
+      // Another model answered after the checkpoint: not agy's to continue.
+      if (rest.some((message) => message.role === "assistant" && !isLocalStatusMessage(message) && !hasAcpMarkerFor(message, this.profileId))) return
+      // The whole tail, in its order, right after the checkpoint: a tail message that is still
+      // there moves along (as OpenCode has it), a folded one comes back from the record.
+      const inTail = new Set(tailIds)
+      const present = new Map<string, any>()
+      for (let i = messages.length - 1; i > index; i--) {
+        const id = messageIdOf(messages[i])
+        if (messages[i]?.role === "user" && id !== undefined && inTail.has(id)) {
+          present.set(id, messages[i])
+          messages.splice(i, 1)
+        }
       }
-    } else if (
-      // A later request: agy answered after the checkpoint (it had the tail), or the tail follows
-      // it as it would without the compaction.
-      !rest.some((message) => message.role === "assistant" && !isLocalStatusMessage(message) && hasAcpMarkerFor(message, this.profileId)) &&
-      !tailIds.every((id) => rest.some((message) => messageIdOf(message) === id))
-    ) {
-      return
+      messages.splice(index + 1, 0, ...kept.map((message) => present.get(String(messageIdOf(message))) ?? { ...message }))
     }
     messages[index] = {
       ...checkpoint,
@@ -5330,6 +5539,10 @@ export class SessionBridgeManager {
             ? ownCheckpoint.id
             : undefined
 
+        // What agy was given before a restart (the walk below reads it). Before the mode sync and
+        // the final check: nothing may wait between those and proc.prompt.
+        await bridge.loadDelivered(s)
+
         // The mode agy runs in must match the session's before prompting. A switch that failed
         // or raced (setMode RPC, warm session) leaves lastModeApplied unset: retry, also when
         // the target changes while set_mode is in flight, and refuse the turn if agy might run
@@ -5368,15 +5581,42 @@ export class SessionBridgeManager {
         }
         options.abortSignal?.throwIfAborted()
         const attachments = bridge.attachmentOptions(sessionID, ensured.proc)
-        const thinBlocks = needsHandoff || (hadFreshStart && nonSystemTurnCount > 1) || catchUp
+        // Messages agy missed (a turn the plugin answered itself, a usage-limit notice, a turn that
+        // failed before agy got it): every user message since agy's last real reply that agy
+        // wasn't given, in order, as the user's own words ahead of the new one. A plugin notice
+        // isn't a reply, nor is what a slash command printed. /btw, /bg, wake-ups and slash
+        // commands are never sent again; a slash command runs alone and what waited goes next.
+        // A new agy session gets the earlier conversation as text, unless all that came before
+        // was the user's messages and the plugin's notices (the first turns hit a usage limit):
+        // then those messages are simply what agy missed, files included.
+        const onlyNotices = !options.prompt.some((m) => m.role === "tool" || (m.role === "assistant" && !isLocalStatusMessage(m as any)) || isCheckpointMessage(m))
+        const freshHandoff = hadFreshStart && nonSystemTurnCount > 1 && !onlyNotices
+        const missed = !needsHandoff && !freshHandoff && !catchUp
+          ? missedUserMessages(options.prompt, (id) => bridge.wasDelivered(sessionID, id))
+          : []
+        const thinBlocks = needsHandoff || freshHandoff || catchUp
           ? undefined
-          : buildThinAcpPromptBlocks(options.prompt, attachments)
+          : buildThinAcpPromptBlocks(options.prompt, attachments, missed)
+        // Catch-up into the running session: what agy was already given isn't repeated.
+        /** What the catch-up text carries whole (the builder reports it): only those count as sent. */
+        const catchUpCarried: typeof options.prompt[number][] = []
+        const catchUpMessages = catchUp
+          ? promptSinceOwnReply(options.prompt, bridge.profileId).filter((m) => {
+              const id = m.role === "user" ? messageIdOf(m) : undefined
+              // The newest message stays, given or not: it is the request.
+              return id === undefined || id === latestUserMessageId(options) || !bridge.wasDelivered(sessionID, id)
+            })
+          : []
         const promptBlocks =
           thinBlocks ??
-          (needsHandoff || (hadFreshStart && nonSystemTurnCount > 1)
+          (needsHandoff || freshHandoff
             ? buildTextOnlyHandoffPromptBlocks(options.prompt, { maxChars: 16_000 }, attachments)
-            : buildTextOnlyHandoffPromptBlocks(promptSinceOwnReply(options.prompt, bridge.profileId), { maxChars: 16_000 }, attachments))
+            : buildTextOnlyHandoffPromptBlocks(catchUpMessages, { maxChars: 16_000, onSent: (m) => catchUpCarried.push(m) }, attachments))
 
+        // The catch-up is text with a size budget: a message counts as sent only when the builder
+        // carried it whole (one with only a file, or cut for room, goes again with the next turn);
+        // the newest goes with its files, so it always counts.
+        const catchUpSentIds = () => [...new Set(catchUpCarried.flatMap((m) => (m.role === "user" ? messageIdOf(m) ?? [] : [])))]
         const turn: ActiveTurn = {
           bufferedParts: [],
           partSeq: 0,
@@ -5400,8 +5640,10 @@ export class SessionBridgeManager {
         // to this agy session once the prompt goes out, and forgotten if agy refuses it.
         const latestId = latestUserMessageId(options)
         const sentIds = promptBlocks === thinBlocks
-          ? latestId ? [latestId] : []
-          : userMessageIds({ ...options, prompt: options.prompt.slice(replied + 1) })
+          ? [...missed.flatMap((m) => messageIdOf(m) ?? []), ...(latestId ? [latestId] : [])]
+          : catchUp
+            ? catchUpSentIds()
+            : userMessageIds({ ...options, prompt: options.prompt.slice(replied + 1) })
         bridge.notifyChanged(sessionID)
 
         const sendPrompt = () => {
@@ -5419,9 +5661,19 @@ export class SessionBridgeManager {
           s.lastOutputAt = Date.now()
           bridge.armWatchdog(s, turn)
           bridge.armHeldCheck(s, turn)
-          const pending = proc.prompt(acpSessionId, promptBlocks)
-          bridge.noteDelivered(s, acpSessionId, sentIds)
-          pending.catch(() => bridge.forgetDelivered(s, acpSessionId, sentIds))
+          // Given once written: a write that fails, or a prompt agy refuses, is sent again with
+          // the next turn.
+          let written: boolean | undefined
+          let added: string[] = []
+          const pending = proc.prompt(acpSessionId, promptBlocks, {
+            onWritten: (ok) => {
+              written = ok
+              if (ok) bridge.confirmDelivered(s, added)
+              else bridge.forgetDelivered(s, acpSessionId, added)
+            },
+          })
+          if (written !== false) added = bridge.noteDelivered(s, acpSessionId, sentIds, written === true)
+          pending.catch(() => bridge.forgetDelivered(s, acpSessionId, added))
           watchPrompt(pending)
         }
         /**

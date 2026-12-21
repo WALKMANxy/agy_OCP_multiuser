@@ -1,4 +1,4 @@
-import { isPluginUserText } from "./background.js"
+import { WAKE_TEXT, isLocalCommand, isPluginUserText } from "./background.js"
 import type {
   LanguageModelV3Prompt,
   LanguageModelV3ToolResultOutput,
@@ -560,7 +560,37 @@ export function buildAcpPromptBlocks(
  * OpenCode tool/skill serialization. Antigravity owns its own session history
  * via `session/new` / `session/resume` — never replay non-ACP turns.
  */
-export function buildThinAcpPromptBlocks(prompt: LanguageModelV3Prompt, attachments?: AttachmentOptions): AcpContentBlock[] {
+export function buildThinAcpPromptBlocks(
+  prompt: LanguageModelV3Prompt,
+  attachments?: AttachmentOptions,
+  /** User messages agy missed, sent first as the user's own, files included (see missedUserMessages). */
+  missed: LanguageModelV3Prompt = [],
+): AcpContentBlock[] {
+  const earlier: AcpContentBlock[] = []
+  for (const message of missed) {
+    if (message.role !== "user") continue
+    const blocks = userMessageBlocks(message, attachments)
+    if (blocks.length === 0) continue
+    if (earlier.length > 0) earlier.push({ type: "text", text: "\n\n" })
+    earlier.push(...blocks)
+  }
+  const current = buildLatestUserBlocks(prompt, attachments)
+  return earlier.length > 0 ? [...earlier, { type: "text", text: "\n\n" }, ...current] : current
+}
+
+function userMessageBlocks(message: LanguageModelV3Prompt[number] & { role: "user" }, attachments?: AttachmentOptions): AcpContentBlock[] {
+  const blocks: AcpContentBlock[] = []
+  for (const part of message.content) {
+    if (part.type === "text") {
+      if (stripCheckpointAnnotations(part.text).length > 0) blocks.push({ type: "text", text: stripCheckpointAnnotations(part.text) })
+    } else if (part.type === "file") {
+      blocks.push(...attachmentBlocks(part as any, attachments))
+    }
+  }
+  return blocks
+}
+
+function buildLatestUserBlocks(prompt: LanguageModelV3Prompt, attachments?: AttachmentOptions): AcpContentBlock[] {
   const nonSystem = prompt.filter((m) => m.role !== "system")
   if (nonSystem.length === 0) {
     return [{ type: "text", text: "Continue." }]
@@ -787,6 +817,33 @@ export function summarySeenByAgy(
   return summaryTailForAgy(messages, providerId, delivered)?.pending.length === 0
 }
 
+/** A slash command (e.g. /compact): a turn of its own for agy. */
+export function isSlashCommand(text: string): boolean {
+  return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
+}
+
+/**
+ * Whether the assistant message at `index` leaves open what agy still has to get, and where to
+ * look on: a plugin notice, or what agy printed for a slash command or reported on background
+ * work after a wake-up, which answer that message and not the ones waiting. Returns the index to
+ * go on from (before the message it answered), or undefined for a real reply. The delivery walk
+ * and the compaction record use this one rule.
+ */
+export function skipNonReply(messages: readonly any[], index: number): number | undefined {
+  if (isLocalStatusMessage(messages[index])) return index - 1
+  let before = index - 1
+  while (before >= 0 && messages[before]?.role === "assistant" && isLocalStatusMessage(messages[before])) before--
+  if (before >= 0 && messages[before]?.role === "user") {
+    const text = plainMessageText(messages[before])
+    // /btw and /bg look like slash commands but the plugin answers them: never agy's output.
+    if ((isSlashCommand(text) && !isLocalCommand(text)) || text === WAKE_TEXT) return before - 1
+  }
+  return undefined
+}
+
+/** At most this many messages agy hasn't had are carried past a compaction as its own. */
+const MAX_PENDING_AFTER_COMPACTION = 20
+
 /**
  * Compaction hook: the user messages after this profile's last reply in what OpenCode compacts
  * (`tail`, oldest first, plugin messages included) and the IDs of those agy wasn't given
@@ -801,10 +858,24 @@ export function summaryTailForAgy(
   providerId: string,
   delivered: (messageId: string) => boolean,
 ): { tail: any[]; pending: string[] } | undefined {
-  // The request still to be answered: the user messages after the last reply of any kind (a local
-  // plugin reply included, so an answered /btw or /bg isn't run again).
-  const lastReply = messages.findLastIndex((msg) => msg?.role === "assistant")
-  const tail = messages.slice(lastReply + 1).filter((msg) => msg?.role === "user")
+  // The request still to be answered: the user messages after agy's last real reply (a plugin
+  // notice, or agy's output for a slash command or a wake-up, isn't one; see skipNonReply). /btw,
+  // /bg, wake-ups and answered slash commands are left out, so none is run again.
+  let lastReply = -1
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.role !== "assistant") continue
+    const next = skipNonReply(messages, i)
+    if (next === undefined) {
+      lastReply = i
+      break
+    }
+    i = next + 1
+  }
+  const tail = messages.slice(lastReply + 1).filter((msg, i, all) => {
+    if (msg?.role !== "user") return false
+    const text = plainMessageText(msg)
+    return !isPluginUserText(text) && (!isSlashCommand(text) || i === all.length - 1)
+  })
   const tailIds = new Set<string>()
   for (const msg of tail) {
     const id = messageIdOf(msg)
@@ -813,18 +884,25 @@ export function summaryTailForAgy(
   }
   const pending: string[] = []
   let deliveredUsers = false
-  // agy's prompt carries only the latest message: more than one it hasn't had can't be put back.
-  const done = () => pending.length <= 1 && pending.every((id) => tailIds.has(id)) ? { tail, pending: pending.reverse() } : undefined
+  // Each message agy hasn't had is put back after the checkpoint, and the turn sends them all.
+  const done = () => pending.length <= MAX_PENDING_AFTER_COMPACTION && pending.every((id) => tailIds.has(id)) ? { tail, pending: pending.reverse() } : undefined
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i]
     if (msg?.role !== "user" && msg?.role !== "assistant") continue
-    if (isLocalStatusMessage(msg)) continue
-    if (msg.role === "assistant") return hasAcpMarker(msg, providerId) ? done() : undefined
+    if (msg.role === "assistant") {
+      const next = skipNonReply(messages, i)
+      if (next !== undefined) {
+        i = next + 1
+        continue
+      }
+      return hasAcpMarker(msg, providerId) ? done() : undefined
+    }
     // An earlier checkpoint with no reply of agy's after it: conservatively unseen (a handoff).
     if (isCheckpointMessage(msg)) return undefined
     const id = messageIdOf(msg)
     if (id === undefined) return undefined
     if (isPluginUserText(plainMessageText(msg))) continue
+    if (isSlashCommand(plainMessageText(msg)) && i !== messages.length - 1) continue
     if (delivered(id)) deliveredUsers = true
     else pending.push(id)
   }
@@ -1047,23 +1125,36 @@ export function buildCompactionSummary(
     while (lastUserIdx >= 0 && nonSystem[lastUserIdx].role !== "user") lastUserIdx--
     if (lastUserIdx >= 0) history = nonSystem.slice(0, lastUserIdx)
   }
+  // An earlier checkpoint is the summary of what came before it, not a user message: its
+  // objective carries over and the newest part of its context is kept (no summary inside a summary).
+  const previous = previousDigest(history.findLast((m) => isCheckpointMessage(m as any)))
   const turns = history
-    .filter((m) => !isLocalStatusMessage(m as any))
-    .map((m) => ({ role: m.role as string, text: plainMessageText(m) }))
+    // Plugin notices, /btw, /bg and wake-ups are no part of the conversation.
+    .filter((m) => !isLocalStatusMessage(m as any) && !isCheckpointMessage(m as any) && !(m.role === "user" && isPluginUserText(plainMessageText(m))))
+    // The plugin's notes in agy's replies (side answers, notices) are no part of it either.
+    .map((m) => ({ role: m.role as string, text: plainMessageText({ content: Array.isArray(m.content) ? m.content.filter((part: any) => !isPluginNotePart(part)) : m.content }) }))
     .filter((t) => t.text)
   const users = turns.filter((t) => t.role === "user")
-  const objective = users[0] ? oneLine(users[0].text, 300) : "(none)"
-  const latest = users.length > 0 ? oneLine(users[users.length - 1].text, 300) : "(none)"
+  const objective = previous?.objective ?? (users[0] ? oneLine(users[0].text, 300) : "(none)")
+  const latest = users.length > 0 ? oneLine(users[users.length - 1].text, 300) : (previous?.active ?? "(none)")
 
   const lines = turns.map((t) => `${t.role === "user" ? "[User]" : "[Assistant]"}: ${t.text}`)
+  // At most a quarter of the room for the earlier summary: the new turns come first.
+  const earlierRoom = previous?.context ? Math.floor(maxChars / 4) : 0
   const kept: string[] = []
   let total = 0
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i].length > maxChars ? `${lines[i].slice(0, maxChars)}${HANDOFF_TRUNCATION_MARKER}` : lines[i]
-    if (kept.length > 0 && total + line.length + 2 > maxChars) break
+    if (kept.length > 0 && total + line.length + 2 > maxChars - earlierRoom) break
     kept.unshift(line)
     total += line.length + 2
   }
+  const earlierBudget = Math.max(0, maxChars - total - 64)
+  const earlier = previous?.context && earlierBudget > 200
+    ? previous.context.length > earlierBudget
+      ? `[...]${previous.context.slice(previous.context.length - earlierBudget)}`
+      : previous.context
+    : undefined
 
   return [
     "## Objective",
@@ -1093,8 +1184,28 @@ export function buildCompactionSummary(
     "",
     "## Important Context",
     `- ${COMPACTION_NOTE}`,
-    ...(kept.length > 0 ? ["", ...kept] : []),
+    ...(earlier ? ["", "### Earlier (from the previous summary)", earlier] : []),
+    ...(kept.length > 0 ? ["", ...(earlier ? ["### Since the previous summary"] : []), ...kept] : []),
   ].join("\n")
+}
+
+/**
+ * The parts of an earlier checkpoint's digest that carry over into the next one: its objective
+ * (unless it is itself a nested checkpoint), its active request and the context after the note.
+ * Undefined for no checkpoint or one another model wrote in another form.
+ */
+function previousDigest(checkpoint: any): { objective?: string; active?: string; context?: string } | undefined {
+  if (!checkpoint) return undefined
+  const text = plainMessageText(checkpoint)
+  const summary = text.includes("<summary>") ? checkpointSummaryText(checkpoint) : text
+  const section = (name: string) => new RegExp(`^${name}\\n- (.*)$`, "m").exec(summary)?.[1]?.trim()
+  const usable = (value: string | undefined) =>
+    value && value !== "(none)" && !value.includes("<conversation-checkpoint>") && !value.startsWith("(see ") ? value : undefined
+  const noteAt = summary.indexOf(COMPACTION_NOTE)
+  const context = (noteAt >= 0 ? summary.slice(noteAt + COMPACTION_NOTE.length) : summary.split(/^## Important Context$/m)[1] ?? "")
+    .replace(/^### (Earlier \(from the previous summary\)|Since the previous summary)$/gm, "")
+    .trim()
+  return { objective: usable(section("## Objective")), active: usable(section("### Active")), context: context || undefined }
 }
 /** Title for a title request answered locally: the first user message, shortened. */
 export function deriveTitleFromPrompt(prompt: LanguageModelV3Prompt): string {
@@ -1164,7 +1275,11 @@ function extractHistoryText(msg: LanguageModelV3Prompt[number]): string {
  */
 export function buildTextOnlyHandoffPromptBlocks(
   prompt: LanguageModelV3Prompt,
-  options?: { readonly maxChars?: number },
+  options?: {
+    readonly maxChars?: number
+    /** Hears each message that goes out whole: the earlier ones kept within the budget, and the newest. */
+    readonly onSent?: (message: LanguageModelV3Prompt[number]) => void
+  },
   attachments?: AttachmentOptions,
 ): AcpContentBlock[] {
   const maxChars = options?.maxChars ?? 16_000
@@ -1185,6 +1300,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   // before it and is always kept. Lines beyond the budget would be dropped below, so they
   // are not built; past it only user messages are looked at, to find that checkpoint.
   const newestFirst: string[] = []
+  const newestFirstMessages: LanguageModelV3Prompt[number][] = []
   let collected = 0
   let pinned: string | undefined
   for (let i = priorMsgs.length - 1; i >= 0; i--) {
@@ -1206,9 +1322,11 @@ export function buildTextOnlyHandoffPromptBlocks(
     }
     if (!collecting) continue
     newestFirst.push(line)
+    newestFirstMessages.push(msg)
     collected += line.length + 2
   }
   const lines = newestFirst.reverse()
+  const lineMessages = newestFirstMessages.reverse()
 
   // Newest-first budget: drop oldest lines first so the most recent context survives.
   // The header line is framing overhead reserved up front (the "\n\n"
@@ -1229,6 +1347,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)
   while (lines.length > 1 && total > budget) {
     const dropped = lines.shift()!
+    lineMessages.shift()
     total -= dropped.length + 2
   }
   if (lines.length === 1 && lines[0].length + 2 > budget) {
@@ -1237,6 +1356,11 @@ export function buildTextOnlyHandoffPromptBlocks(
     } else {
       lines[0] = `${lines[0].slice(0, budget - HANDOFF_TRUNCATION_MARKER.length - 2)}${HANDOFF_TRUNCATION_MARKER}`
     }
+    lineMessages.length = 0
+  }
+  if (options?.onSent) {
+    for (const message of lineMessages) options.onSent(message)
+    if (currentUserMsg) options.onSent(currentUserMsg)
   }
 
   if (pinned !== undefined) lines.unshift(pinned)
