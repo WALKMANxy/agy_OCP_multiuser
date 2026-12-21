@@ -78,6 +78,7 @@ import {
   skipNonReply,
   checkpointRecent,
   keptTailFromPrompts,
+  recentEntries,
   type RecordedPrompt,
   messageIdOf,
   AGY_COMPACTION_METADATA_KEY,
@@ -4686,17 +4687,18 @@ export class SessionBridgeManager {
   }
 
   /**
-   * Drops a chat's recorded prompts up to and including `id`, or all of them when `id` isn't
-   * among them (a turn whose latest message is a checkpoint): a handoff or catch-up carried them.
-   * Never unsafe: a restore needs the prompts agy wasn't given to be exactly the kept entries, so
-   * fewer on record can only mean a handoff.
+   * After a handoff or catch-up carried a request: drops the chat's recorded prompts up to the last
+   * one the request has, as a message (`ids`) or folded into its checkpoint (`folded`, the kept
+   * user entries' text). Those recorded later (queued) stay. Safe either way: a restore still
+   * needs the prompts agy wasn't given to be exactly the kept entries, and `pending` to be covered.
    */
-  settlePromptsThrough(sessionID: string, id: string | undefined): void {
+  settlePrompts(sessionID: string, ids: ReadonlySet<string>, folded: readonly string[]): void {
     const list = this.recordedPrompts.get(sessionID)
     if (!list) return
-    const at = id === undefined ? -1 : list.findIndex((prompt) => prompt.id === id)
+    const norm = (value: string) => value.replace(/\r\n?/g, "\n").trim()
+    const kept = new Set(folded.map(norm))
+    const at = list.findLastIndex((prompt) => ids.has(prompt.id) || kept.has(norm(prompt.text)))
     if (at >= 0) this.recordedPrompts.set(sessionID, list.slice(at + 1))
-    else this.recordedPrompts.delete(sessionID)
   }
 
   /**
@@ -5693,6 +5695,12 @@ export class SessionBridgeManager {
         // answered too: the new agy session has them now). Recorded as sent to this agy session
         // once the prompt goes out, and forgotten if agy refuses it.
         const latestId = latestUserMessageId(options)
+        /** The user entries the request's latest checkpoint folded in (its kept recent messages). */
+        const foldedTexts = () => {
+          const checkpoint = options.prompt.findLast(isCheckpointMessage)
+          const recent = checkpoint ? checkpointRecent(checkpoint) : undefined
+          return recent ? recentEntries(recent).filter((entry) => entry.role === "user").map((entry) => entry.text) : []
+        }
         const sentIds = promptBlocks === thinBlocks
           ? [...missed.flatMap((m) => messageIdOf(m) ?? []), ...(latestId ? [latestId] : [])]
           : catchUpSentIds()
@@ -5725,7 +5733,7 @@ export class SessionBridgeManager {
               // A handoff gave the new agy session the whole chat as text, and a catch-up what it
               // missed, prompts folded into a checkpoint too (they are no messages, so not among
               // sentIds): none of the prompts recorded up to this turn's is still to be given.
-              if (ok && (needsHandoff || freshHandoff || catchUp)) bridge.settlePromptsThrough(sessionID, latestId)
+              if (ok && (needsHandoff || freshHandoff || catchUp)) bridge.settlePrompts(sessionID, new Set(userMessageIds(options)), foldedTexts())
             },
           })
           if (written !== false) added = bridge.noteDelivered(s, acpSessionId, sentIds, written === true)

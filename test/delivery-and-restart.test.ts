@@ -503,9 +503,10 @@ describe("delivery walk and persistence", () => {
       expect(bridge.wasDelivered(SID, "msg_u2")).toBe(true)
       // Prompts recorded up to this turn's (folded ones too, which are no messages) are settled; a later one stays.
       expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_later"])
-      // A turn whose latest message is a checkpoint (not a recorded prompt): all of them are settled.
-      bridge.settlePromptsThrough(SID, "msg_checkpoint")
-      expect((bridge as any).recordedPrompts.get(SID)).toBeUndefined()
+      // A turn whose latest message is a checkpoint: settled through the last one it folded in; a queued one stays.
+      for (const [id, text] of [["msg_a", "fix it"], ["msg_q", "queued"]]) bridge.rememberPrompt(SID, { id, text, attachments: false })
+      bridge.settlePrompts(SID, new Set(["msg_checkpoint"]), ["fix it"])
+      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_q"])
       prompts.at(-1)!.resolve({ stopReason: "end_turn" })
       await next.done
     } finally {
@@ -526,6 +527,9 @@ describe("delivery walk and persistence", () => {
     expect(findUnansweredForeignCheckpoint([checkpoint, user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")], "antigravity-acp")).toBe("cp_f")
     // A real reply of agy's after it still answers it.
     expect(findUnansweredForeignCheckpoint([checkpoint, user("go", "msg_g"), report, user("next", "msg_n")], "antigravity-acp")).toBeUndefined()
+    // agy's reply to a message that came with a wake-up is a real reply: it answered the other model's turn's handoff.
+    const otherTurn = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
+    expect(hasUnseenNonAcpAssistantHistory([reply("hello"), user("q", "msg_q"), otherTurn, user("back", "msg_b"), user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")] as any, "antigravity-acp")).toBe(false)
     // Nor does it hide another model's turn, or cut a catch-up short of the checkpoint.
     const other = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
     expect(hasUnseenNonAcpAssistantHistory([reply("hello"), user("q", "msg_q"), other, user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")] as any, "antigravity-acp")).toBe(true)

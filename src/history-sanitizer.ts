@@ -830,11 +830,21 @@ function hasFilePart(message: any): boolean {
   return Array.isArray(message?.content) && message.content.some((part: any) => part?.type === "file")
 }
 
-/** An assistant message answering the plugin's wake-up (local notices in between skipped). */
+/**
+ * An assistant message answering only the plugin's wake-up: every user message since the previous
+ * reply (local notices skipped) is the wake-up. One that came with the user's own message is a
+ * real reply to that message.
+ */
 function isWakeReport(messages: readonly any[], index: number): boolean {
-  let before = index - 1
-  while (before >= 0 && messages[before]?.role === "assistant" && isLocalStatusMessage(messages[before])) before--
-  return before >= 0 && messages[before]?.role === "user" && plainMessageText(messages[before]) === WAKE_TEXT
+  let wake = false
+  for (let i = index - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg?.role === "assistant" && isLocalStatusMessage(msg)) continue
+    if (msg?.role !== "user" || isCheckpointMessage(msg)) break
+    if (plainMessageText(msg) !== WAKE_TEXT) return false
+    wake = true
+  }
+  return wake
 }
 
 /**
