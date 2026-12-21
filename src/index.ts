@@ -322,7 +322,12 @@ export default Plugin.define({
               description: tool.description,
               input: tool.input,
               options: tool.options,
-              execute: (input: any, context: any) => Effect.promise(() => tool.execute(input, context)),
+              // A refusal (unknown session, declined approval) is the call's error, not a defect.
+              execute: (input: any, context: any) =>
+                Effect.tryPromise({
+                  try: () => tool.execute(input, context),
+                  catch: (err) => new Tool.Error({ message: err instanceof Error ? err.message : String(err) }),
+                }),
             })
           }
         }).pipe(Effect.catch(() => Effect.void)) as Effect.Effect<void>
