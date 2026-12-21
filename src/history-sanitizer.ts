@@ -830,12 +830,27 @@ function hasFilePart(message: any): boolean {
   return Array.isArray(message?.content) && message.content.some((part: any) => part?.type === "file")
 }
 
+/** The plugin's marker on the report it shows for a wake-up (any provider key, message or part). */
+function hasWakeReportMarker(msg: any): boolean {
+  if (msg?.role !== "assistant") return false
+  const marked = (holder: any) =>
+    ["providerOptions", "providerMetadata"].some((key) => {
+      const byProvider = holder?.[key]
+      return !!byProvider && typeof byProvider === "object" && Object.values(byProvider).some((meta: any) => meta?.wakeReport === true)
+    })
+  return marked(msg) || (Array.isArray(msg.content) && msg.content.some(marked))
+}
+
 /**
  * An assistant message answering only the plugin's wake-up: every user message since the previous
  * reply (local notices skipped) is the wake-up. One that came with the user's own message is a
  * real reply to that message.
  */
 function isWakeReport(messages: readonly any[], index: number): boolean {
+  // The plugin marks the report it shows on a wake-up; a turn that took a message and failed may
+  // leave that message before the wake-up, so the marker decides when present.
+  if (hasWakeReportMarker(messages[index])) return true
+  // Reports from before the marker: by position.
   let wake = false
   for (let i = index - 1; i >= 0; i--) {
     const msg = messages[i]

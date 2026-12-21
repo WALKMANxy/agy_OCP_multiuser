@@ -175,7 +175,8 @@ describe("wake-ups", () => {
       const woken = await step(bridge, [user("start the server", "msg_u1"), reply("started"), user(WAKE, "msg_w1")])
       await woken.done
       expect(texts(woken.parts)).toEqual(["The dev server exited with code 0."])
-      expect(woken.parts.find((p) => p.type === "finish")?.providerMetadata?.["antigravity-acp"]).toEqual({ acp: true })
+      // agy's own words, marked as a wake-up report (not a reply: nothing was sent to agy).
+      expect(woken.parts.find((p) => p.type === "finish")?.providerMetadata?.["antigravity-acp"]).toEqual({ acp: true, wakeReport: true })
       expect(prompts).toHaveLength(1)
     } finally {
       await bridge.disposeAll()

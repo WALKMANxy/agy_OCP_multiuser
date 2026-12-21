@@ -4208,7 +4208,7 @@ export class SessionBridgeManager {
   private createImmediateTextStream(
     text: string,
     rawFinish: string,
-    kind: "local" | "digest" | "agy" = "local",
+    kind: "local" | "digest" | "agy" | "report" = "local",
   ): ReadableStream<LanguageModelV3StreamPart> {
     // Local harness statuses (cooldown blocks, restarts, missing CLI), not
     // turns that ran through `agy acp`. Tagged with a localStatus marker so
@@ -4219,7 +4219,12 @@ export class SessionBridgeManager {
     const id = "t_1"
     const localMeta = {
       providerMetadata: {
-        [this.profileId]: kind === "digest" ? { acp: true, compactionDigest: true } : kind === "agy" ? { acp: true } : { localStatus: true },
+        [this.profileId]:
+          kind === "digest" ? { acp: true, compactionDigest: true }
+          : kind === "agy" ? { acp: true }
+          // agy's own words, shown on a wake-up with nothing sent to it: marked so it isn't a reply.
+          : kind === "report" ? { acp: true, wakeReport: true }
+          : { localStatus: true },
       },
     } as const
     return new ReadableStream<LanguageModelV3StreamPart>({
@@ -4696,11 +4701,11 @@ export class SessionBridgeManager {
     const list = this.recordedPrompts.get(sessionID)
     if (!list) return
     const norm = (value: string) => value.replace(/\r\n?/g, "\n").trim()
-    // Each folded entry matches one recorded prompt, in order from the oldest: a queued prompt
-    // with the same text as a folded one (a second "continue") is left.
+    // Each folded entry matches one recorded prompt agy wasn't given (folded ones never were), in
+    // order from the oldest: neither an earlier "continue" agy had nor a queued twin is taken for it.
     let foldedAt = -1
     for (const text of folded) {
-      const next = list.findIndex((prompt, i) => i > foldedAt && norm(prompt.text) === norm(text))
+      const next = list.findIndex((prompt, i) => i > foldedAt && !this.wasDelivered(sessionID, prompt.id) && norm(prompt.text) === norm(text))
       if (next >= 0) foldedAt = next
     }
     const at = Math.max(foldedAt, list.findLastIndex((prompt) => ids.has(prompt.id)))
@@ -5309,7 +5314,7 @@ export class SessionBridgeManager {
         // The chat woken to show what agy said on its own: shown as agy's turn, nothing is sent.
         if (wakeTail(options.prompt, s.answeredMessages) === "only") {
           const said = bridge.takeIdleOutput(s)
-          return { stream: said ? bridge.createImmediateTextStream(said, "background_report", "agy") : bridge.createEmptyStream("background_report") }
+          return { stream: said ? bridge.createImmediateTextStream(said, "background_report", "report") : bridge.createEmptyStream("background_report") }
         }
         // Results of tools agy called in a turn that has since ended (agy stopped while OpenCode ran
         // them): no turn waits for them, and a new one would send agy the message it already had.

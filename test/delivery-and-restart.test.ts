@@ -511,6 +511,13 @@ describe("delivery walk and persistence", () => {
       for (const [id, text] of [["msg_c1", "continue"], ["msg_c2", "continue"]]) bridge.rememberPrompt(SID, { id, text, attachments: false })
       bridge.settlePrompts(SID, new Set(["msg_checkpoint"]), ["continue"])
       expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_c2"])
+      // An earlier "continue" agy had isn't taken for the folded one.
+      ;(bridge as any).recordedPrompts.delete(SID)
+      const s = (bridge as any).sessions.get(SID)
+      bridge.noteDelivered(s, s.acpSessionId, ["msg_d1"], true)
+      for (const [id, text] of [["msg_d1", "continue"], ["msg_f1", "continue"], ["msg_q1", "later"]]) bridge.rememberPrompt(SID, { id, text, attachments: false })
+      bridge.settlePrompts(SID, new Set(["msg_checkpoint"]), ["continue"])
+      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_q1"])
       prompts.at(-1)!.resolve({ stopReason: "end_turn" })
       await next.done
     } finally {
@@ -537,6 +544,9 @@ describe("delivery walk and persistence", () => {
     // A message cut short by a notice, then a wake-up and its report: still a report (the notice ends A's turn).
     const notice = localNotice("cooldown")
     expect(findUnansweredForeignCheckpoint([checkpoint, user("A", "msg_a"), notice, user(WAKE_TEXT, "msg_w"), report, user("B", "msg_b")], "antigravity-acp")).toBe("cp_f")
+    // The plugin's marked report: a report even after a message a failed turn took (it goes again).
+    const marked = { role: "assistant", content: [{ type: "text", text: "build finished" }], providerOptions: { "antigravity-acp": { acp: true, wakeReport: true } } }
+    expect(skipNonReply([user("A", "msg_a"), user(WAKE_TEXT, "msg_w"), marked], 2)).toBe(0)
     // The delivery walk's rule agrees: a reply to a message that came with a wake-up is a real reply.
     expect(skipNonReply([user("U", "msg_u"), user(WAKE_TEXT, "msg_w"), report], 2)).toBeUndefined()
     expect(skipNonReply([reply("x"), user(WAKE_TEXT, "msg_w"), report], 2)).toBe(0)
