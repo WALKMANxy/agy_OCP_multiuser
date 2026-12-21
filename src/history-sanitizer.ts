@@ -691,6 +691,8 @@ export function hasUnseenNonAcpAssistantHistory(
   for (let i = nonSystem.length - 1; i >= 0; i--) {
     const msg = nonSystem[i] as any
     if (isLocalStatusMessage(msg)) continue
+    // agy's report on a wake-up: nothing was sent to agy for it, so it saw nothing new there.
+    if (msg.role === "assistant" && isWakeReport(nonSystem, i)) continue
     if (hasAcpMarker(nonSystem[i], providerId)) {
       lastAcpIdx = i
       break
@@ -714,6 +716,8 @@ export function promptSinceOwnReply(prompt: LanguageModelV3Prompt, providerId: s
   let last = -1
   for (let i = prompt.length - 1; i >= 0; i--) {
     if (isLocalStatusMessage(prompt[i])) continue
+    // agy's report on a wake-up isn't where it last saw the chat: nothing was sent for it.
+    if (prompt[i].role === "assistant" && isWakeReport(prompt, i)) continue
     if (hasAcpMarker(prompt[i], providerId)) {
       last = i
       break
@@ -822,13 +826,6 @@ export function isSlashCommand(text: string): boolean {
   return /^\/[A-Za-z][\w:.-]*(?:\s|$)/.test(text.trim())
 }
 
-/**
- * Whether the assistant message at `index` leaves open what agy still has to get, and where to
- * look on: a plugin notice, or what agy printed for a slash command or reported on background
- * work after a wake-up, which answer that message and not the ones waiting. Returns the index to
- * go on from (before the message it answered), or undefined for a real reply. The delivery walk
- * and the compaction record use this one rule.
- */
 function hasFilePart(message: any): boolean {
   return Array.isArray(message?.content) && message.content.some((part: any) => part?.type === "file")
 }
@@ -840,6 +837,13 @@ function isWakeReport(messages: readonly any[], index: number): boolean {
   return before >= 0 && messages[before]?.role === "user" && plainMessageText(messages[before]) === WAKE_TEXT
 }
 
+/**
+ * Whether the assistant message at `index` leaves open what agy still has to get, and where to
+ * look on: a plugin notice, or what agy printed for a slash command or reported on background
+ * work after a wake-up, which answer that message and not the ones waiting. Returns the index to
+ * go on from (before the message it answered), or undefined for a real reply. The delivery walk
+ * and the compaction record use this one rule.
+ */
 export function skipNonReply(messages: readonly any[], index: number): number | undefined {
   if (isLocalStatusMessage(messages[index])) return index - 1
   let before = index - 1

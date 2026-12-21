@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks, findUnansweredForeignCheckpoint, keptTailFromPrompts, titleFromRequest } from "../src/history-sanitizer.js"
+import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks, findUnansweredForeignCheckpoint, hasUnseenNonAcpAssistantHistory, keptTailFromPrompts, promptSinceOwnReply, titleFromRequest } from "../src/history-sanitizer.js"
 import { WAKE_TEXT } from "../src/background.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { SID, makeHost, reply, step, tick, user } from "./session-host-helpers.js"
@@ -523,6 +523,11 @@ describe("delivery walk and persistence", () => {
     expect(findUnansweredForeignCheckpoint([checkpoint, user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")], "antigravity-acp")).toBe("cp_f")
     // A real reply of agy's after it still answers it.
     expect(findUnansweredForeignCheckpoint([checkpoint, user("go", "msg_g"), report, user("next", "msg_n")], "antigravity-acp")).toBeUndefined()
+    // Nor does it hide another model's turn, or cut a catch-up short of the checkpoint.
+    const other = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
+    expect(hasUnseenNonAcpAssistantHistory([reply("hello"), user("q", "msg_q"), other, user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")] as any, "antigravity-acp")).toBe(true)
+    expect(promptSinceOwnReply([reply("hello"), checkpoint, user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")] as any, "antigravity-acp").map((m: any) => m.id ?? m.providerOptions?.antigravityAcp?.messageId ?? m.role))
+      .toEqual(["cp_f", "msg_w", "assistant", "msg_n"])
   })
 
   test("4b: a checkpoint too big for the handoff loses part of its summary, never its recent messages", () => {
