@@ -29,6 +29,7 @@ import {
   removeProfileFromRegistry,
   updateAcpDefaults,
   resolveEffectiveProfiles,
+  providerDisplayName,
   type AcpProfileConfig,
 } from "./profiles.js"
 import { AcpRpc, type AcpProfileInfo, type AcpUsageSummary } from "./rpc.js"
@@ -266,7 +267,7 @@ export default Plugin.define({
           editor.add({
             info: {
               id: rt.profile.id as any,
-              name: rt.profile.name,
+              name: providerDisplayName("Antigravity", rt.profile.name),
               activation: "enabled",
               package: PACKAGE_ID,
             } as any,
