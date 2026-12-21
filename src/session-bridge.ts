@@ -4696,8 +4696,14 @@ export class SessionBridgeManager {
     const list = this.recordedPrompts.get(sessionID)
     if (!list) return
     const norm = (value: string) => value.replace(/\r\n?/g, "\n").trim()
-    const kept = new Set(folded.map(norm))
-    const at = list.findLastIndex((prompt) => ids.has(prompt.id) || kept.has(norm(prompt.text)))
+    // Each folded entry matches one recorded prompt, in order from the oldest: a queued prompt
+    // with the same text as a folded one (a second "continue") is left.
+    let foldedAt = -1
+    for (const text of folded) {
+      const next = list.findIndex((prompt, i) => i > foldedAt && norm(prompt.text) === norm(text))
+      if (next >= 0) foldedAt = next
+    }
+    const at = Math.max(foldedAt, list.findLastIndex((prompt) => ids.has(prompt.id)))
     if (at >= 0) this.recordedPrompts.set(sessionID, list.slice(at + 1))
   }
 

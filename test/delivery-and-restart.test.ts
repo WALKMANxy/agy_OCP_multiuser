@@ -1,6 +1,6 @@
 import { Effect } from "effect"
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks, findUnansweredForeignCheckpoint, hasUnseenNonAcpAssistantHistory, keptTailFromPrompts, promptSinceOwnReply, titleFromRequest } from "../src/history-sanitizer.js"
+import { AGY_COMPACTION_METADATA_KEY, buildTextOnlyHandoffPromptBlocks, findUnansweredForeignCheckpoint, hasUnseenNonAcpAssistantHistory, keptTailFromPrompts, promptSinceOwnReply, skipNonReply, titleFromRequest } from "../src/history-sanitizer.js"
 import { WAKE_TEXT } from "../src/background.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { SID, makeHost, reply, step, tick, user } from "./session-host-helpers.js"
@@ -507,6 +507,10 @@ describe("delivery walk and persistence", () => {
       for (const [id, text] of [["msg_a", "fix it"], ["msg_q", "queued"]]) bridge.rememberPrompt(SID, { id, text, attachments: false })
       bridge.settlePrompts(SID, new Set(["msg_checkpoint"]), ["fix it"])
       expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_q"])
+      // A queued prompt with the same text as the folded one stays.
+      for (const [id, text] of [["msg_c1", "continue"], ["msg_c2", "continue"]]) bridge.rememberPrompt(SID, { id, text, attachments: false })
+      bridge.settlePrompts(SID, new Set(["msg_checkpoint"]), ["continue"])
+      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_c2"])
       prompts.at(-1)!.resolve({ stopReason: "end_turn" })
       await next.done
     } finally {
@@ -530,6 +534,12 @@ describe("delivery walk and persistence", () => {
     // agy's reply to a message that came with a wake-up is a real reply: it answered the other model's turn's handoff.
     const otherTurn = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
     expect(hasUnseenNonAcpAssistantHistory([reply("hello"), user("q", "msg_q"), otherTurn, user("back", "msg_b"), user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")] as any, "antigravity-acp")).toBe(false)
+    // A message cut short by a notice, then a wake-up and its report: still a report (the notice ends A's turn).
+    const notice = localNotice("cooldown")
+    expect(findUnansweredForeignCheckpoint([checkpoint, user("A", "msg_a"), notice, user(WAKE_TEXT, "msg_w"), report, user("B", "msg_b")], "antigravity-acp")).toBe("cp_f")
+    // The delivery walk's rule agrees: a reply to a message that came with a wake-up is a real reply.
+    expect(skipNonReply([user("U", "msg_u"), user(WAKE_TEXT, "msg_w"), report], 2)).toBeUndefined()
+    expect(skipNonReply([reply("x"), user(WAKE_TEXT, "msg_w"), report], 2)).toBe(0)
     // Nor does it hide another model's turn, or cut a catch-up short of the checkpoint.
     const other = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
     expect(hasUnseenNonAcpAssistantHistory([reply("hello"), user("q", "msg_q"), other, user(WAKE_TEXT, "msg_w"), report, user("next", "msg_n")] as any, "antigravity-acp")).toBe(true)

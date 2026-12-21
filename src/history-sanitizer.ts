@@ -839,7 +839,11 @@ function isWakeReport(messages: readonly any[], index: number): boolean {
   let wake = false
   for (let i = index - 1; i >= 0; i--) {
     const msg = messages[i]
-    if (msg?.role === "assistant" && isLocalStatusMessage(msg)) continue
+    // Notices right before the report are skipped; one before the wake-up ends its turn (as wakeTail).
+    if (msg?.role === "assistant" && isLocalStatusMessage(msg)) {
+      if (wake) break
+      continue
+    }
     if (msg?.role !== "user" || isCheckpointMessage(msg)) break
     if (plainMessageText(msg) !== WAKE_TEXT) return false
     wake = true
@@ -861,7 +865,9 @@ export function skipNonReply(messages: readonly any[], index: number): number | 
   if (before >= 0 && messages[before]?.role === "user") {
     const text = plainMessageText(messages[before])
     // /btw and /bg look like slash commands but the plugin answers them: never agy's output.
-    if ((isSlashCommand(text) && !isLocalCommand(text)) || text === WAKE_TEXT) return before - 1
+    if (isSlashCommand(text) && !isLocalCommand(text)) return before - 1
+    // A report on a wake-up alone (not a reply to a message that came with it).
+    if (text === WAKE_TEXT && isWakeReport(messages, index)) return before - 1
   }
   return undefined
 }
