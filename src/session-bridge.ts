@@ -78,7 +78,6 @@ import {
   skipNonReply,
   checkpointRecent,
   keptTailFromPrompts,
-  recentEntries,
   type RecordedPrompt,
   messageIdOf,
   AGY_COMPACTION_METADATA_KEY,
@@ -4693,22 +4692,16 @@ export class SessionBridgeManager {
 
   /**
    * After a handoff or catch-up carried a request: drops the chat's recorded prompts up to the last
-   * one the request has, as a message (`ids`) or folded into its checkpoint (`folded`, the kept
-   * user entries' text). Those recorded later (queued) stay. Safe either way: a restore still
-   * needs the prompts agy wasn't given to be exactly the kept entries, and `pending` to be covered.
+   * one the request has as a message (`ids`), or sent before its latest checkpoint (`checkpointId`:
+   * OpenCode's message IDs sort by creation, and a prompt from before the compaction is summarised
+   * or folded into it). Those recorded later (queued) stay. Safe either way: a restore still needs
+   * the prompts agy wasn't given to be exactly the kept entries, and `pending` to be covered.
    */
-  settlePrompts(sessionID: string, ids: ReadonlySet<string>, folded: readonly string[]): void {
+  settlePrompts(sessionID: string, ids: ReadonlySet<string>, checkpointId: string | undefined): void {
     const list = this.recordedPrompts.get(sessionID)
     if (!list) return
-    const norm = (value: string) => value.replace(/\r\n?/g, "\n").trim()
-    // Each folded entry matches one recorded prompt agy wasn't given (folded ones never were), in
-    // order from the oldest: neither an earlier "continue" agy had nor a queued twin is taken for it.
-    let foldedAt = -1
-    for (const text of folded) {
-      const next = list.findIndex((prompt, i) => i > foldedAt && !this.wasDelivered(sessionID, prompt.id) && norm(prompt.text) === norm(text))
-      if (next >= 0) foldedAt = next
-    }
-    const at = Math.max(foldedAt, list.findLastIndex((prompt) => ids.has(prompt.id)))
+    const before = (id: string) => checkpointId !== undefined && id.length === checkpointId.length && id <= checkpointId
+    const at = list.findLastIndex((prompt) => ids.has(prompt.id) || before(prompt.id))
     if (at >= 0) this.recordedPrompts.set(sessionID, list.slice(at + 1))
   }
 
@@ -5706,11 +5699,10 @@ export class SessionBridgeManager {
         // answered too: the new agy session has them now). Recorded as sent to this agy session
         // once the prompt goes out, and forgotten if agy refuses it.
         const latestId = latestUserMessageId(options)
-        /** The user entries the request's latest checkpoint folded in (its kept recent messages). */
-        const foldedTexts = () => {
+        /** The request's latest checkpoint's message ID, when it has one. */
+        const checkpointIdOf = () => {
           const checkpoint = options.prompt.findLast(isCheckpointMessage)
-          const recent = checkpoint ? checkpointRecent(checkpoint) : undefined
-          return recent ? recentEntries(recent).filter((entry) => entry.role === "user").map((entry) => entry.text) : []
+          return checkpoint ? messageIdOf(checkpoint) : undefined
         }
         const sentIds = promptBlocks === thinBlocks
           ? [...missed.flatMap((m) => messageIdOf(m) ?? []), ...(latestId ? [latestId] : [])]
@@ -5744,7 +5736,7 @@ export class SessionBridgeManager {
               // A handoff gave the new agy session the whole chat as text, and a catch-up what it
               // missed, prompts folded into a checkpoint too (they are no messages, so not among
               // sentIds): none of the prompts recorded up to this turn's is still to be given.
-              if (ok && (needsHandoff || freshHandoff || catchUp)) bridge.settlePrompts(sessionID, new Set(userMessageIds(options)), foldedTexts())
+              if (ok && (needsHandoff || freshHandoff || catchUp)) bridge.settlePrompts(sessionID, new Set(userMessageIds(options)), checkpointIdOf())
             },
           })
           if (written !== false) added = bridge.noteDelivered(s, acpSessionId, sentIds, written === true)

@@ -503,21 +503,14 @@ describe("delivery walk and persistence", () => {
       expect(bridge.wasDelivered(SID, "msg_u2")).toBe(true)
       // Prompts recorded up to this turn's (folded ones too, which are no messages) are settled; a later one stays.
       expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_later"])
-      // A turn whose latest message is a checkpoint: settled through the last one it folded in; a queued one stays.
-      for (const [id, text] of [["msg_a", "fix it"], ["msg_q", "queued"]]) bridge.rememberPrompt(SID, { id, text, attachments: false })
-      bridge.settlePrompts(SID, new Set(["msg_checkpoint"]), ["fix it"])
-      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_q"])
-      // A queued prompt with the same text as the folded one stays.
-      for (const [id, text] of [["msg_c1", "continue"], ["msg_c2", "continue"]]) bridge.rememberPrompt(SID, { id, text, attachments: false })
-      bridge.settlePrompts(SID, new Set(["msg_checkpoint"]), ["continue"])
-      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_c2"])
-      // An earlier "continue" agy had isn't taken for the folded one.
+      // A turn whose latest message is a checkpoint: settled through the prompts sent before it (OpenCode's
+      // IDs sort by creation), whatever their text; one queued since, a "continue" twin too, stays.
       ;(bridge as any).recordedPrompts.delete(SID)
-      const s = (bridge as any).sessions.get(SID)
-      bridge.noteDelivered(s, s.acpSessionId, ["msg_d1"], true)
-      for (const [id, text] of [["msg_d1", "continue"], ["msg_f1", "continue"], ["msg_q1", "later"]]) bridge.rememberPrompt(SID, { id, text, attachments: false })
-      bridge.settlePrompts(SID, new Set(["msg_checkpoint"]), ["continue"])
-      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_q1"])
+      for (const [id, text] of [["msg_2990a0000001", "continue"], ["msg_2990b0000001", "continue"], ["msg_2990d0000001", "continue"]]) {
+        bridge.rememberPrompt(SID, { id, text, attachments: false })
+      }
+      bridge.settlePrompts(SID, new Set(["msg_2990c0000001"]), "msg_2990c0000001")
+      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_2990d0000001"])
       prompts.at(-1)!.resolve({ stopReason: "end_turn" })
       await next.done
     } finally {
