@@ -961,14 +961,27 @@ export function keptTailFromPrompts(
   // Every prompt agy wasn't given (one another model answered, too: a handoff then, never a message
   // lost), other than the plugin's own and those already after the checkpoint (not folded, then).
   const unseen = prompts.filter((prompt) => !delivered(prompt.id) && !present.has(prompt.id) && !isPluginUserText(prompt.text))
-  if (!trailing.length || unseen.length < trailing.length) return undefined
-  // The oldest of them must be exactly the folded entries. Any recorded after those came after the
-  // compaction and aren't in this request yet (queued): they aren't put back.
-  const folded = unseen.slice(0, trailing.length)
+  // Exactly the folded entries, as many and in order: one more (a second "continue" behind a
+  // notice, or one queued) can't be told apart, so a handoff.
+  if (!trailing.length || unseen.length !== trailing.length) return undefined
+  const folded = unseen
   if (folded.some((prompt, i) => prompt.attachments || !keptAs(prompt.text, trailing[i].text))) return undefined
   const ids = new Set(folded.map((prompt) => prompt.id))
   if (!pending.every((id) => ids.has(id) || delivered(id))) return undefined
   return folded.map((prompt) => ({ id: prompt.id, role: "user", content: [{ type: "text", text: prompt.text }] }))
+}
+
+/**
+ * A checkpoint line cut to `room` characters (plus the marker). OpenCode's trailing recent context
+ * is the newest part, the request still to be answered at its end: it is kept, from its end when it
+ * alone is too long, and the summary before it is cut instead.
+ */
+function clipCheckpointLine(line: string, room: number): string {
+  const at = /<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(line) ? line.lastIndexOf("<recent-context>") : -1
+  if (at < 0) return `${line.slice(0, room)}${HANDOFF_TRUNCATION_MARKER}`
+  const recent = line.slice(at)
+  if (recent.length >= room) return `${HANDOFF_TRUNCATION_MARKER}${line.slice(line.length - room)}`
+  return `${line.slice(0, room - recent.length)}${HANDOFF_TRUNCATION_MARKER}${recent}`
 }
 
 /**
@@ -1446,9 +1459,7 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (pinned !== undefined) {
     const othersTotal = lines.reduce((sum, l) => sum + l.length + 2, 0)
     const cap = Math.max(Math.floor(budget * 0.6), budget - othersTotal)
-    if (pinned.length + 2 > cap) {
-      pinned = `${pinned.slice(0, Math.max(0, cap - HANDOFF_TRUNCATION_MARKER.length - 2))}${HANDOFF_TRUNCATION_MARKER}`
-    }
+    if (pinned.length + 2 > cap) pinned = clipCheckpointLine(pinned, Math.max(0, cap - HANDOFF_TRUNCATION_MARKER.length - 2))
     budget = Math.max(0, budget - pinned.length - 2)
   }
   let total = lines.reduce((sum, l) => sum + l.length + 2, 0)

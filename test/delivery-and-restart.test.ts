@@ -451,11 +451,11 @@ describe("delivery walk and persistence", () => {
       const first = await step(bridge, [user("remove the phrase", "msg_old")])
       prompts[0].resolve({ stopReason: "end_turn" })
       await first.done
-      for (const [id, text] of [["msg_old", "remove the phrase"], ["msg_new", "now rename the file"], ["msg_b", "and the folder"], ["msg_q", "queued"]]) {
+      for (const [id, text] of [["msg_old", "remove the phrase"], ["msg_new", "now rename the file"], ["msg_b", "and the folder"]]) {
         bridge.rememberPrompt(SID, { id, text, attachments: false })
       }
       await bridge.rememberOwnedSummary(SID, summaryText, "acp-host", [], [user("remove the phrase", "msg_old")])
-      // msg_new hit a cooldown; msg_b came after it; msg_q is queued, not in this request yet.
+      // msg_new hit a cooldown; msg_b came after it.
       const messages: any[] = [checkpointMsg, localNotice("cooldown"), user("and the folder", "msg_b")]
       await bridge.restoreOwnedCheckpoint(SID, messages)
       expect(ids(messages)).toEqual(["cp_5b", "msg_new", "notice", "msg_b"])
@@ -482,8 +482,20 @@ describe("delivery walk and persistence", () => {
     // never B alone (the missed one would be lost).
     const ran = (id: string) => id === "c1"
     expect(keptTailFromPrompts("[User]: fix A\n[User]: /context\n[Assistant]: context 10%\n[User]: B", [p("u1", "fix A"), p("c1", "/context"), p("u2", "B")], [], ran)).toBeUndefined()
+    // Two folded messages with the same text behind a notice: which one is the entry can't be told, so a handoff.
+    expect(keptTailFromPrompts("[Assistant]: ok\n[User]: continue\n[Assistant]: cooldown\n[User]: continue", [p("u1", "continue"), p("u2", "continue")], [], none)).toBeUndefined()
     // A message already after the checkpoint isn't a folded one (after a restart, one recorded with the same text).
     expect(keptTailFromPrompts("[Assistant]: ok\n[User]: continue", [p("u2", "continue")], [], none, new Set(["u2"]))).toBeUndefined()
+  })
+
+  test("4b: a checkpoint too big for the handoff loses part of its summary, never its recent messages", () => {
+    const checkpoint = { role: "user", content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${"old detail. ".repeat(3_000)}\n</summary>\n<recent-context>\n[Assistant]: done\n[User]: now rename the file\n</recent-context>\n</conversation-checkpoint>` }], providerOptions: { antigravityAcp: { messageId: "cp" } } }
+    const blocks = buildTextOnlyHandoffPromptBlocks([checkpoint, user("newest", "msg_new")] as any, { maxChars: 4_000 })
+    const text = blocks.map((b: any) => b.text ?? "").join("")
+    expect(text).toContain("[User]: now rename the file")
+    expect(text).toContain("<summary>")
+    expect(text).toContain("[truncated]")
+    expect(text.length).toBeLessThan(4_400)
   })
 
   test("title: the wrapper is the outer tag, even when the first message quotes the other one", () => {
