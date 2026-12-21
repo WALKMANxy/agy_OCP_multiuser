@@ -4685,6 +4685,13 @@ export class SessionBridgeManager {
     while (this.recordedPrompts.size > MAX_SUMMARY_TAILS) this.recordedPrompts.delete(this.recordedPrompts.keys().next().value!)
   }
 
+  /** Drops a chat's recorded prompts up to and including `id` (a handoff carried them all). */
+  settlePromptsThrough(sessionID: string, id: string): void {
+    const list = this.recordedPrompts.get(sessionID)
+    const at = list?.findIndex((prompt) => prompt.id === id) ?? -1
+    if (list && at >= 0) this.recordedPrompts.set(sessionID, list.slice(at + 1))
+  }
+
   /**
    * For the compaction hook: whether agy session `owner` was given a message, with the record
    * persisted before a restart read in (the chat may not be open in this process yet).
@@ -5703,6 +5710,10 @@ export class SessionBridgeManager {
               written = ok
               if (ok) bridge.confirmDelivered(s, added)
               else bridge.forgetDelivered(s, acpSessionId, added)
+              // A handoff gave the new agy session the whole chat as text, prompts folded into a
+              // checkpoint too (they are no messages, so not among sentIds): none of the prompts
+              // recorded up to this turn's is still to be given.
+              if (ok && (needsHandoff || freshHandoff) && latestId) bridge.settlePromptsThrough(sessionID, latestId)
             },
           })
           if (written !== false) added = bridge.noteDelivered(s, acpSessionId, sentIds, written === true)

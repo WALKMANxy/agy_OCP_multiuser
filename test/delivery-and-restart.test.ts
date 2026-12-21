@@ -494,12 +494,15 @@ describe("delivery walk and persistence", () => {
       const first = await step(bridge, [user("hi", "msg_u1")])
       prompts[0].resolve({ stopReason: "end_turn" })
       await first.done
+      for (const id of ["msg_folded", "msg_x", "msg_u2", "msg_later"]) bridge.rememberPrompt(SID, { id, text: id, attachments: false })
       const other = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
       const next = await step(bridge, [user("hi", "msg_u1"), reply("hello"), user("for the other model", "msg_x"), other, user("back to agy", "msg_u2")])
       await tick(5)
       expect(prompts.at(-1)!.text).toContain("for the other model")
       expect(bridge.wasDelivered(SID, "msg_x")).toBe(true)
       expect(bridge.wasDelivered(SID, "msg_u2")).toBe(true)
+      // Prompts recorded up to this turn's (folded ones too, which are no messages) are settled; a later one stays.
+      expect((bridge as any).recordedPrompts.get(SID)?.map((p: any) => p.id)).toEqual(["msg_later"])
       prompts.at(-1)!.resolve({ stopReason: "end_turn" })
       await next.done
     } finally {
