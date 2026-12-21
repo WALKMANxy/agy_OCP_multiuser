@@ -533,6 +533,28 @@ describe("delivery walk and persistence", () => {
       .toEqual(["cp_f", "msg_w", "assistant", "msg_n"])
   })
 
+  test("4e: a wake-up with the user's message drops only the new wake-up: an earlier report still doesn't hide another model's turn", async () => {
+    const { bridge, prompts } = makeHost()
+    try {
+      const first = await step(bridge, [user("hi", "msg_u1")])
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await first.done
+      const other = { role: "assistant", content: [{ type: "text", text: "from another model" }] }
+      const next = await step(bridge, [
+        user("hi", "msg_u1"), reply("hello"), user("for the other model", "msg_x"), other,
+        user(WAKE_TEXT, "msg_w1"), reply("build finished"), user(WAKE_TEXT, "msg_w2"), user("back to agy", "msg_u2"),
+      ])
+      await tick(5)
+      // A handoff: the other model's turn goes to agy as history.
+      expect(prompts.at(-1)!.text).toContain("from another model")
+      expect(prompts.at(-1)!.text).not.toContain(WAKE_TEXT)
+      prompts.at(-1)!.resolve({ stopReason: "end_turn" })
+      await next.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("4b: a checkpoint too big for the handoff loses part of its summary, never its recent messages", () => {
     const checkpoint = { role: "user", content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>\n${"old detail. ".repeat(3_000)}\n</summary>\n<recent-context>\n[Assistant]: done\n[User]: now rename the file\n</recent-context>\n</conversation-checkpoint>` }], providerOptions: { antigravityAcp: { messageId: "cp" } } }
     const blocks = buildTextOnlyHandoffPromptBlocks([checkpoint, user("newest", "msg_new")] as any, { maxChars: 4_000 })

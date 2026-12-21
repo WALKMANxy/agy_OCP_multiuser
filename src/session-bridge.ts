@@ -5220,7 +5220,12 @@ export class SessionBridgeManager {
 
         // A wake-up that came with the user's own message: that message is the turn (agy's report
         // opens its reply); the wake-up text is never agy's input.
-        if (wakeTail(options.prompt, s.answeredMessages) === "mixed") options = { ...options, prompt: options.prompt.filter((m) => !isWakeMessage(m)) }
+        // Only the wake-ups after the last reply: earlier ones mark agy's reports in the history as
+        // reports (isWakeReport), not replies.
+        if (wakeTail(options.prompt, s.answeredMessages) === "mixed") {
+          const boundary = options.prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m))
+          options = { ...options, prompt: options.prompt.filter((m, i) => i <= boundary || !isWakeMessage(m)) }
+        }
 
         // /btw and /bg are answered by the plugin and never reach agy's conversation.
         const local = bridge.takeLocalCommands(s, options)
