@@ -821,6 +821,13 @@ describe("SessionBridgeManager lifecycle & cached discovery", () => {
     expect(b3.getModels().map((m) => m.id)).toEqual(["gemini-4-carbon"])
     expect(warmDiscoverCalls).toBe(0)
 
+    // A forced refresh asks although the list is fresh; an answer without models keeps the list.
+    expect(await b3.refreshModels({ force: true })).toMatchObject({ refreshed: true, changed: false })
+    expect(warmDiscoverCalls).toBe(1)
+    liveModels.length = 0
+    expect(await b3.refreshModels({ force: true })).toMatchObject({ refreshed: false, changed: false })
+    expect(b3.getModels().map((m) => m.id)).toEqual(["gemini-4-carbon"])
+
     await Promise.all([b1.disposeAll(), b2.disposeAll(), b3.disposeAll()])
   })
 })

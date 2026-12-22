@@ -115,6 +115,8 @@ function fmtBucketWindow(window: string, fallback: string): string {
   return fallback
 }
 
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
 function fmtResetLabel(resetTime: string | null, nowMs: number): string {
   if (!resetTime) return ""
   const target = Date.parse(resetTime)
@@ -125,11 +127,11 @@ function fmtResetLabel(resetTime: string | null, nowMs: number): string {
     d.getFullYear() === new Date(nowMs).getFullYear() &&
     d.getMonth() === new Date(nowMs).getMonth() &&
     d.getDate() === new Date(nowMs).getDate()
-  const clock = sameDay
-    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    : d.toLocaleDateString([], { month: "short", day: "numeric" }) +
-      " " +
-      d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+  // Built by hand: OpenCode's GUI sandbox answers the locale methods (toLocaleTimeString...)
+  // with ISO strings.
+  const pad = (n: number) => String(n).padStart(2, "0")
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const clock = sameDay ? time : `${MONTHS[d.getMonth()]} ${d.getDate()} ${time}`
 
   if (diffMs <= 0) return `resets ${clock}`
   const totalMins = Math.max(1, Math.round(diffMs / 60_000))
@@ -188,6 +190,19 @@ function usedBarTone(usedPercent: number): "ok" | "warn" | "low" {
   if (usedPercent >= 90) return "low"
   if (usedPercent >= 75) return "warn"
   return "ok"
+}
+
+interface RefreshedModels {
+  readonly profileId: string
+  readonly name: string
+  /** False when there was no model list: the kept one stays. */
+  readonly updated: boolean
+  readonly modelCount: number
+}
+
+/** One line per profile: its model count, or that it gave no list (the kept one stays). */
+function fmtModelsToastBody(profiles: readonly RefreshedModels[]): string {
+  return profiles.map((p) => (p.updated ? `${p.name}: ${p.modelCount} models` : `${p.name}: no answer, list unchanged`)).join("\n") || "No Antigravity profiles configured."
 }
 
 function fmtUsageToastBody(summary: AcpUsageSummary, nowMs: number): string {
@@ -867,6 +882,7 @@ interface AcpRpcClient {
     input: { readonly sessionID?: string; readonly profileId?: string },
     options?: RpcCallOptions,
   ): Promise<AcpSessionState>
+  refreshModels(input: Record<string, never>, options?: RpcCallOptions): Promise<{ readonly profiles: readonly RefreshedModels[] }>
   reloadModels(
     input: { readonly profileId?: string },
     options?: RpcCallOptions,
@@ -2459,19 +2475,27 @@ export default Plugin.define({
       Command,
       (): Command => ({
         id: "reload",
-        title: "Antigravity ACP: Reload Models",
+        title: "Antigravity ACP: Refresh Models",
         section: "model",
-        slash: { name: "agy-reload" },
+        slash: { name: "agy-refresh-models" },
         run: async () => {
           const target = currentSessionTarget()
           const pid = activeProfileIdFromComposer()
-          const res = await getRpc().reloadModels({ profileId: pid }, buildOpts(target?.directory))
-          if (target) void fetchState(target.sessionID, pid, target.directory, true)
-          ctx.toast.show({
-            title: "Antigravity models refreshed",
-            description: `${res.modelCount} models available`,
-            variant: "success",
-          })
+          const loadingToast = ctx.toast.show({ title: "Refreshing Antigravity models...", variant: "loading", persistent: true })
+          try {
+            const { profiles } = await getRpc().refreshModels({}, buildOpts(target?.directory))
+            if (target) void fetchState(target.sessionID, pid, target.directory, true)
+            ctx.toast.show({
+              title: profiles.some((p) => !p.updated) ? "Some Antigravity models weren't refreshed" : "Antigravity models refreshed",
+              description: fmtModelsToastBody(profiles),
+              variant: "default",
+              duration: 10_000,
+            })
+          } catch (err) {
+            ctx.toast.show({ title: "Couldn't refresh the models", description: fmtErr(err), variant: "error" })
+          } finally {
+            loadingToast.dismiss()
+          }
         },
       }),
     )

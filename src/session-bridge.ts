@@ -1309,7 +1309,12 @@ export class SessionBridgeManager {
 
   async refreshModels(options?: {
     readonly force?: boolean
-  }): Promise<{ readonly models: readonly AcpDiscoveredModel[]; readonly changed: boolean }> {
+  }): Promise<{
+    readonly models: readonly AcpDiscoveredModel[]
+    readonly changed: boolean
+    /** False when agy listed no models: the kept list stays. */
+    readonly refreshed: boolean
+  }> {
     const slot = getSharedCatalogSlot(this.profileId)
     if (
       !options?.force &&
@@ -1319,7 +1324,7 @@ export class SessionBridgeManager {
     ) {
       const changed = catalogSignature(this.catalog) !== catalogSignature(slot.catalog)
       this.catalog = slot.catalog
-      return { models: this.catalog, changed }
+      return { models: this.catalog, changed, refreshed: true }
     }
 
     if (!slot.discoveryPromise) {
@@ -1340,13 +1345,13 @@ export class SessionBridgeManager {
 
     const normalized = await slot.discoveryPromise
     if (normalized.length === 0) {
-      return { models: this.catalog, changed: false }
+      return { models: this.catalog, changed: false, refreshed: false }
     }
 
     const prevSig = catalogSignature(this.catalog)
     this.catalog = normalized
     const changed = prevSig !== catalogSignature(normalized)
-    return { models: normalized, changed }
+    return { models: normalized, changed, refreshed: true }
   }
 
   async refreshModelsInBackground(): Promise<boolean> {

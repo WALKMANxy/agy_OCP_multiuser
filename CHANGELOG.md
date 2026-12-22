@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `/agy-refresh-models`, and Refresh models in Manage: asks for every profile's model list now and shows the result per profile. It replaces `/agy-reload`, which asked only for the current profile. A profile that gives no answer keeps its list.
+
+### Fixed
+- Checking the quota of a signed-out profile says so right away, instead of waiting on agy's sign-in prompt.
+- Quota reset times could show as ISO timestamps in UTC.
+- The popover's Models button said the models were refreshed when agy had listed none.
+
 ## 0.4.2 (2026-12-21)
 
 ### Added

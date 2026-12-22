@@ -299,6 +299,31 @@ export const AcpRpc = Rpc.define({
       },
       output: stateSchema,
     },
+    /** Asks every profile's agy for its models now; `updated` is false when it gave no list. */
+    refreshModels: {
+      input: { type: "object", properties: {}, additionalProperties: false },
+      output: {
+        type: "object",
+        properties: {
+          profiles: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                profileId: { type: "string" },
+                name: { type: "string" },
+                updated: { type: "boolean" },
+                modelCount: { type: "number" },
+              },
+              required: ["profileId", "name", "updated", "modelCount"],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ["profiles"],
+        additionalProperties: false,
+      },
+    },
     reloadModels: {
       input: {
         type: "object",

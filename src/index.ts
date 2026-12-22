@@ -604,12 +604,23 @@ export default Plugin.define({
           const { profileId } = (input ?? {}) as { profileId?: string }
           return Effect.gen(function* () {
             const rt = resolveRuntime(profileId)
-            const { models } = yield* Effect.promise(() => rt.bridge.refreshModels({ force: true }))
+            const { models, refreshed } = yield* Effect.promise(() => rt.bridge.refreshModels({ force: true }))
+            if (!refreshed) return yield* Effect.die(new Error("agy gave no models; the list is unchanged."))
             rt.generation = nextGeneration()
             yield* ctx.provider.reload()
             return { modelCount: models.length }
           }).pipe(Effect.orDie)
         },
+        refreshModels: () =>
+          Effect.gen(function* () {
+            const results = yield* Effect.promise(() => Promise.all([...runtimes.values()].map(async (rt) => {
+              const { refreshed, changed } = await rt.bridge.refreshModels({ force: true }).catch(() => ({ refreshed: false, changed: false }))
+              if (changed) rt.generation = nextGeneration()
+              return { changed, info: { profileId: rt.profile.id, name: rt.profile.name, updated: refreshed, modelCount: rt.bridge.getModels().length } }
+            })))
+            if (results.some((result) => result.changed)) yield* ctx.provider.reload()
+            return { profiles: results.map((result) => result.info) }
+          }).pipe(Effect.orDie),
         getUsage: (input) => {
           const { force, profileId } = (input ?? {}) as { force?: boolean; profileId?: string }
           return Effect.promise(() => resolveRuntime(profileId).getUsage(Boolean(force)))

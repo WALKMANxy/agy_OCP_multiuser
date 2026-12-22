@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process"
+import { execFile, spawn } from "node:child_process"
 import { buildAgySpawnEnv, resolveAgyBinary } from "./acp-client.js"
 import { buildRunnerSpawnSpec, type AcpRunnerConfig } from "./profiles.js"
 import { redactSecrets } from "./redact.js"
@@ -78,6 +78,25 @@ export function parseAgyUsageOutput(stdout: string, fetchedAt = Date.now()): Acp
 
 export type UsageRunner = (cwd: string) => Promise<{ stdout: string; stderr: string; code: number | null }>
 
+const SIGN_IN_PROMPT = /Authentication required|Waiting for authentication/i
+
+/** What the quota shows for a signed-out profile. */
+export function signInMessage(runnerConfig?: AcpRunnerConfig): string {
+  const where = runnerConfig?.type === "wsl" ? ` in WSL (${runnerConfig.distro})` : ""
+  return `Not signed in to Antigravity. Run \`agy acp --login\`${where} to sign in, then refresh.`
+}
+
+/** agy on Windows runs under a launcher: end the whole tree, or the real agy keeps waiting. */
+function stopUsageChild(child: ReturnType<typeof spawn>): void {
+  if (process.platform === "win32" && child.pid) {
+    execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {})
+    return
+  }
+  try {
+    child.kill()
+  } catch {}
+}
+
 function makeDefaultUsageRunner(runnerConfig?: AcpRunnerConfig): UsageRunner {
   return (cwd: string): Promise<{ stdout: string; stderr: string; code: number | null }> =>
     new Promise((resolve, reject) => {
@@ -109,9 +128,7 @@ function makeDefaultUsageRunner(runnerConfig?: AcpRunnerConfig): UsageRunner {
       const timer = setTimeout(() => {
         if (settled) return
         settled = true
-        try {
-          child.kill()
-        } catch {}
+        stopUsageChild(child)
         reject(new Error(`agy /usage timed out after ${USAGE_TIMEOUT_MS / 1000}s`))
       }, USAGE_TIMEOUT_MS)
 
@@ -120,6 +137,14 @@ function makeDefaultUsageRunner(runnerConfig?: AcpRunnerConfig): UsageRunner {
       })
       child.stderr?.on("data", (chunk: Buffer) => {
         stderr.push(chunk)
+        // Signed out, agy prints a sign-in link and waits for a code instead of failing: stop it
+        // and say so now, rather than after the timeout.
+        const bytes = Buffer.concat(stderr)
+        if (settled || !SIGN_IN_PROMPT.test(spec.isRemote ? decodeWslOutput(bytes) : bytes.toString("utf8"))) return
+        settled = true
+        clearTimeout(timer)
+        stopUsageChild(child)
+        reject(new Error(signInMessage(runnerConfig)))
       })
       child.on("error", (err) => {
         if (settled) return

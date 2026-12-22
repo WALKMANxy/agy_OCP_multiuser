@@ -186,8 +186,11 @@ function fmtResetLabel(resetTime: string | null, nowMs: number): string {
   const d = new Date(target)
   const n = new Date(nowMs)
   const sameDay = d.getFullYear() === n.getFullYear() && d.getMonth() === n.getMonth() && d.getDate() === n.getDate()
-  const time = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-  const clock = sameDay ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`
+  // Built by hand: OpenCode's GUI sandbox can answer the locale methods with ISO strings.
+  const pad = (n: number) => String(n).padStart(2, "0")
+  const time = `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  const months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+  const clock = sameDay ? time : `${months[d.getMonth()]} ${d.getDate()} ${time}`
   if (diffMs <= 0) return `resets ${clock}`
   const totalMins = Math.max(1, Math.round(diffMs / 60_000))
   const days = Math.floor(totalMins / (60 * 24))
@@ -215,6 +218,19 @@ function quotaGroupForModel(groups: AcpQuotaGroup[], modelID: string | undefined
 
 /** Bar color by percent used, like the pill's circle: yellow from 75%, red from 90%. */
 const barTone = (used: number): "success" | "warning" | "danger" => (used >= 90 ? "danger" : used >= 75 ? "warning" : "success")
+
+interface RefreshedModels {
+  readonly profileId: string
+  readonly name: string
+  /** False when there was no model list: the kept one stays. */
+  readonly updated: boolean
+  readonly modelCount: number
+}
+
+/** One line per profile: its model count, or that it gave no list (the kept one stays). */
+function fmtModelsToastBody(profiles: readonly RefreshedModels[]): string {
+  return profiles.map((p) => (p.updated ? `${p.name}: ${p.modelCount} models` : `${p.name}: no answer, list unchanged`)).join("\n") || "No Antigravity profiles configured."
+}
 
 function fmtUsageToastBody(summary: AcpUsageSummary, nowMs: number): string {
   if (summary.error) return summary.error
@@ -667,6 +683,27 @@ export default plugin.defineWindow((ctx) => {
       else Toast.Error("Failed to reload Antigravity models", fmtErr(err))
     } finally {
       if (fromPopover) pop.reloading = false
+      bump()
+    }
+  }
+
+  let refreshingModels = false
+  /** Asks every profile for its models now, whatever the age of the kept lists. */
+  async function refreshModels() {
+    if (refreshingModels) return
+    refreshingModels = true
+    bump()
+    const loading = Toast.Show({ title: "Refreshing Antigravity models...", variant: "loading", persistent: true })
+    try {
+      const { profiles: done } = await rpc<{ profiles: RefreshedModels[] }>("refreshModels", {}, currentDirectory())
+      void refreshProfiles(currentDirectory())
+      const failed = done.some((p) => !p.updated)
+      Toast.Show({ title: failed ? "Some Antigravity models weren't refreshed" : "Antigravity models refreshed", description: fmtModelsToastBody(done), variant: "default", duration: 10 })
+    } catch (err) {
+      Toast.Show({ title: "Couldn't refresh the models", description: fmtErr(err), variant: "error" })
+    } finally {
+      loading.Dismiss()
+      refreshingModels = false
       bump()
     }
   }
@@ -1312,6 +1349,7 @@ export default plugin.defineWindow((ctx) => {
         // Settings, under a hairline.
         ui.col({ gap: 10 }, [ui.divider(), ...settings]),
         ui.row({ gap: 8, justify: "end", mt: 4 }, [
+          ui.button({ text: "Refresh models", icon: "refresh", size: "small", variant: "neutral", loading: refreshingModels, onPress: () => void refreshModels() }),
           ui.button({
             text: "+ Add profile",
             size: "small",
@@ -1569,10 +1607,12 @@ export default plugin.defineWindow((ctx) => {
 
   ctx.AddCommand({
     id: "reload",
-    title: "Antigravity ACP: Reload Models",
+    title: "Antigravity ACP: Refresh Models",
+    description: "Ask agy for every profile's model list now",
+    keywords: "antigravity agy models refresh reload list update new",
     section: "model",
-    slash: { name: "agy-reload" },
-    run: () => reloadModels(activeProfileId(), currentSessionId(), currentDirectory(), false),
+    slash: { name: "agy-refresh-models" },
+    run: () => refreshModels(),
   })
 
   ctx.AddCommand({

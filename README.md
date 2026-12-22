@@ -79,6 +79,8 @@ Additional isolated Antigravity profiles can run concurrently alongside your nat
 
 Run `/agy-add-profile [name]` to open the Add Antigravity Profile (WSL2) modal from any session, or `/agy-profiles` (or Manage in the ACP popover) to list all profiles with their runner badge (`Native` or `WSL2 · <distro>`), model count, and Use / Remove actions.
 
+Each profile's models are asked for again after 6 hours. To ask now, for all profiles, run `/agy-refresh-models` or click Refresh models in Manage; the Models button in the popover does it for the current profile. A profile that gives no answer keeps its list.
+
 Profiles are stored in `~/.config/opencode/antigravity-acp-profiles.json` (respecting `OPENCODE_CONFIG_DIR` and `XDG_CONFIG_HOME`). WSL2 profiles automatically translate Windows workspace paths (`D:\path`) to WSL paths (`/mnt/d/path`).
 
 <details>
