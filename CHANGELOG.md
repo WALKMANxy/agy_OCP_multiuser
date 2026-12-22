@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.3 (2026-12-22)
 
 ### Added
 - `/agy-refresh-models`, and Refresh models in Manage: asks for every profile's model list now and shows the result per profile. It replaces `/agy-reload`, which asked only for the current profile. A profile that gives no answer keeps its list.
