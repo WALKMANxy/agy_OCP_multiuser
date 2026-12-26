@@ -568,6 +568,8 @@ describe("Send now wiring", () => {
       event("session.inbox.enqueued", { inboxID: "msg_a", item: { type: "user", delivery: "steer", payload: { text: "now" } } }),
       event("session.inbox.enqueued", { inboxID: "msg_b", item: { type: "user", delivery: "steer", payload: { text: "file", files: [{}] } } }),
       event("session.inbox.enqueued", { inboxID: "msg_c", item: { type: "user", delivery: "queue", payload: { text: "later" } } }),
+      event("session.inbox.enqueued", { inboxID: "msg_r", item: { type: "synthetic", delivery: "steer", payload: { text: "<subagent result>", metadata: { source: "subagent" } } } }),
+      event("session.inbox.enqueued", { inboxID: "msg_w", item: { type: "synthetic", delivery: "queue", payload: { text: "wake" } } }),
       event("session.inbox.cancelled", { inboxID: "msg_a" }),
       event("session.inbox.delivery.changed", { inboxID: "msg_a", delivery: "queue" }),
       event("session.execution.succeeded", {}),
@@ -606,7 +608,7 @@ describe("Send now wiring", () => {
           { role: "user", content: [{ type: "text", text: "hi" }], providerOptions: { antigravityAcp: { messageId: "msg_u1" } } },
         ] as any)
       })))
-      expect(steered).toEqual([[SID, "msg_a", "now"]])
+      expect(steered).toEqual([[SID, "msg_a", "now"], [SID, "msg_r", "<subagent result>"]])
       expect(cancelled).toEqual([[SID, "msg_a"]])
       expect(changed).toEqual([[SID, "msg_a", "queue"]])
       expect(ended).toEqual([[SID]])

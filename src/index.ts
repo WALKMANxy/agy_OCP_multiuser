@@ -766,7 +766,9 @@ export default Plugin.define({
               if (evt.type === "session.inbox.enqueued") {
                 const item = evt.data.item
                 const payload = item?.payload
-                if (item?.type === "user" && item.delivery === "steer" && typeof payload?.text === "string" &&
+                // A subagent's result or another session's message (synthetic) too: agy gets it
+                // mid-answer, as Claude Code would, not only once its whole answer ends.
+                if ((item?.type === "user" || item?.type === "synthetic") && item.delivery === "steer" && typeof payload?.text === "string" &&
                     !payload.files?.length && !payload.skills?.length && !payload.agents?.length) {
                   return Effect.sync(() => void targets.some((rt) => rt.bridge.steerSession(sid, inboxID, payload.text)))
                 }
