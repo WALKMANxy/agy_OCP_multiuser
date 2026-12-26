@@ -84,6 +84,7 @@ import {
   keptTailFromPrompts,
   type RecordedPrompt,
   messageIdOf,
+  restoreMessageIds,
   AGY_COMPACTION_METADATA_KEY,
   plainMessageText,
   type AttachmentOptions,
@@ -4769,12 +4770,16 @@ export class SessionBridgeManager {
     }
     const own = prompt.findIndex((message) => tagged(message) === turn.userMessageId)
     // Without the turn's own message, what is new can't be told: left alone.
-    if (own < 0) return
+    if (own < 0) {
+      logTurnEvent("admit-no-own", { sessionID: s.sessionID, own: turn.userMessageId })
+      return
+    }
     const fresh = prompt.slice(own + 1).filter((message) => {
       const id = tagged(message)
       return id !== undefined && !s.steeredMessages?.has(id) && !turn.deliveredSteers?.has(id) && !isCheckpointMessage(message) &&
         !isPluginUserText(plainMessageText(message))
     })
+    logTurnEvent("admit", { sessionID: s.sessionID, fresh: fresh.map((message) => tagged(message)!), after: prompt.length - own - 1 })
     if (fresh.length === 0) return
     const attachments = this.attachmentOptions(s.sessionID, proc)
     const blocks = fresh.flatMap((message) => buildThinAcpPromptBlocks([message], attachments))
@@ -5375,6 +5380,11 @@ export class SessionBridgeManager {
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
         const existingTurn = s.activeTurn
+        logTurnEvent("request", {
+          sessionID,
+          tail: options.prompt.slice(-6).map((m) => m.role === "user" ? `user:${messageIdOf(m) ?? "?"}` : m.role),
+          turn: existingTurn ? { own: existingTurn.userMessageId ?? null, settled: existingTurn.promptSettled, calls: existingTurn.dispatchedCallIds.size } : null,
+        })
         if (existingTurn && existingTurn.dispatchedCallIds.size > 0) {
           const matchedResults = extractToolResultsFromPrompt(
             options.prompt,
@@ -5948,6 +5958,7 @@ export class SessionBridgeManager {
             })
             .catch((err) => {
               failedPrompts.add(seq)
+              logTurnEvent("prompt-failed", { sessionID: s.sessionID, seq, latest: turn.promptSeq ?? null, steerId: steerId ?? null, error: err instanceof Error ? err.message : String(err) })
               // A steered message agy never answered: a later request sends it again.
               if (steerId !== undefined) {
                 s.steeredMessages?.delete(steerId)
@@ -6102,7 +6113,9 @@ export class SessionBridgeManager {
       ...model,
       async doStream(options: LanguageModelV3CallOptions) {
         try {
-          return await doStream(options)
+          // The context hook's ID markers, back as tags on their messages before anything reads them.
+          const prompt = restoreMessageIds(options.prompt)
+          return await doStream(prompt === options.prompt ? options : { ...options, prompt })
         } catch (err) {
           throw err instanceof Error ? redactErrorInPlace(err) : new Error(redactSecrets(String(err)))
         }

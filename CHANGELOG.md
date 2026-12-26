@@ -10,6 +10,7 @@
 - After Stop, agy calling OpenCode tools got "No active Antigravity turn" and kept retrying. The refusal now says the answer has ended and not to retry, and the Stop prompt tells agy up front.
 - On OpenCode 2.6+, agy could answer twice: a step the plugin ends itself without showing anything (a message sent with Send now, one agy already had, a side question, agy finishing just after Send now) made OpenCode ask agy again for a "visible response". Such a step now ends the turn quietly.
 - A crash or power cut while the plugin saved its profiles file could leave it blank, and then no profile change could be saved. The file is now flushed to disk before it replaces the old one, and a blank one is written afresh.
+- On OpenCode 2.6+, the plugin couldn't tell which of a chat's messages agy already had: OpenCode 2.6 no longer passes a message's details on to the model. A message could be given to agy again, or left out. Each message's ID now travels in a hidden marker the plugin removes before agy sees the prompt.
 
 ## 0.4.3 (2026-12-22)
 

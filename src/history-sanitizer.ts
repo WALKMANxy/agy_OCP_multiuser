@@ -1123,6 +1123,44 @@ export function hasAcpMarkerFor(msg: any, providerId: string): boolean {
   return hasAcpMarker(msg, providerId)
 }
 
+/**
+ * OpenCode 2.6 passes only a user message's text and files on to the model (no metadata, no ID
+ * header), so the context hook carries each message's ID in a last text part of its own, and the
+ * request takes it back out (restoreMessageIds) before anything reads the prompt.
+ */
+const MESSAGE_ID_MARKER = /^\u2063antigravity-acp-message-id:([A-Za-z0-9_-]{1,128})\u2063$/
+
+/** True for the context hook's ID marker part. */
+function isMessageIdMarker(part: any): boolean {
+  return part?.type === "text" && typeof part.text === "string" && MESSAGE_ID_MARKER.test(part.text)
+}
+
+/** A user message from the context hook, with its OpenCode ID carried in a marker text part. */
+export function withMessageIdMarker<T extends { id?: unknown; content?: unknown }>(message: T): T {
+  if (typeof message.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(message.id)) return message
+  const marker = { type: "text", text: `\u2063antigravity-acp-message-id:${message.id}\u2063` }
+  const content = typeof message.content === "string"
+    ? [{ type: "text", text: message.content }, marker]
+    : Array.isArray(message.content) ? [...message.content, marker] : undefined
+  return content ? { ...message, content } : message
+}
+
+/** The prompt with each marker part removed and its ID tagged on the message (as before OpenCode 2.6). */
+export function restoreMessageIds(prompt: LanguageModelV3Prompt): LanguageModelV3Prompt {
+  if (!prompt.some((m) => m.role === "user" && m.content.some((part) => part.type === "text" && MESSAGE_ID_MARKER.test(part.text)))) return prompt
+  return prompt.map((m) => {
+    if (m.role !== "user") return m
+    let id: string | undefined
+    const content = m.content.filter((part) => {
+      const found = part.type === "text" ? MESSAGE_ID_MARKER.exec(part.text) : null
+      if (found) id ??= found[1]
+      return !found
+    })
+    if (id === undefined) return m
+    return { ...m, content, providerOptions: { ...m.providerOptions, antigravityAcp: { ...(m.providerOptions as any)?.antigravityAcp, messageId: id } } }
+  })
+}
+
 /** A user message's OpenCode ID: its own, or the one the context hook tagged it with. */
 export function messageIdOf(msg: any): string | undefined {
   const id = typeof msg?.id === "string" ? msg.id : (msg?.providerOptions ?? msg?.providerMetadata)?.antigravityAcp?.messageId
@@ -1152,7 +1190,7 @@ export function findForeignCheckpointAnnotation(prompt: LanguageModelV3Prompt): 
     if (!isCheckpointText(plainMessageText(msg))) continue
     // Only the last part, and only as a whole part: quoted text inside the summary never counts.
     const parts = Array.isArray(msg.content) ? msg.content : []
-    return annotationId(parts[parts.length - 1], "foreign")
+    return annotationId(parts.findLast((part: any) => !isMessageIdMarker(part)), "foreign")
   }
   return undefined
 }
@@ -1225,7 +1263,7 @@ export function findOwnCheckpointAnnotation(prompt: LanguageModelV3Prompt): { re
     const msg = prompt[i] as any
     if (msg.role !== "user" || !isCheckpointText(plainMessageText(msg))) continue
     const parts = Array.isArray(msg.content) ? msg.content : []
-    const id = annotationId(parts[parts.length - 1], "own")
+    const id = annotationId(parts.findLast((part: any) => !isMessageIdMarker(part)), "own")
     return id ? { id, acpSessionId: id.slice(0, id.indexOf(".")) } : undefined
   }
   return undefined
@@ -1264,7 +1302,7 @@ export function plainMessageText(msg: any): string {
   if (typeof msg?.content === "string") return msg.content.trim()
   if (!Array.isArray(msg?.content)) return ""
   return msg.content
-    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim() && annotationId(p) === undefined)
+    .filter((p: any) => p?.type === "text" && typeof p.text === "string" && p.text.trim() && annotationId(p) === undefined && !isMessageIdMarker(p))
     .map((p: any) => p.text.trim())
     .join("\n")
     .trim()

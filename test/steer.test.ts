@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { Effect, Stream } from "effect"
 import plugin from "../src/index.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { restoreMessageIds, withMessageIdMarker } from "../src/history-sanitizer.js"
 
 let previousPreamble: string | undefined
 beforeEach(() => {
@@ -74,6 +75,11 @@ const user = (text: string, id?: string) => ({
   content: [{ type: "text", text }],
   ...(id ? { providerOptions: { antigravityAcp: { messageId: id } } } : {}),
 })
+/** A user message as OpenCode 2.6 hands it to the model: the hook's ID marker, nothing else. */
+const user26 = (text: string, id: string) => {
+  const { id: _id, ...message } = withMessageIdMarker({ id, role: "user", content: [{ type: "text", text }] })
+  return message
+}
 const reply = (text: string) => ({ role: "assistant", content: [{ type: "text", text }] })
 const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } })
 
@@ -519,10 +525,31 @@ describe("messages delivered with a step agy doesn't have", () => {
       await bridge.disposeAll()
     }
   })
+  test("OpenCode 2.6 (IDs only in the hook's markers): a message agy doesn't have still reaches it, without the marker", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user26("go", "msg_u1")])
+      bridge.steerSession(SID, "msg_s1", "x")
+      await first.done
+      prompts[0].resolve({ stopReason: "end_turn" })
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await tick()
+      // A subagent's result OpenCode delivered with the steered message (not sent at once).
+      const second = await step(bridge, [user26("go", "msg_u1"), user26("x", "msg_s1"), user26("<subagent result>", "msg_r1")])
+      await tick()
+      expect(prompts.map((p) => p.text)).toEqual(["go", "x", "<subagent result>"])
+      update(chunk("got it"))
+      prompts[2].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(texts(second.parts)).toEqual(["got it"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
 })
 
 describe("Send now wiring", () => {
-  test("text-only steer items reach the bridge, others don't; user messages are tagged with their IDs", async () => {
+  test("text-only steer items (a subagent's result too) reach the bridge, others don't; user messages are tagged with their IDs", async () => {
     const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
     const has = spyOn(SessionBridgeManager.prototype, "hasSession").mockReturnValue(true)
     const steered: unknown[][] = []
@@ -572,7 +599,12 @@ describe("Send now wiring", () => {
           messages: [{ id: "msg_u1", role: "user", content: [{ type: "text", text: "hi" }] }],
         }
         yield* hooks.get("context")!(context)
-        expect(context.messages[0].providerMetadata).toEqual({ antigravityAcp: { messageId: "msg_u1" } })
+        // OpenCode 2.6 passes on only the parts: the ID travels in a marker part, restored on the request.
+        const parts = context.messages[0].content
+        expect(parts).toHaveLength(2)
+        expect(restoreMessageIds([{ role: "user", content: parts }] as any)).toEqual([
+          { role: "user", content: [{ type: "text", text: "hi" }], providerOptions: { antigravityAcp: { messageId: "msg_u1" } } },
+        ] as any)
       })))
       expect(steered).toEqual([[SID, "msg_a", "now"]])
       expect(cancelled).toEqual([[SID, "msg_a"]])

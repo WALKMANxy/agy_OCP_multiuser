@@ -18,6 +18,7 @@ import {
   sanitizeForNonAcpModel,
   ANTIGRAVITY_APPROVAL_ACTIONS,
   insertDefaultAsk,
+  withMessageIdMarker,
 } from "./history-sanitizer.js"
 import {
   addWslProfileToRegistry,
@@ -434,11 +435,10 @@ export default Plugin.define({
             // This profile's own checkpoint for a known agy session: agy compacts once for it.
             annotateOwnCheckpoint(input.messages as any[], input.model.providerID)
             // User messages carry their OpenCode IDs, so doStream tells a steered message agy
-            // already has (and new input) apart by ID, not by position.
+            // already has (and new input) apart by ID, not by position. In a marker text part:
+            // OpenCode 2.6 drops a message's metadata on the way to the model.
             input.messages = input.messages.map((message: any) =>
-              message.role === "user" && typeof message.id === "string"
-                ? { ...message, providerMetadata: { ...message.providerMetadata, antigravityAcp: { messageId: message.id } } }
-                : message,
+              message.role === "user" ? withMessageIdMarker(message) : message,
             ) as any
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
