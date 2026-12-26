@@ -107,7 +107,10 @@ export function stopPromptText(waitedOn: readonly RunningCommand[], background: 
     ? ` Leave these background commands running, do not kill or check them: ${describe(background, now)}.`
     : ""
   const why = byUser ? "[OpenCode: the user pressed Stop.]" : "[OpenCode stopped this request.]"
-  return `${why} Stop working on the current request now.${kill}${keep} Then end your turn with one short sentence.`
+  return (
+    `${why} Stop working on the current request now.${kill}${keep} ` +
+    "Do not call OpenCode's tools: they are unavailable until the user's next message. Then end your turn with one short sentence."
+  )
 }
 
 /** The prompt that tells agy to stop waiting for commands the user moved to the background (/bg). */
@@ -188,6 +191,12 @@ export function taskQuietNotice(commands: readonly RunningCommand[], silentMs: n
     `Antigravity has been quiet for ${formatActivityElapsed(silentMs)} while ${describe(commands, now)} runs, probably as a background task. ` +
     "This answer ends here so the chat is free; nothing was stopped, and Antigravity's follow-up shows here when it reports."
   )
+}
+
+/** What agy gets when it calls an OpenCode tool with no request running. Retrying can't help. */
+export function noTurnToolText(afterStop: boolean): string {
+  const why = afterStop ? "The user pressed Stop, so this answer has ended" : "No OpenCode request is running right now"
+  return `${why}: OpenCode's tools are unavailable until the user's next message. Do not retry this call or other OpenCode tools; end your turn.`
 }
 
 /** A side question's answer as shown in the chat (with the question when it isn't right below it). */

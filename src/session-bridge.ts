@@ -4,6 +4,7 @@ import {
   asyncAfterMsOf,
   isDaemonCommand,
   mayBeTask,
+  noTurnToolText,
   taskQuietNotice,
   isFinalToolStatus,
   shellCommandOf,
@@ -3104,8 +3105,10 @@ export class SessionBridgeManager {
     const s = this.sessions.get(sessionID)
     const turn = s?.activeTurn
     if (!s || !turn || turn.promptSettled) {
+      // Refused on purpose (after Stop, agy's clean-up must not run tools); said so agy stops retrying.
+      logTurnEvent("mcp-refused", { tool: mcpToolName, afterStop: Boolean(s?.quiet), turn: Boolean(turn), promptSettled: turn?.promptSettled ?? null })
       return {
-        content: [{ type: "text", text: "No active Antigravity turn to execute OpenCode tool." }],
+        content: [{ type: "text", text: noTurnToolText(Boolean(s?.quiet)) }],
         isError: true,
       }
     }

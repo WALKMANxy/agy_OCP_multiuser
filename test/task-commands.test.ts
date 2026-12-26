@@ -1,7 +1,7 @@
 // Commands agy waits on past WaitMsBeforeAsync: agy has probably made them tasks (probe 6), and its
 // updates don't say so. Running now, the silence notice and the turn's end take that into account.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
-import { mayBeTask, type RunningCommand } from "../src/background.js"
+import { mayBeTask, stopPromptText, type RunningCommand } from "../src/background.js"
 import { resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { SID, chunk, command, commandEnd, commandRows, finishes, makeHost, step, texts, tick, user } from "./session-host-helpers.js"
 
@@ -145,5 +145,43 @@ describe("a command agy may have made a task", () => {
     } finally {
       await bridge.disposeAll()
     }
+  })
+})
+
+describe("OpenCode tools after Stop", () => {
+  test("refused with a message that says why and not to retry; the Stop prompt says so up front", async () => {
+    const { bridge, prompts, update } = makeHost({ wakeDelayMs: 10_000 })
+    try {
+      const turn = await step(bridge, [user("start", "msg_u1")])
+      update(command("c1", "npm run dev", { IsDaemon: true }))
+      update(command("c2", "npm test"))
+      await bridge.handleInterrupt(SID, "Interrupted by user", "cancelled")
+      await turn.done
+      expect(prompts.at(-1)!.text).toContain("Do not call OpenCode's tools: they are unavailable until the user's next message.")
+      const out = await (bridge as any).handleIncomingMcpCall(SID, "read", {}, new AbortController().signal)
+      expect(out.isError).toBe(true)
+      expect(out.content[0].text).toBe(
+        "The user pressed Stop, so this answer has ended: OpenCode's tools are unavailable until the user's next message. Do not retry this call or other OpenCode tools; end your turn.",
+      )
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("with no request at all, the message says so", async () => {
+    const { bridge } = makeHost()
+    try {
+      const out = await (bridge as any).handleIncomingMcpCall(SID, "read", {}, new AbortController().signal)
+      expect(out.content[0].text).toStartWith("No OpenCode request is running right now:")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("stopPromptText keeps its order: stop, kill, keep, no tools, end", () => {
+    const text = stopPromptText([], [], 0)
+    expect(text).toBe(
+      "[OpenCode: the user pressed Stop.] Stop working on the current request now. Do not call OpenCode's tools: they are unavailable until the user's next message. Then end your turn with one short sentence.",
+    )
   })
 })
