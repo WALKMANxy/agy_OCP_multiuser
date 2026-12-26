@@ -945,13 +945,14 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function renderUsage(pid: string, dir: string | undefined, now: number): UiNode {
-    const shown = usageShown.get(pid)
+    // The figures are the pill's (the newest valid ones, so a late or failed answer can't blank or
+    // roll them back); the last answer only adds its error, or says why there are none.
+    const last = usageShown.get(pid)
+    const shown = usage.get(pid)
     const loading = usageLoading.has(pid)
     let body: (UiNode | null)[]
     if (!shown) {
-      body = [hint(loading ? "Loading quota..." : "Click Refresh to load quota.")]
-    } else if (shown.error || shown.groups.length === 0) {
-      body = [hint(shown.error ?? "No quota data available.")]
+      body = [hint(last ? (last.error ?? "No quota data available.") : loading ? "Loading quota..." : "Click Refresh to load quota.")]
     } else {
       body = shown.groups.map((group, gi) => {
         const groupNode = ui.col({ gap: 5 }, [
@@ -976,6 +977,7 @@ export default plugin.defineWindow((ctx) => {
         // Groups after the first sit under a hairline.
         return gi === 0 ? ui.col({ key: `group-${gi}-${group.name}` }, [groupNode]) : ui.col({ key: `group-${gi}-${group.name}`, gap: 7 }, [ui.divider(), groupNode])
       })
+      if (last?.error) body.push(hint(last.error))
     }
     return ui.col({ gap: 6 }, [
       ui.row({ gap: 8, align: "center", justify: "between" }, [
