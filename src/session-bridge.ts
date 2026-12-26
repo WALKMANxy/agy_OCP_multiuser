@@ -275,6 +275,10 @@ interface ActiveTurn {
   controller?: ReadableStreamDefaultController<LanguageModelV3StreamPart>
   controllerCleanup?: () => void
   readonly bufferedParts: LanguageModelV3StreamPart[]
+  /** Whether the current step (or the output buffered for the next) showed anything: OpenCode 2.6 nudges an empty "stop" step. */
+  stepShown?: boolean
+  /** Whether the current step is the one OpenCode attached after a hand-over (Send now). */
+  stepAfterSteer?: boolean
   openTextId?: string
   /** The start of agy's reply text in this turn (up to ~4 KB). */
   replyText?: string
@@ -696,6 +700,22 @@ function normalizeCatalog(models: readonly AcpDiscoveredModel[]): readonly AcpDi
 
 function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
   return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
+}
+
+/** Whether OpenCode 2.6 counts this part as visible output of its step (reasoning doesn't). */
+export function isVisiblePart(part: LanguageModelV3StreamPart): boolean {
+  return (part.type === "text-delta" && part.delta.trim().length > 0) ||
+    part.type === "tool-input-start" || part.type === "tool-call"
+}
+
+/**
+ * The finish of a step the plugin ends itself (a hand-over, a delivery agy already has). OpenCode
+ * 2.6 answers a "stop" step that showed nothing with "Your previous response had no visible
+ * output" and asks the model again (a duplicate reply). A "tool-calls" step without calls just
+ * ends the turn, so an empty step ends with that instead ("unknown" finish reasons fail the run).
+ */
+export function pluginStop(shown: boolean, raw: string): { unified: "stop" | "tool-calls"; raw: string } {
+  return { unified: shown ? "stop" : "tool-calls", raw }
 }
 
 function buildUsage(
@@ -3262,6 +3282,8 @@ export class SessionBridgeManager {
   private detachController(turn: ActiveTurn): ReadableStreamDefaultController<LanguageModelV3StreamPart> | undefined {
     const ctrl = turn.controller
     turn.controller = undefined
+    turn.stepShown = false
+    turn.stepAfterSteer = false
     const cleanup = turn.controllerCleanup
     turn.controllerCleanup = undefined
     cleanup?.()
@@ -3304,6 +3326,8 @@ export class SessionBridgeManager {
   }
 
   private emitPart(turn: ActiveTurn, part: LanguageModelV3StreamPart): void {
+    // Buffered output shows in the step that attaches next.
+    if (isVisiblePart(part)) turn.stepShown = true
     if (turn.controller) {
       try {
         turn.controller.enqueue(part)
@@ -4252,12 +4276,15 @@ export class SessionBridgeManager {
     }
 
     const stopReason = turn.promptResult?.stopReason
-    const unified: LanguageModelV3FinishReason["unified"] =
-      stopReason === "max_tokens" ? "length" : "stop"
+    // A step attached after a hand-over can hold only the turn's end: agy already finished.
+    // (An answer that is empty on its own still gets OpenCode's nudge.)
+    const finishReason: LanguageModelV3FinishReason = stopReason === "max_tokens"
+      ? { unified: "length", raw: stopReason }
+      : pluginStop(turn.stepShown === true || turn.stepAfterSteer !== true, stopReason ?? "end_turn")
 
     this.emitPart(turn, {
       type: "finish",
-      finishReason: { unified, raw: stopReason ?? "end_turn" },
+      finishReason,
       usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
       providerMetadata: { [this.profileId]: { acp: true } },
     })
@@ -4279,7 +4306,7 @@ export class SessionBridgeManager {
         controller.enqueue({ type: "stream-start", warnings: [] })
         controller.enqueue({
           type: "finish",
-          finishReason: { unified: "stop", raw: rawFinish },
+          finishReason: pluginStop(false, rawFinish),
           usage: buildUsage(),
           providerMetadata: { [this.profileId]: { localStatus: true } },
         })
@@ -4601,7 +4628,7 @@ export class SessionBridgeManager {
             controller.enqueue({ type: "text-delta", id: "t_side", delta: texts.join("\n\n") })
             controller.enqueue({ type: "text-end", id: "t_side", ...meta })
           }
-          controller.enqueue({ type: "finish", finishReason: { unified: "stop", raw: texts.length ? "side_question" : "side_question_shown" }, usage: buildUsage(), ...meta })
+          controller.enqueue({ type: "finish", finishReason: pluginStop(texts.length > 0, texts.length ? "side_question" : "side_question_shown"), usage: buildUsage(), ...meta })
           controller.close()
         } catch {
           // Cancelled while waiting: nobody reads it any more.
@@ -4692,12 +4719,13 @@ export class SessionBridgeManager {
     this.closeOpenBlocks(turn)
     this.emitPart(turn, {
       type: "finish",
-      finishReason: { unified: "stop", raw: "steer" },
+      finishReason: pluginStop(turn.stepShown === true, "steer"),
       usage: buildUsage(),
       providerMetadata: { [this.profileId]: { acp: true } },
     })
     turn.detachedForSteer = true
     const ctrl = this.detachController(turn)
+    turn.stepAfterSteer = true
     try {
       ctrl?.close()
     } catch {}

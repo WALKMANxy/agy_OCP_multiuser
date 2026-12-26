@@ -100,6 +100,7 @@ async function step(bridge: SessionBridgeManager, prompt: any[]) {
 
 const texts = (parts: any[]) => parts.filter((p) => p.type === "text-delta").map((p) => p.delta)
 const finishes = (parts: any[]) => parts.filter((p) => p.type === "finish").map((p) => p.finishReason.raw)
+const unified = (parts: any[]) => parts.filter((p) => p.type === "finish").map((p) => p.finishReason.unified)
 
 describe("Send now", () => {
   test("a steered message goes to agy at once; the step ends and the next request continues the same agy turn", async () => {
@@ -307,6 +308,7 @@ describe("Send now", () => {
       await later.done
       expect(prompts).toHaveLength(2)
       expect(finishes(later.parts)).toEqual(["already_steered"])
+      expect(unified(later.parts)).toEqual(["tool-calls"])
     } finally {
       await bridge.disposeAll()
     }
@@ -380,12 +382,38 @@ describe("Send now", () => {
     }
   })
 
+  test("a continuation that holds only the turn's end finishes \"tool-calls\" (no OpenCode 2.6 nudge)", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
+      bridge.steerSession(SID, "msg_s1", "x")
+      await first.done
+      // The step showed text: a normal "stop" (its footer shows).
+      expect(unified(first.parts)).toEqual(["stop"])
+      // agy ends its turn with nothing more to say before OpenCode attaches.
+      prompts[0].resolve({ stopReason: "end_turn" })
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await tick()
+      const second = await step(bridge, [user("go", "msg_u1"), reply("working"), user("x", "msg_s1")])
+      await second.done
+      expect(texts(second.parts)).toEqual([])
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+      expect(unified(second.parts)).toEqual(["tool-calls"])
+      expect(bridge.getState(SID).busy).toBe(false)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("the turn ending while handed over finishes in the continuation", async () => {
     const { bridge, prompts, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
       bridge.steerSession(SID, "msg_s1", "x")
       await first.done
+      // A hand-over that showed nothing ends as "tool-calls": OpenCode 2.6 asks the model again after an empty "stop".
+      expect(unified(first.parts)).toEqual(["tool-calls"])
       prompts[0].resolve({ stopReason: "end_turn" })
       update(chunk("final"))
       prompts[1].resolve({ stopReason: "end_turn" })
@@ -394,6 +422,7 @@ describe("Send now", () => {
       await second.done
       expect(texts(second.parts)).toEqual(["final"])
       expect(finishes(second.parts)).toEqual(["end_turn"])
+      expect(unified(second.parts)).toEqual(["stop"])
       expect(bridge.getState(SID).busy).toBe(false)
     } finally {
       await bridge.disposeAll()

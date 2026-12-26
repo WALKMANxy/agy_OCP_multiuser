@@ -8,6 +8,7 @@
 - A command agy waited on for longer than its async threshold kept showing as "Antigravity is waiting for it", though agy had probably made it a background task. Running now and the silence notice now say so, and the notice says agy may still be waiting for its result.
 - An answer held open only by such a command never ended. Once agy has been quiet for 10 minutes, with no other tool, subagent or approval open, the answer ends with a note; the command keeps running and agy's follow-up wakes the chat. With `ANTIGRAVITY_ACP_DEBUG_TOOLS=1`, the debug log also records how commands are classified, when agy's prompt ends and what is still open.
 - After Stop, agy calling OpenCode tools got "No active Antigravity turn" and kept retrying. The refusal now says the answer has ended and not to retry, and the Stop prompt tells agy up front.
+- On OpenCode 2.6+, agy could answer twice: a step the plugin ends itself without showing anything (a message sent with Send now, one agy already had, a side question, agy finishing just after Send now) made OpenCode ask agy again for a "visible response". Such a step now ends the turn quietly.
 
 ## 0.4.3 (2026-12-22)
 
