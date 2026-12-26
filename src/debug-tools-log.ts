@@ -32,10 +32,22 @@ export function logNativeTool(name: string, kind: string | undefined, rawInput: 
   const key = JSON.stringify([name, kind])
   if (seenNativeToolPairs.has(key)) return
   seenNativeToolPairs.add(key)
+  appendDebugLine({ name, kind: kind ?? null, rawInput, mappedTo })
+}
+
+/**
+ * Append one redacted line about how a turn is held or ended (how a command is classified, when
+ * agy's prompt ends, what is still open) when ANTIGRAVITY_ACP_DEBUG_TOOLS=1, to the same file.
+ */
+export function logTurnEvent(event: string, data: Record<string, unknown>): void {
+  if (process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS !== "1") return
+  appendDebugLine({ event, at: new Date().toISOString(), ...data })
+}
+
+function appendDebugLine(value: Record<string, unknown>): void {
   try {
-    const redacted = redactDebugValue({ name, kind: kind ?? null, rawInput, mappedTo })
-    const entry = JSON.stringify(redacted,
-      (_key, value) => typeof value === "string" ? value.slice(0, 300) : value)
+    const entry = JSON.stringify(redactDebugValue(value),
+      (_key, item) => typeof item === "string" ? item.slice(0, 300) : item)
     const file = process.env.ANTIGRAVITY_ACP_DEBUG_TOOLS_FILE || join(tmpdir(), "antigravity-acp-toolcalls.jsonl")
     const fd = openSync(file,
       fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT |

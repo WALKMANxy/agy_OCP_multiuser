@@ -9,6 +9,11 @@ export interface RunningCommand {
   readonly daemon: boolean
   /** A daemon, started with no turn attached, still running when its turn ended, or moved (/bg). */
   background: boolean
+  /**
+   * agy's `WaitMsBeforeAsync`: past it, agy turns a command it waits on into a task and waits with
+   * a timer (probe 6). Its updates don't say when, so the plugin only knows it may have happened.
+   */
+  readonly asyncAfterMs?: number
   /** When the user last asked agy to stop it (Stop in Running now). */
   stopAskedAt?: number
 }
@@ -29,6 +34,20 @@ export function shellCommandOf(name: unknown, rawInput: unknown, title?: unknown
 /** agy started the command in the background (it never holds its prompt open). */
 export function isDaemonCommand(rawInput: unknown): boolean {
   return (rawInput as Record<string, unknown> | undefined)?.IsDaemon === true
+}
+
+/** agy's `WaitMsBeforeAsync` for the command, else undefined. */
+export function asyncAfterMsOf(rawInput: unknown): number | undefined {
+  const value = (rawInput as Record<string, unknown> | undefined)?.WaitMsBeforeAsync
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined
+}
+
+/**
+ * A command agy waits on that is past its `WaitMsBeforeAsync`: agy has probably turned it into a
+ * task by now, and may or may not still need its result.
+ */
+export function mayBeTask(command: RunningCommand, now = Date.now()): boolean {
+  return !command.background && !command.daemon && command.asyncAfterMs !== undefined && now - command.startedAt >= command.asyncAfterMs
 }
 
 /** A final status: agy reports nothing more for this call. */
@@ -123,8 +142,14 @@ export function sidePromptText(question: string, running: readonly RunningComman
 
 /** The notice a reply gets when agy has been silent for long. Nothing is stopped. */
 export function silenceNotice(running: readonly RunningCommand[], silentMs: number, now = Date.now()): string {
-  const what = running.length ? ` Running: ${running.map((c) => `${describe([c], now)}${c.background ? " in the background" : ""}`).join(", ")}.` : ""
-  const bg = running.some((c) => !c.background) ? " To stop waiting for the command (it keeps running), send /bg with Send now." : ""
+  const state = (c: RunningCommand) =>
+    c.background ? " in the background" : mayBeTask(c, now) ? ", probably a background task of Antigravity's by now" : ""
+  const what = running.length ? ` Running: ${running.map((c) => `${describe([c], now)}${state(c)}`).join(", ")}.` : ""
+  const bg = running.some((c) => !c.background)
+    ? running.some((c) => mayBeTask(c, now))
+      ? " Antigravity may still be waiting for its result: to tell it not to (the command keeps running), send /bg with Send now."
+      : " To stop waiting for the command (it keeps running), send /bg with Send now."
+    : ""
   return (
     `No output from Antigravity for ${formatActivityElapsed(silentMs)}.${what} Nothing was stopped. ` +
     `To ask without interrupting, send /btw with your question with Send now.${bg} To end this answer, press Stop.`
@@ -155,6 +180,14 @@ const STOP_CAUSES: Record<StopCause, string> = {
 export function stoppedCommandsNotice(commands: readonly string[], cause: StopCause): string {
   const list = commands.map((c) => `\`${oneLine(c, 160)}\``).join(", ")
   return `Stopped ${commands.length === 1 ? "a command" : `${commands.length} commands`} Antigravity was running, because ${STOP_CAUSES[cause]}: ${list}. Ask Antigravity to start ${commands.length === 1 ? "it" : "them"} again if needed.`
+}
+
+/** The note that ends a turn agy has left quiet for long while a command it may have made a task runs. */
+export function taskQuietNotice(commands: readonly RunningCommand[], silentMs: number, now = Date.now()): string {
+  return (
+    `Antigravity has been quiet for ${formatActivityElapsed(silentMs)} while ${describe(commands, now)} runs, probably as a background task. ` +
+    "This answer ends here so the chat is free; nothing was stopped, and Antigravity's follow-up shows here when it reports."
+  )
 }
 
 /** A side question's answer as shown in the chat (with the question when it isn't right below it). */

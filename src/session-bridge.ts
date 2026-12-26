@@ -1,7 +1,10 @@
 import { removeSessionAttachments, saveSessionAttachment } from "./attachment-store.js"
 import { formatActivityElapsed, type AcpActivityChanged, type AcpActivityItem, type AcpActivitySnapshot } from "./activity.js"
 import {
+  asyncAfterMsOf,
   isDaemonCommand,
+  mayBeTask,
+  taskQuietNotice,
   isFinalToolStatus,
   shellCommandOf,
   backgroundPromptText,
@@ -54,7 +57,7 @@ import {
   type AcpPromptResult,
   type AcpSessionUpdate,
 } from "./acp-client.js"
-import { logNativeTool } from "./debug-tools-log.js"
+import { logNativeTool, logTurnEvent } from "./debug-tools-log.js"
 import {
   ACP_PROVIDER_ID,
   agyErrorNotice,
@@ -307,6 +310,8 @@ interface ActiveTurn {
   noticedSilence?: number
   /** Checks whether the turn is held open only by a command in the background (see armHeldCheck). */
   heldTimer?: ReturnType<typeof setTimeout>
+  /** Checks whether the turn is held open only by commands agy probably made tasks (see armTaskCheck). */
+  taskTimer?: ReturnType<typeof setTimeout>
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
@@ -528,6 +533,11 @@ const SIDE_APPEND_WAIT_MS = 20_000
 const SILENCE_NOTICE_MS = 5 * 60_000
 /** How long agy must be quiet before a turn held open only by a background command ends. */
 const HELD_QUIET_MS = 15_000
+/**
+ * How long agy must be quiet before a turn held open only by commands it has probably made tasks
+ * ends for OpenCode. Long: agy may be waiting on a timer for a result it needs (probe 6).
+ */
+const TASK_QUIET_MS = 10 * 60_000
 
 /** A side question (/btw) sent with "send now": asked at once, shown once. */
 interface SideAnswer {
@@ -969,6 +979,7 @@ export class SessionBridgeManager {
   private readonly sideQuestionMs: number
   private readonly silenceNoticeMs: number
   private readonly heldQuietMs: number
+  private readonly taskQuietMs: number
   /** Queues a message that starts a turn in an idle chat (OpenCode's synthetic input). */
   private readonly wakeSession?: (sessionID: string, text: string) => Promise<void>
   private readonly profileId: string
@@ -1031,6 +1042,8 @@ export class SessionBridgeManager {
       readonly silenceNoticeMs?: number
       /** How long agy must be quiet before a turn held open by a background command ends (tests). */
       readonly heldQuietMs?: number
+      /** How long agy must be quiet before a turn held open by commands it made tasks ends (tests). */
+      readonly taskQuietMs?: number
       /** Injectable WSL interop check for tests; defaults to the real wsl.exe-based one. */
       readonly wslInterop?: {
         readonly resolvePowershell: (distro: string) => Promise<{ readonly path: string } | { readonly error: string }>
@@ -1107,6 +1120,7 @@ export class SessionBridgeManager {
     this.sideQuestionMs = options?.sideQuestionMs ?? SIDE_QUESTION_MS
     this.silenceNoticeMs = options?.silenceNoticeMs ?? SILENCE_NOTICE_MS
     this.heldQuietMs = options?.heldQuietMs ?? HELD_QUIET_MS
+    this.taskQuietMs = options?.taskQuietMs ?? TASK_QUIET_MS
     this.wakeSession = options?.wakeSession
     const slot = getSharedCatalogSlot(this.profileId)
     if (slot.catalog && slot.catalog.length > 0) {
@@ -3333,7 +3347,9 @@ export class SessionBridgeManager {
             ? "Asked Antigravity to stop it"
             : command.background
               ? "Running in the background"
-              : "Antigravity is waiting for it",
+              : mayBeTask(command)
+                ? "Probably a background task now; Antigravity may still wait for it"
+                : "Antigravity is waiting for it",
       })
     }
     return { items }
@@ -3594,6 +3610,8 @@ export class SessionBridgeManager {
     turn.watchdog = undefined
     clearTimeout(turn.heldTimer)
     turn.heldTimer = undefined
+    clearTimeout(turn.taskTimer)
+    turn.taskTimer = undefined
     clearTimeout(turn.commandsTimer)
     turn.commandsTimer = undefined
   }
@@ -3658,8 +3676,68 @@ export class SessionBridgeManager {
       turn.awaitingDelivery?.size || turn.notes?.length || (s.approvalsWaiting ?? 0) > 0
     ) return this.armHeldCheck(s, turn)
     // The prompt goes on without a turn; nothing was cancelled, so nothing waits for it to settle.
+    logTurnEvent("held-end", { sessionID: s.sessionID, quietMs, commands: this.commandsForLog(s) })
     s.settlingPrompt = undefined
     this.finalizeTurnStop(s, turn)
+  }
+
+  /** The commands agy waits on (not daemons, not in the background), if any. */
+  private waitedOnCommands(s: BridgeSession): RunningCommand[] {
+    return [...(s.commands?.values() ?? [])].filter((c) => !c.background && !c.daemon)
+  }
+
+  private commandsForLog(s: BridgeSession): unknown[] {
+    const now = Date.now()
+    return [...(s.commands?.values() ?? [])].map((c) => ({
+      id: c.id, command: c.command, daemon: c.daemon, background: c.background, mayBeTask: mayBeTask(c, now), ageMs: now - c.startedAt,
+    }))
+  }
+
+  /**
+   * A command agy waits on past its `WaitMsBeforeAsync` is probably a task: agy waits on a timer
+   * and keeps its prompt open until the command ends, and may never end it (a grep that runs on).
+   * A turn held open only by such commands, with nothing else open (no tool, subagent, relayed
+   * call or approval) and agy quiet for `taskQuietMs`, ends for OpenCode with a note; the command
+   * runs on in the background and whatever agy says later comes as a wake-up. The wait is long,
+   * after the silence notice, so a command agy really waits for isn't cut off.
+   */
+  private armTaskCheck(s: BridgeSession, turn: ActiveTurn, delay = this.taskQuietMs): void {
+    if (s.subagent || this.waitedOnCommands(s).length === 0) return
+    clearTimeout(turn.taskTimer)
+    turn.taskTimer = setTimeout(() => this.checkTask(s, turn), Math.max(1, delay))
+    turn.taskTimer.unref?.()
+  }
+
+  private checkTask(s: BridgeSession, turn: ActiveTurn): void {
+    turn.taskTimer = undefined
+    if (s.activeTurn !== turn || !turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || this.disposed) return
+    const waited = this.waitedOnCommands(s)
+    if (waited.length === 0) return
+    const now = Date.now()
+    // Every command agy waits on must be past its WaitMsBeforeAsync.
+    const pending = waited.filter((c) => !mayBeTask(c, now))
+    if (pending.length) {
+      const due = Math.min(...pending.map((c) => (c.asyncAfterMs === undefined ? Infinity : c.startedAt + c.asyncAfterMs - now)))
+      return Number.isFinite(due) ? this.armTaskCheck(s, turn, Math.max(due, this.taskQuietMs - (now - (s.lastOutputAt ?? now)))) : undefined
+    }
+    const quietMs = now - (s.lastOutputAt ?? 0)
+    if (quietMs < this.taskQuietMs) return this.armTaskCheck(s, turn, this.taskQuietMs - quietMs)
+    const waitedIds = new Set(waited.map((c) => c.id))
+    const otherTools = [...turn.activeNativeTools.keys()].filter((id) => !waitedIds.has(id))
+    if (
+      !turn.controller || otherTools.length || turn.subagents?.size || turn.pendingMcpCalls.size || turn.dispatchedCallIds.size ||
+      turn.awaitingDelivery?.size || (s.approvalsWaiting ?? 0) > 0
+    ) {
+      logTurnEvent("task-hold-kept", { sessionID: s.sessionID, quietMs, otherTools, subagents: turn.subagents?.size ?? 0, pendingMcp: turn.pendingMcpCalls.size })
+      return this.armTaskCheck(s, turn)
+    }
+    logTurnEvent("task-end", { sessionID: s.sessionID, quietMs, commands: this.commandsForLog(s) })
+    this.closeOpenBlocks(turn)
+    this.addNote(turn, taskQuietNotice(waited, quietMs, now))
+    // The prompt goes on without a turn; nothing was cancelled, so nothing waits for it to settle.
+    s.settlingPrompt = undefined
+    this.finalizeTurnStop(s, turn)
+    this.releaseTurnCommands(s)
   }
 
   /**
@@ -3687,8 +3765,25 @@ export class SessionBridgeManager {
     if (command === undefined) return
     // A daemon never holds a prompt; a command agy starts with no turn attached is nobody's to wait for.
     const daemon = isDaemonCommand(rawInput)
-    ;(s.commands ??= new Map()).set(callId, { id: callId, command, startedAt: Date.now(), daemon, background: daemon || !s.activeTurn })
+    const tracked: RunningCommand = {
+      id: callId,
+      command,
+      startedAt: Date.now(),
+      daemon,
+      background: daemon || !s.activeTurn,
+      asyncAfterMs: asyncAfterMsOf(rawInput),
+    }
+    ;(s.commands ??= new Map()).set(callId, tracked)
+    logTurnEvent("command", { id: callId, command, daemon, background: tracked.background, asyncAfterMs: tracked.asyncAfterMs ?? null })
     this.publishCommands(s)
+    // agy's updates don't say when it makes the command a task: Running now says it may have, on time.
+    if (!tracked.background && tracked.asyncAfterMs !== undefined) {
+      setTimeout(() => {
+        if (s.commands?.get(callId) !== tracked || !mayBeTask(tracked)) return
+        logTurnEvent("command-may-be-task", { id: callId, afterMs: Date.now() - tracked.startedAt })
+        this.publishCommands(s)
+      }, tracked.asyncAfterMs + 50).unref?.()
+    }
   }
 
   /** Commands still running are nobody's to wait for once their turn ends: they run in the background. */
@@ -3772,6 +3867,7 @@ export class SessionBridgeManager {
     s.lastOutputAt = Date.now()
     this.trackCommand(s, update)
     if (s.activeTurn && !s.activeTurn.heldTimer) this.armHeldCheck(s, s.activeTurn)
+    if (s.activeTurn && !s.activeTurn.taskTimer) this.armTaskCheck(s, s.activeTurn)
     // A held subagent turn: any word from agy (a command's end, its report) restarts the quiet wait.
     if (s.activeTurn?.awaitingCommands) this.armCommandsSettle(s, s.activeTurn)
     const kind = update.sessionUpdate
@@ -5777,6 +5873,13 @@ export class SessionBridgeManager {
           const endWith = (res: AcpPromptResult) => {
               if (turn.abortedOnApiError || bridge.disposed) return
               bridge.endSubagentActivity(s, turn, res?.stopReason === "cancelled" ? "cancelled" : "completed")
+              logTurnEvent("prompt-end", {
+                sessionID: s.sessionID,
+                stopReason: res?.stopReason ?? null,
+                openTools: [...turn.activeNativeTools.keys()],
+                subagents: turn.subagents?.size ?? 0,
+                commands: bridge.commandsForLog(s),
+              })
               turn.promptSettled = true
               turn.promptResult = res
               s.lastError = null
