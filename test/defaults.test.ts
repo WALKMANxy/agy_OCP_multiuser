@@ -341,6 +341,15 @@ describe("registry read-modify-write", () => {
     await expect(addWslProfileToRegistry(registryPath, { name: "Work", distro: "Ubuntu" })).rejects.toThrow(/profiles/)
   })
 
+  test("a registry a crash left zeroed or blank is written afresh", async () => {
+    fs.writeFileSync(registryPath, Buffer.alloc(256))
+    await addWslProfileToRegistry(registryPath, { name: "Work", distro: "Ubuntu" })
+    expect(JSON.parse(fs.readFileSync(registryPath, "utf8")).profiles.map((p: any) => p.name)).toEqual(["Work"])
+    fs.writeFileSync(registryPath, " \n")
+    expect(await updateAcpDefaults(registryPath, { codeModeEnabled: false })).toMatchObject({ codeModeEnabled: false })
+    expect(fs.readdirSync(path.dirname(registryPath)).filter((f) => f.endsWith(".tmp"))).toEqual([])
+  })
+
   test("profile changes keep unknown top-level keys, unknown profile fields and the defaults", async () => {
     fs.writeFileSync(
       registryPath,

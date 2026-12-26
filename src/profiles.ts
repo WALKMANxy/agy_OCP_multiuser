@@ -323,7 +323,8 @@ function readRegistryObjectStrict(registryPath: string): Record<string, unknown>
   } catch (err) {
     if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err
   }
-  if (text === undefined) return { version: 1, profiles: [] }
+  // Blank, or zeroed by a crash: nothing in it to keep.
+  if (text === undefined || /^[\s\0]*$/.test(text)) return { version: 1, profiles: [] }
   let parsed: unknown
   try {
     parsed = JSON.parse(text)
@@ -409,6 +410,9 @@ function writePrivateJsonFile(registryPath: string, data: unknown): void {
     try {
       fs.writeFileSync(fd, `${JSON.stringify(data, null, 2)}\n`, "utf8")
       if (process.platform !== "win32") fs.fchmodSync(fd, 0o600)
+      // Flushed before the rename: otherwise a crash or power cut can leave the file renamed but
+      // its data never written (zero bytes nothing can read).
+      fs.fsyncSync(fd)
     } finally {
       fs.closeSync(fd)
     }
