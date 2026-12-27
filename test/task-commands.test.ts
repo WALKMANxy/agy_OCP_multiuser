@@ -97,6 +97,66 @@ describe("a command agy may have made a task", () => {
     }
   })
 
+  const usage = { sessionUpdate: "usage_update", used: 100, size: 1000 }
+
+  test("agy writing again past WaitMsBeforeAsync closes the card; its finished reply ends the turn", async () => {
+    const { bridge, prompts, update, cancels, notifyCancels, wakes } = makeHost({ heldQuietMs: 40, wakeDelayMs: 20 })
+    try {
+      const turn = await step(bridge, [user("build it", "msg_u1")])
+      update(command("c1", "make", { WaitMsBeforeAsync: 10 }))
+      await tick(40)
+      update(chunk("Building in the background."))
+      update(usage)
+      const parts = await within(turn, 1000)
+      expect(parts).not.toBe("hung")
+      expect(finishes(turn.parts)).toEqual(["end_turn"])
+      expect(texts(turn.parts)).toEqual(["Building in the background."])
+      const result = turn.parts.find((p) => p.type === "tool-result")
+      expect(result.result.status).toBe("background")
+      expect(cancels).toEqual([])
+      expect(notifyCancels).toEqual([])
+      expect(commandRows(bridge)).toEqual(["$ make | Running in the background"])
+      update(commandEnd("c1", "make"))
+      update(chunk("Build passed."))
+      await tick(80)
+      expect(wakes).toHaveLength(1)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a reply agy hasn't finished keeps such a turn open until the long quiet, then says why it ends", async () => {
+    const { bridge, update } = makeHost({ heldQuietMs: 30, taskQuietMs: 250 })
+    try {
+      const turn = await step(bridge, [user("build it", "msg_u1")])
+      update(command("c1", "make", { WaitMsBeforeAsync: 10 }))
+      await tick(40)
+      update(chunk("Now I'll write the config."))
+      expect(await within(turn, 120)).toBe("hung")
+      expect(await within(turn, 1000)).not.toBe("hung")
+      expect(texts(turn.parts).at(-1)).toContain("This answer ends here so the chat is free")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("text before WaitMsBeforeAsync is no proof", async () => {
+    const { bridge, prompts, update } = makeHost({ heldQuietMs: 30 })
+    try {
+      const turn = await step(bridge, [user("build", "msg_u1")])
+      update(command("c1", "make", { WaitMsBeforeAsync: 5_000 }))
+      update(chunk("Building."))
+      update(usage)
+      expect(await within(turn, 150)).toBe("hung")
+      expect(commandRows(bridge)).toEqual(["$ make | Antigravity is waiting for it"])
+      update(commandEnd("c1", "make"))
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await turn.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("not before WaitMsBeforeAsync, nor without one", async () => {
     const { bridge, prompts, update } = makeHost({ taskQuietMs: 30 })
     try {

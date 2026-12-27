@@ -9,6 +9,8 @@ export interface RunningCommand {
   readonly daemon: boolean
   /** A daemon, started with no turn attached, still running when its turn ended, or moved (/bg). */
   background: boolean
+  /** In the background because agy wrote again past `asyncAfterMs`: it made the command a task. */
+  handedOff?: boolean
   /**
    * agy's `WaitMsBeforeAsync`: past it, agy turns a command it waits on into a task and waits with
    * a timer (probe 6). Its updates don't say when, so the plugin only knows it may have happened.

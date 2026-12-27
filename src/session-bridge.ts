@@ -318,6 +318,8 @@ interface ActiveTurn {
   heldTimer?: ReturnType<typeof setTimeout>
   /** Checks whether the turn is held open only by commands agy probably made tasks (see armTaskCheck). */
   taskTimer?: ReturnType<typeof setTimeout>
+  /** agy's latest output is its own text ("text"), then that response's usage ("done"). */
+  replyState?: "text" | "done"
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
@@ -3699,14 +3701,52 @@ export class SessionBridgeManager {
     if (!this.holdsPromptOpen(s)) return
     const quietMs = Date.now() - (s.lastOutputAt ?? 0)
     if (quietMs < this.heldQuietMs) return this.armHeldCheck(s, turn, this.heldQuietMs - quietMs)
+    const holding = [...(s.commands?.values() ?? [])].filter((c) => c.background && !c.daemon)
+    // Tasks agy made of its own accord: it may still be writing its next step (a long tool call
+    // sends nothing until it is whole), so only a finished reply ends the turn before the long quiet.
+    const unfinished = holding.every((c) => c.handedOff) && turn.replyState !== "done"
+    if (unfinished && quietMs < this.taskQuietMs) return this.armHeldCheck(s, turn)
     if (
       !turn.controller || turn.activeNativeTools.size || turn.pendingMcpCalls.size || turn.dispatchedCallIds.size ||
       turn.awaitingDelivery?.size || turn.notes?.length || (s.approvalsWaiting ?? 0) > 0
     ) return this.armHeldCheck(s, turn)
     // The prompt goes on without a turn; nothing was cancelled, so nothing waits for it to settle.
     logTurnEvent("held-end", { sessionID: s.sessionID, quietMs, commands: this.commandsForLog(s) })
+    if (unfinished) {
+      this.closeOpenBlocks(turn)
+      this.addNote(turn, taskQuietNotice(holding, quietMs))
+    }
     s.settlingPrompt = undefined
     this.finalizeTurnStop(s, turn)
+  }
+
+  /**
+   * agy makes a command it waits on past `WaitMsBeforeAsync` a background task and says nothing
+   * about it: its prompt and the tool call stay open until the command ends. agy writing again is
+   * the proof, as it can only do so with the call's result in hand. The command's card closes,
+   * and a turn held open only by it ends as after /bg (see checkHeld).
+   */
+  private noteReply(s: BridgeSession, turn: ActiveTurn, update: AcpSessionUpdate): void {
+    const kind = update.sessionUpdate
+    if (kind === "usage_update") {
+      if (turn.replyState === "text") turn.replyState = "done"
+      return
+    }
+    if (kind === "tool_call" || kind === "tool_call_update") turn.replyState = undefined
+    if (kind !== "agent_message_chunk" && kind !== "agent_thought_chunk") return
+    turn.replyState = kind === "agent_message_chunk" ? "text" : undefined
+    if (s.subagent || turn.compacting || turn.abortedOnApiError || turn.subagents?.size) return
+    const now = Date.now()
+    const tasks = [...(s.commands?.values() ?? [])].filter((c) => mayBeTask(c, now))
+    if (!tasks.length) return
+    for (const command of tasks) {
+      command.background = true
+      command.handedOff = true
+      logTurnEvent("command-is-task", { id: command.id, afterMs: now - command.startedAt })
+      this.settleNativeTool(turn, command.id, { status: "background", message: "Still running in the background. It shows in Running now until it ends." })
+    }
+    this.publishCommands(s)
+    this.handOver(s, turn)
   }
 
   /** The commands agy waits on (not daemons, not in the background), if any. */
@@ -3894,6 +3934,7 @@ export class SessionBridgeManager {
     if (acpSessionId && s.acpSessionId && acpSessionId !== s.acpSessionId) return
     s.lastOutputAt = Date.now()
     this.trackCommand(s, update)
+    if (s.activeTurn) this.noteReply(s, s.activeTurn, update)
     if (s.activeTurn && !s.activeTurn.heldTimer) this.armHeldCheck(s, s.activeTurn)
     if (s.activeTurn && !s.activeTurn.taskTimer) this.armTaskCheck(s, s.activeTurn)
     // A held subagent turn: any word from agy (a command's end, its report) restarts the quiet wait.

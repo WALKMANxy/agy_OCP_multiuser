@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- A command Antigravity moved to the background still held the answer open until the command ended, or for 10 quiet minutes. Antigravity doesn't report the move, so the plugin now takes it from Antigravity writing again past the command's async threshold: the command's card closes, and once the reply is finished and Antigravity has been quiet for 15 seconds, the answer ends. The command keeps running and Antigravity's follow-up wakes the chat.
+
 ## 0.4.4 (2026-12-26)
 
 ### Fixed
