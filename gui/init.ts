@@ -260,7 +260,13 @@ function stoppedCommandsText(stopped: string[] | undefined): string {
   return `Stopped ${stopped.length === 1 ? "the command" : `${stopped.length} commands`} Antigravity was running: ${list}${more}.`
 }
 
-const agentsText = (n: number) => `${n} ${n === 1 ? "agent" : "agents"}`
+/** "1 command", "2 agents", "3 running" (both kinds): what Running now counts. */
+function runningText(items: AcpActivityItem[]): string {
+  const commands = items.filter((i) => i.kind === "command").length
+  const n = items.length
+  const noun = commands === n ? "command" : commands === 0 ? "agent" : ""
+  return noun ? `${n} ${noun}${n === 1 ? "" : "s"}` : `${n} running`
+}
 
 /**
  * Dedupes the pill's warm requests per session (a copy of createWarmGate in src/rpc.ts).
@@ -915,7 +921,7 @@ export default plugin.defineWindow((ctx) => {
             ui.box({ rotate: pop.runningOpen ? 90 : 0 }, [sectionTitle("▸", true)]),
             sectionTitle("Running now", true),
           ]),
-          sectionTitle(agentsText(items.length), true),
+          sectionTitle(runningText(items), true),
         ],
       ),
       ...(pop.runningOpen
@@ -1129,8 +1135,9 @@ export default plugin.defineWindow((ctx) => {
       const st = states.get(k)
       const activeMode: AcpMode = st?.mode ?? defaults.mode
       const cooldownActive = Boolean(st?.cooldownUntil && st.cooldownUntil > Date.now())
-      const count = activity.get(k)?.length ?? 0
-      const label = count ? `${agentsText(count)} · ${MODE_LABELS[activeMode]}` : MODE_LABELS[activeMode]
+      const running = activity.get(k) ?? []
+      const count = running.length
+      const label = count ? `${runningText(running)} · ${MODE_LABELS[activeMode]}` : MODE_LABELS[activeMode]
 
       let tone: Tone | undefined
       let status = "Standby"
@@ -1141,7 +1148,7 @@ export default plugin.defineWindow((ctx) => {
       else if (st?.connected) [tone, status] = ["success", "Connected"]
 
       const name = profileInfo(pid)?.name ?? "Antigravity ACP"
-      const baseTitle = `${name} - ${status}${count ? ` · ${agentsText(count)}` : ""}`
+      const baseTitle = `${name} - ${status}${count ? ` · ${runningText(running)}` : ""}`
 
       // Quota circle: the composer model's quota group, its most-used limit; yellow from 75%,
       // red from 90%, and the percent in the label from 75% ("82% · Auto").
