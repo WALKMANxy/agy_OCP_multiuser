@@ -3705,7 +3705,9 @@ export class SessionBridgeManager {
     // Tasks agy made of its own accord: it may still be writing its next step (a long tool call
     // sends nothing until it is whole), so only a finished reply ends the turn before the long quiet.
     const unfinished = holding.every((c) => c.handedOff) && turn.replyState !== "done"
-    if (unfinished && quietMs < this.taskQuietMs) return this.armHeldCheck(s, turn)
+    // Subagents too: agy's prompt stays open for them, and ending the turn would drop them from the
+    // live status while they work. agy doesn't report each one's end, so only the long quiet settles it.
+    if ((unfinished || turn.subagents?.size) && quietMs < this.taskQuietMs) return this.armHeldCheck(s, turn)
     if (
       !turn.controller || turn.activeNativeTools.size || turn.pendingMcpCalls.size || turn.dispatchedCallIds.size ||
       turn.awaitingDelivery?.size || turn.notes?.length || (s.approvalsWaiting ?? 0) > 0
@@ -3764,8 +3766,8 @@ export class SessionBridgeManager {
   /**
    * A command agy waits on past its `WaitMsBeforeAsync` is probably a task: agy waits on a timer
    * and keeps its prompt open until the command ends, and may never end it (a grep that runs on).
-   * A turn held open only by such commands, with nothing else open (no tool, subagent, relayed
-   * call or approval) and agy quiet for `taskQuietMs`, ends for OpenCode with a note; the command
+   * A turn held open only by such commands, with nothing else open (no tool, no subagent still
+   * launching, no relayed call or approval) and agy quiet for `taskQuietMs`, ends for OpenCode with a note; the command
    * runs on in the background and whatever agy says later comes as a wake-up. The wait is long,
    * after the silence notice, so a command agy really waits for isn't cut off.
    */
@@ -3791,9 +3793,11 @@ export class SessionBridgeManager {
     const quietMs = now - (s.lastOutputAt ?? 0)
     if (quietMs < this.taskQuietMs) return this.armTaskCheck(s, turn, this.taskQuietMs - quietMs)
     const waitedIds = new Set(waited.map((c) => c.id))
+    // A subagent agy only launched has no open call, and agy never reports its end: like a command in
+    // the background (see checkHeld), it doesn't hold the turn past the long quiet.
     const otherTools = [...turn.activeNativeTools.keys()].filter((id) => !waitedIds.has(id))
     if (
-      !turn.controller || otherTools.length || turn.subagents?.size || turn.pendingMcpCalls.size || turn.dispatchedCallIds.size ||
+      !turn.controller || otherTools.length || turn.pendingMcpCalls.size || turn.dispatchedCallIds.size ||
       turn.awaitingDelivery?.size || (s.approvalsWaiting ?? 0) > 0
     ) {
       logTurnEvent("task-hold-kept", { sessionID: s.sessionID, quietMs, otherTools, subagents: turn.subagents?.size ?? 0, pendingMcp: turn.pendingMcpCalls.size })

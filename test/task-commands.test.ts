@@ -140,6 +140,50 @@ describe("a command agy may have made a task", () => {
     }
   })
 
+  test("subagents still at work keep the turn, and themselves in the live status", async () => {
+    const { bridge, prompts, update } = makeHost({ heldQuietMs: 30, taskQuietMs: 5_000 })
+    try {
+      const turn = await step(bridge, [user("build it", "msg_u1")])
+      update(command("c1", "make", { WaitMsBeforeAsync: 10 }))
+      await tick(40)
+      update(chunk("Building in the background."))
+      // Launched after the command moved: the turn is held by the command, the subagent works on.
+      update(subagent("s1", "in_progress"))
+      update(chunk("A scout looks around."))
+      update(usage)
+      expect(await within(turn, 200)).toBe("hung")
+      expect(bridge.getActivity(SID).items.some((row) => row.kind === "subagent")).toBe(true)
+      prompts[0].resolve({ stopReason: "end_turn" })
+      await turn.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test.each(["before", "after"])("a subagent agy launched %s the command holds the turn past the short quiet, not past the long one", async (order) => {
+    const { bridge, update } = makeHost({ heldQuietMs: 30, taskQuietMs: 300 })
+    try {
+      const turn = await step(bridge, [user("build it", "msg_u1")])
+      // agy acknowledges the launch at once, and never reports the subagent's end.
+      const launch = () => {
+        update(subagent("s1", "in_progress"))
+        update(subagent("s1", "completed"))
+      }
+      if (order === "before") launch()
+      update(command("c1", "make", { WaitMsBeforeAsync: 10 }))
+      await tick(40)
+      update(chunk("Building in the background."))
+      if (order === "after") launch()
+      update(chunk("A scout looks around."))
+      update(usage)
+      expect(await within(turn, 150)).toBe("hung")
+      expect(bridge.getActivity(SID).items.some((row) => row.kind === "subagent")).toBe(true)
+      expect(await within(turn, 1_500)).not.toBe("hung")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("text before WaitMsBeforeAsync is no proof", async () => {
     const { bridge, prompts, update } = makeHost({ heldQuietMs: 30 })
     try {
