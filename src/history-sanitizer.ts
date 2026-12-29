@@ -970,10 +970,22 @@ export function recentEntries(recent: string): { role: "user" | "assistant"; tex
   return entries
 }
 
+/**
+ * Where the recent context OpenCode appends to a checkpoint starts, or -1. Only its own trailing
+ * block counts: right after the summary (the messages in it may hold the tag too).
+ */
+function recentStart(text: string): number {
+  if (!/<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text)) return -1
+  const joint = /<\/summary>\s*<recent-context>/.exec(text)
+  return joint ? joint.index + joint[0].length - "<recent-context>".length : text.lastIndexOf("<recent-context>")
+}
+
 /** The kept stretch of a checkpoint: its metadata's `recent`, else the `<recent-context>` in its text. */
 export function checkpointRecent(checkpoint: any): string | undefined {
   if (typeof checkpoint?.metadata?.recent === "string") return checkpoint.metadata.recent
-  return /<recent-context>\n?([\s\S]*?)\n?<\/recent-context>/.exec(plainMessageText(checkpoint))?.[1]
+  const text = plainMessageText(checkpoint)
+  const start = recentStart(text)
+  return start < 0 ? undefined : text.slice(start + "<recent-context>".length, text.lastIndexOf("</recent-context>")).replace(/^\n|\n$/g, "")
 }
 
 // OpenCode folds a user message in whole: its text, then only lines for attachments (never put
@@ -1023,7 +1035,7 @@ export function keptTailFromPrompts(
  * alone is too long, and the summary before it is cut instead.
  */
 function clipCheckpointLine(line: string, room: number): string {
-  const at = /<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(line) ? line.lastIndexOf("<recent-context>") : -1
+  const at = recentStart(line)
   if (at < 0) return `${line.slice(0, room)}${HANDOFF_TRUNCATION_MARKER}`
   const recent = line.slice(at)
   if (recent.length >= room) return `${HANDOFF_TRUNCATION_MARKER}${line.slice(line.length - room)}`
@@ -1176,7 +1188,7 @@ export function checkpointSummaryText(msg: any): string {
   const text = plainMessageText(msg)
   const start = text.indexOf("<summary>")
   // Only OpenCode's own trailing block counts: the checkpoint ends with it.
-  const trailing = /<\/recent-context>\s*<\/conversation-checkpoint>\s*$/.test(text) ? text.lastIndexOf("<recent-context>") : -1
+  const trailing = recentStart(text)
   let end = trailing >= 0 ? text.lastIndexOf("</summary>", trailing) : -1
   if (end <= start) end = text.lastIndexOf("</summary>")
   return text.slice(start + "<summary>".length, end).trim()
@@ -1407,7 +1419,8 @@ function previousDigest(checkpoint: any): { objective?: string; active?: string;
   const usable = (value: string | undefined) =>
     value && value !== "(none)" && !value.includes("<conversation-checkpoint>") && !value.startsWith("(see ") ? value : undefined
   const noteAt = summary.indexOf(COMPACTION_NOTE)
-  const context = (noteAt >= 0 ? summary.slice(noteAt + COMPACTION_NOTE.length) : summary.split(/^## Important Context$/m)[1] ?? "")
+  // A summary a model wrote is kept whole: its decisions and work state are in its other sections.
+  const context = (noteAt >= 0 ? summary.slice(noteAt + COMPACTION_NOTE.length) : summary)
     .replace(/^### (Earlier \(from the previous summary\)|Since the previous summary)$/gm, "")
     .trim()
   return { objective: usable(section("## Objective")), active: usable(section("### Active")), context: context || undefined }
