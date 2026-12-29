@@ -92,7 +92,7 @@ import {
 import { McpRelayServer, type McpCallToolResult, type McpToolDescriptor } from "./mcp-relay.js"
 import { acquireConversationLock, closeLockFd, LockHold } from "./conversation-lock.js"
 import { mapNativeTool } from "./native-tool-map.js"
-import { readAcpPreamble } from "./preamble.js"
+import { readAcpPreamble, TIMER_NOTE } from "./preamble.js"
 import { SESSION_SPAWN_TOOL, sessionLinkNote } from "./session-link.js"
 import { type AcpRunnerConfig } from "./profiles.js"
 import { resolveWslPowershell, wslRelayStdioServer } from "./wsl-stdio-bridge.js"
@@ -5895,11 +5895,12 @@ export class SessionBridgeManager {
         const sendPrompt = () => {
           if (s.pendingPreambleSessionId === acpSessionId) {
             s.pendingPreambleSessionId = undefined
-            // The owner's preamble, and the chat's OpenCode session when it has the session tools.
-            const sessionNote = s.codeModeEnabled && [...(s.contextSnapshot?.mcpSafeToOriginal.values() ?? [])].includes(SESSION_SPAWN_TOOL)
-              ? sessionLinkNote(s.sessionID)
-              : undefined
-            const preamble = [bridge.readPreamble(s.sessionID, s.cwd), sessionNote].filter((part) => part !== undefined).join("\n\n")
+            // The owner's preamble, the chat's OpenCode session when it has the session tools, and
+            // whose timers to use when it has OpenCode's.
+            const relayed = s.codeModeEnabled ? [...(s.contextSnapshot?.mcpSafeToOriginal.values() ?? [])] : []
+            const sessionNote = relayed.includes(SESSION_SPAWN_TOOL) ? sessionLinkNote(s.sessionID) : undefined
+            const timerNote = relayed.includes("execute") ? TIMER_NOTE : undefined
+            const preamble = [bridge.readPreamble(s.sessionID, s.cwd), sessionNote, timerNote].filter((part) => part !== undefined).join("\n\n")
             if (preamble) promptBlocks.unshift({ type: "text", text: preamble })
             void bridge.runPreambleDeliveredSet(s.sessionID, acpSessionId)
           }

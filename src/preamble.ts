@@ -3,6 +3,16 @@ import { homedir } from "node:os"
 import { join } from "node:path"
 import { stripUnsafeInternalLines, UNSAFE_INTERNAL_SIGNATURE } from "./history-sanitizer.js"
 
+/**
+ * Timers belong to OpenCode: agy's own `schedule` only fires while its process runs, and OpenCode
+ * shows nothing of it. Told to agy with the preamble, when it has OpenCode's `execute` tool.
+ */
+export const TIMER_NOTE = [
+  "To do something later or on a schedule (a reminder, a wake-up to check on work, a recurring job), use OpenCode's automation tools, not your own `schedule` tool:",
+  "in the `execute` tool, search({ query: \"automation\" }). OpenCode runs them and wakes this chat even when you aren't running.",
+  "A command you leave running in the background wakes this chat when it ends, so it needs no timer: end your turn instead of waiting for it.",
+].join(" ")
+
 const MAX_FILE_BYTES = 64 * 1024
 
 function readTemplate(file: string): string | undefined {

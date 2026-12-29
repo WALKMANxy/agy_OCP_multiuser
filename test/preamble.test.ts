@@ -218,6 +218,20 @@ test("a chat with the session tools is told its OpenCode session once, after the
   }
 })
 
+test("a chat with OpenCode's execute tool is told to use OpenCode's timers, not agy's own", async () => {
+  const { bridge, prompts, send } = mockBridge()
+  try {
+    await bridge.setCodeMode(sessionID, true)
+    bridge.updateContextSnapshot(sessionID, { systemText: "", agent: "build", tools: { execute: { description: "Code Mode" } } as any })
+    await send([user("first")])
+    await send([user("second")])
+    expect(prompts[0].blocks.at(-2)).toEqual(text(expect.stringContaining("not your own `schedule` tool") as any))
+    expect(prompts[1].blocks).toEqual([text("second")])
+  } finally {
+    await bridge.disposeAll()
+  }
+})
+
 test("no session note without the session tools", async () => {
   writeFileSync(preamblePath, "opening")
   const { bridge, prompts, send } = mockBridge()
