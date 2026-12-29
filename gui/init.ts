@@ -103,6 +103,8 @@ interface RemoveProfileOutput {
 const RPC_ID = "antigravity-acp"
 const ACP_PROVIDER_ID = "antigravity-acp"
 const ERROR_BACKOFF_MS = 10_000
+/** When a chat's first live-status request failed (plugins still loading): how soon it is tried again. */
+const ACTIVITY_RETRY_MS = [1_500, 5_000, 15_000]
 const QUOTA_STEP = 5
 
 const BUILTIN_PROFILE: AcpProfileInfo = {
@@ -521,7 +523,7 @@ export default plugin.defineWindow((ctx) => {
     )
   }
 
-  const refreshActivity = async (sid: string, pid: string, directory?: string) => {
+  const refreshActivity = async (sid: string, pid: string, directory?: string, attempt = 0) => {
     const k = stateKey(sid, pid)
     if (!sid || disposed || activityInFlight.has(k)) return
     activityRequested.add(k)
@@ -535,6 +537,10 @@ export default plugin.defineWindow((ctx) => {
         bump()
       }
     } catch {
+      const delay = ACTIVITY_RETRY_MS[attempt]
+      if (delay !== undefined && !activity.has(k)) setTimeout(() => {
+        if (!activity.has(k)) void refreshActivity(sid, pid, directory, attempt + 1)
+      }, delay)
     } finally {
       activityInFlight.delete(k)
     }

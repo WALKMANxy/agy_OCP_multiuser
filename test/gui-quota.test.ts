@@ -187,3 +187,24 @@ describe("2.6 GUI quota card", () => {
     expect(h.renderMenu()).toContain("40% used")
   })
 })
+
+describe("running agents and commands on the pill", () => {
+  const item = (id: string, kind: string, label = "x") => ({ id, kind, label, startedAt: 1, tools: 0 })
+
+  test("a first request that failed (plugins still loading) is made again", async () => {
+    const handlers = baseHandlers()
+    let asked = 0
+    handlers.getActivity = () => {
+      if (++asked === 1) throw new Error("not loaded yet")
+      return { items: [item("a", "subagent"), item("b", "subagent")] }
+    }
+    const h = await boot(handlers)
+    h.pillTitle()
+    await settle()
+    expect(h.pillTitle()).not.toContain("agents")
+    await new Promise((r) => setTimeout(r, 1_600))
+    await settle()
+    expect(asked).toBe(2)
+    expect(h.pillTitle()).toContain("2 agents")
+  })
+})
