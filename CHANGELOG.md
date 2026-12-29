@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- `session_send` can message sessions of other projects, by ID or title, not only the current project's. Sessions the chat isn't linked to still ask you first, and the prompt names the other project's folder. The receiving model is told the message comes from another project.
+- `session_list` can list every project's sessions (`all_projects`) and search titles (`search`).
+- `session_spawn` takes a reasoning effort with the model, as `provider/model#effort` (for example `codex-default/gpt-6.2-sol#high`). It used to fail with "Model unavailable".
+
+### Changed
+- Antigravity is told to use OpenCode's automations for reminders, wake-ups and recurring work, not its own `schedule` timers, which only fire while Antigravity runs. It is told once per Antigravity session, when the chat has OpenCode's `execute` tool.
+
+### Fixed
+- `session_send` by title could pick the wrong chat, or the calling chat itself, when a title only contained the name. An exact title now always wins, and the calling chat is never a partial match.
+- The pill could miss what was running in a chat opened while the plugins were still loading: its first request failed and wasn't made again. It is now retried.
+- With a command in the background and subagents at work, the answer could end after a few quiet seconds, and the subagents dropped out of the pill and Running now while they still worked. It now stays open for them (at most until 10 quiet minutes).
+- With a subagent launched before a command that never ends, the answer never ended either. It now ends after 10 quiet minutes, as with such a command alone.
+- The compaction digest kept only the last section of a summary another model had written, losing its decisions and work state. All of it now carries over, within the size limit.
+
 ## 0.4.5 (2026-12-27)
 
 ### Fixed
