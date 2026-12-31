@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.8 (2026-12-31)
 
 ### Fixed
 - The first message to a WSL profile while its distro was stopped could turn OpenCode tools off for the chat, with "could not locate Windows PowerShell": the check allowed 10 seconds, boot included. It now allows 60, and says so when the distro doesn't answer.
