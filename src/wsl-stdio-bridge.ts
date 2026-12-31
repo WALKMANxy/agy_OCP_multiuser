@@ -200,6 +200,10 @@ export function wslRelayStdioServer(
     ],
   }
 }
+
+/** The first command may have to boot the WSL VM and the distro, which can take well over 10 seconds. */
+const WSL_BOOT_TIMEOUT_MS = 60_000
+
 const PROBE_SCRIPT = "Add-Type -AssemblyName System.Net.Http; [Console]::Out.Write('ok')"
 
 /**
@@ -213,7 +217,7 @@ export function resolveWslPowershell(
 ): Promise<{ readonly path: string } | { readonly error: string }> {
   if (!isValidWslDistroName(distro)) return Promise.resolve({ error: `invalid WSL distro name ${JSON.stringify(distro)}` })
   const run = (args: string[], timeout: number) =>
-    new Promise<{ ok: boolean; stdout: string }>((resolve, reject) => {
+    new Promise<{ ok: boolean; timedOut: boolean; stdout: string }>((resolve, reject) => {
       execFile(
         "wsl.exe", ["-d", distro, "--exec", ...args],
         { windowsHide: true, timeout, encoding: "buffer", env: wslUtf8Env(env) },
@@ -221,12 +225,15 @@ export function resolveWslPowershell(
           const out = decodeWslOutput(stdout).trim()
           const startupError = err && wslStartupError(distro, decodeWslOutput(stderr), out)
           if (startupError) reject(startupError)
-          else resolve({ ok: !err, stdout: out })
+          else resolve({ ok: !err, timedOut: err?.killed === true, stdout: out })
         },
       )
     })
   return (async () => {
-    const located = await run(["wslpath", "-u", windowsPowershellPath(env)], 10_000)
+    const located = await run(["wslpath", "-u", windowsPowershellPath(env)], WSL_BOOT_TIMEOUT_MS)
+    if (located.timedOut) {
+      return { error: `WSL distro "${distro}" did not answer within ${WSL_BOOT_TIMEOUT_MS / 1000} seconds` }
+    }
     if (!located.ok || !located.stdout.startsWith("/")) {
       return { error: `could not locate Windows PowerShell from WSL distro "${distro}"` }
     }

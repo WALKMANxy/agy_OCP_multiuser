@@ -176,6 +176,23 @@ describe("WSL subprocess output", () => {
   })
 })
 
+describe("WSL cold start", () => {
+  test("the interop check gives a stopped distro time to boot, and says so when it never answers", async () => {
+    const execFile = spyOn(childProcess, "execFile").mockImplementation((...args: any[]) => {
+      args[3](Object.assign(new Error("timed out"), { killed: true, signal: "SIGTERM" }), Buffer.alloc(0), Buffer.alloc(0))
+      return {} as any
+    })
+    try {
+      expect(await resolveWslPowershell("Ubuntu", {})).toEqual({
+        error: 'WSL distro "Ubuntu" did not answer within 60 seconds',
+      })
+      expect((execFile.mock.calls[0]![2] as any).timeout).toBe(60_000)
+    } finally {
+      execFile.mockRestore()
+    }
+  })
+})
+
 describe("WSL startup failure", () => {
   test("Pure ACP reports a startup error from stdout once and lets a later turn try again", async () => {
     const bridge = makeBridge(false)
