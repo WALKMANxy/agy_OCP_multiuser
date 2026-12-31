@@ -226,6 +226,7 @@ describe("agy compacts at the checkpoint OpenCode applied", () => {
 async function withPluginHooks(
   body: (hooks: Map<string, (input: any) => Effect.Effect<void>>) => Effect.Effect<void, any, any>,
   storedContext?: () => readonly unknown[],
+  events: readonly unknown[] = [],
 ) {
   const hooks = new Map<string, (input: any) => Effect.Effect<void>>()
   const owner = spyOn(SessionBridgeManager.prototype, "checkpointOwner").mockResolvedValue("acp-1")
@@ -248,7 +249,7 @@ async function withPluginHooks(
       ...(storedContext ? { context: () => Effect.sync(storedContext) } : {}),
     },
     agent: { transform: () => Effect.void, reload: () => Effect.void },
-    event: { subscribe: () => Stream.empty },
+    event: { subscribe: () => Stream.fromIterable(events) },
     rpc: { register: () => Effect.succeed({ events: { emit: () => Effect.void } }) },
   }
   const previousConfigDir = process.env.OPENCODE_CONFIG_DIR
@@ -368,6 +369,132 @@ ${summary}
       expect(sent).toEqual(["/compact", "what is the code word?"])
     } finally {
       await bridge.disposeAll()
+    }
+  })
+
+  test("a wake-up OpenCode compacted for stays a wake-up: agy is sent nothing, least of all the checkpoint", async () => {
+    const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
+    const wake = `[Synthetic context]: ${WAKE_TEXT}`
+    const checkpoint = (recent: string) => ({
+      id: "msg_cp", role: "user", metadata: { keepID: "msg_u1", [AGY_COMPACTION_METADATA_KEY]: { profileId: PROFILE, acpSessionId: "acp-1" } },
+      content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nsummary\n</summary>\n\n<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>` }],
+    })
+    const requests: any[][] = []
+    await withPluginHooks((hooks) => Effect.gen(function* () {
+      for (const [recent, wakes] of [
+        [`[User]: go\n\n[Assistant]: standing by\n\n${wake}`, true],
+        [`[User]: go\n\n[Assistant tool call]: bash({})\n[Tool result]: "ok"\n\n${wake}`, true],
+        // Something is still to be answered: not the wake-up's request alone.
+        [`[Assistant]: standing by\n\n[User]: and this?\n\n${wake}`, false],
+        [`[Assistant]: standing by\n\n[Synthetic context]: <background-result>done</background-result>\n\n${wake}`, false],
+        [`[Assistant]: standing by\n\n${wake}\n\n[User]: hi`, false],
+      ] as const) {
+        const context: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [checkpoint(recent)] }
+        yield* hooks.get("context")!(context)
+        expect(context.messages.length).toBe(wakes ? 2 : 1)
+        if (wakes) requests.push(context.messages.map(({ id: _id, metadata: _metadata, ...message }: any) => message))
+      }
+    }))
+    const { bridge, sent } = makeBridge(async () => ({ stopReason: "end_turn" }))
+    try {
+      for (const request of requests) await run(bridge, request)
+      expect(sent).toEqual([])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a wake-up or /btw OpenCode compacted for with nothing kept beside the summary is still answered, and agy sent nothing", async () => {
+    const delivered = spyOn(SessionBridgeManager.prototype, "deliveredTo").mockImplementation(async () => (id: string) => id === "msg_u1")
+    const model = { providerID: PROFILE, modelID: "gemini-4-neon" }
+    const user = (id: string, text: string) => ({ id, role: "user", content: [{ type: "text", text }] })
+    const reply = { role: "assistant", content: [{ type: "text", text: "ok", providerMetadata: { [PROFILE]: { acp: true } } }] }
+    const requests: any[][] = []
+    try {
+      await withPluginHooks((hooks) => Effect.gen(function* () {
+        /** The request after compacting `messages`: only the checkpoint, as OpenCode stored it. */
+        const after = function* (messages: any[], recent = "") {
+          const compaction: any = { sessionID: SID, model, messages }
+          yield* hooks.get("compaction")!(compaction)
+          const { summary, metadata } = compaction.result
+          const kept = recent && `\n\n<recent-context>\n${recent}\n</recent-context>`
+          const context: any = { sessionID: SID, model, agent: "build", tools: {}, system: [], messages: [{
+            id: "msg_cp", role: "user", metadata,
+            content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\n${summary}\n</summary>${kept}\n</conversation-checkpoint>` }],
+          }] }
+          yield* hooks.get("context")!(context)
+          return context.messages
+        }
+        const base = [user("msg_u1", "go"), reply]
+        for (const [id, text] of [["msg_w1", WAKE_TEXT], ["msg_b1", "/btw is it running?"]]) {
+          for (const recent of ["", `[Assistant]: ok\n\n[User]: ${text}`]) {
+            if (recent) yield* hooks.get("prompt")!({ sessionID: SID, messageID: id, prompt: { text } })
+            const messages: any[] = yield* after([...base, user(id, text)], recent)
+            expect(messages.slice(1).map((message) => [message.id, message.content[0].text])).toEqual([[id, text]])
+            requests.push(messages.map(({ id: _id, metadata: _metadata, ...message }: any) => message))
+          }
+        }
+        // Already answered: nothing is left.
+        expect(yield* after([...base, user("msg_w1", WAKE_TEXT), reply])).toHaveLength(1)
+      }))
+    } finally {
+      delivered.mockRestore()
+    }
+    const { bridge, sent } = makeBridge(async () => ({ stopReason: "end_turn" }))
+    try {
+      for (const request of requests) await run(bridge, request)
+      expect(sent).toEqual([])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("a subagent's result OpenCode compacted for is put back after agy's own checkpoint: only when it is known, and agy hasn't had it", async () => {
+    const RESULT = "<background-result>\nRESULT-ALPHA\n</background-result>"
+    const { bridge, sent } = makeBridge(async () => ({ stopReason: "end_turn" }))
+    const after = (recent: string, sessionID = SID, profileId = PROFILE) => {
+      const messages: any[] = [{
+        id: "msg_cp", role: "user", metadata: { keepID: "msg_r1", [AGY_COMPACTION_METADATA_KEY]: { profileId, acpSessionId: "acp-1" } },
+        content: [{ type: "text", text: `<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nsummary\n</summary>\n\n<recent-context>\n${recent}\n</recent-context>\n</conversation-checkpoint>` }],
+      }]
+      bridge.restoreFoldedTail(sessionID, messages)
+      return messages.slice(1).map((message) => [message.id, message.content[0].text])
+    }
+    const result = `[User]: go\n\n[Assistant]: standing by\n\n[Synthetic context]: ${RESULT}`
+    try {
+      bridge.rememberPrompt(SID, { id: "msg_r1", text: RESULT, attachments: false })
+      expect(after(result)).toEqual([["msg_r1", RESULT]])
+      expect(after(`${result}\n\n[Synthetic context]: ${WAKE_TEXT}`)).toEqual([["msg_r1", RESULT]])
+      // What the user ran in the shell, and a changed folder, are no messages.
+      expect(after(`${result}\n\n[Shell]: ls\nREADME.md\n\n[User]: The working directory has been changed to D:\\other.`)).toEqual([["msg_r1", RESULT]])
+      expect(after(`${result}\n\n[Assistant tool call]: bash({})`)).toEqual([])
+      expect(after(result, SID, "antigravity-two")).toEqual([])
+      expect(after(result, "other")).toEqual([])
+      // Once agy was given it, never again.
+      const tagged = { role: "user", content: [{ type: "text", text: RESULT }], providerOptions: { antigravityAcp: { messageId: "msg_r1" } } }
+      await run(bridge, [tagged])
+      expect(sent.join()).toContain("RESULT-ALPHA")
+      expect(after(result)).toEqual([])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("subagent results and wake-ups are remembered from the inbox, which the prompt hook never sees", async () => {
+    const remembered: any[] = []
+    const remember = spyOn(SessionBridgeManager.prototype, "rememberPrompt").mockImplementation((sessionID, prompt) => void remembered.push([sessionID, prompt]))
+    const item = (id: string, type: string, payload: any) => ({ type: "session.inbox.enqueued", data: { sessionID: SID, inboxID: id, item: { type, delivery: "queue", payload } } })
+    try {
+      await withPluginHooks(() => Effect.promise(async () => {
+        const start = Date.now()
+        while (remembered.length < 2 && Date.now() - start < 2_000) await new Promise((resolve) => setTimeout(resolve, 5))
+      }), undefined, [item("msg_r1", "synthetic", { text: "RESULT" }), item("msg_u1", "user", { text: "typed" }), item("msg_r2", "synthetic", { text: "with a file", files: [{}] })])
+      expect(remembered).toEqual([
+        [SID, { id: "msg_r1", text: "RESULT", attachments: false }],
+        [SID, { id: "msg_r2", text: "with a file", attachments: true }],
+      ])
+    } finally {
+      remember.mockRestore()
     }
   })
 

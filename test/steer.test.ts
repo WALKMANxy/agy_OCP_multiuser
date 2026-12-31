@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { Effect, Stream } from "effect"
 import plugin from "../src/index.js"
 import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
-import { restoreMessageIds, withMessageIdMarker } from "../src/history-sanitizer.js"
+import { AGY_COMPACTION_METADATA_KEY, annotateOwnCheckpoint, restoreMessageIds, withMessageIdMarker } from "../src/history-sanitizer.js"
 
 let previousPreamble: string | undefined
 beforeEach(() => {
@@ -540,6 +540,110 @@ describe("messages delivered with a step agy doesn't have", () => {
       expect(prompts.map((p) => p.text)).toEqual(["go", "x", "<subagent result>"])
       update(chunk("got it"))
       prompts[2].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(texts(second.parts)).toEqual(["got it"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
+describe("messages delivered with a tool step around a compaction", () => {
+  const CHECKPOINT = "<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n\n<summary>\nsummary\n</summary>\n</conversation-checkpoint>"
+  const ownCheckpoint = () => {
+    const messages: any[] = [{ ...user(CHECKPOINT, "msg_cp"), id: "msg_cp", metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: "antigravity-acp", acpSessionId: "acp-steer" } } }]
+    annotateOwnCheckpoint(messages, "antigravity-acp")
+    const { id: _id, metadata: _metadata, ...checkpoint } = messages[0]
+    return checkpoint
+  }
+  const toolStep = (id: string) => [
+    { role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: "skill", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", toolCallId: id, toolName: "skill", output: { type: "text", value: "loaded" } }] },
+  ]
+  const answer = (text: string) => ({ role: "assistant", content: [{ type: "text", text, providerOptions: { "antigravity-acp": { acp: true } } }] })
+  const end = { stopReason: "end_turn" }
+  /** A chat whose agy compacts for a checkpoint and, still at it, calls an OpenCode tool. */
+  async function compactingChat() {
+    const host = makeBridge()
+    const { bridge, prompts } = host
+    bridge.updateContextSnapshot(SID, { systemText: "", agent: "build", tools: { skill: { description: "", input: { type: "object", properties: {} } } } })
+    const hello = await step(bridge, [user("hello", "msg_u0")])
+    prompts[0].resolve(end)
+    await hello.done
+    const base = [ownCheckpoint(), user("go", "msg_u1")]
+    const first = await step(bridge, base)
+    await tick(5)
+    expect(prompts.map((p) => p.text)).toEqual(["hello", "/compact"])
+    const relayed = (bridge as any).handleIncomingMcpCall(SID, "skill", {}, new AbortController().signal)
+    await first.done
+    const history = [...base, ...toolStep(first.parts.find((p) => p.type === "tool-call").toolCallId), user("<result 1>", "msg_r1"), user("<result 2>", "msg_r2")]
+    const second = await step(bridge, history)
+    await relayed
+    await tick(5)
+    expect(prompts).toHaveLength(2)
+    return { ...host, history, second }
+  }
+
+  test("subagent results that come while agy compacts reach it right after, once", async () => {
+    const { bridge, prompts, update, history, second } = await compactingChat()
+    try {
+      prompts[1].resolve(end)
+      await tick(5)
+      expect(prompts.slice(2).map((p) => p.text)).toEqual(["go", "<result 1><result 2>"])
+      prompts[2].resolve(end)
+      update(chunk("both in"))
+      prompts[3].resolve(end)
+      await second.done
+      expect(texts(second.parts)).toEqual(["both in"])
+      expect(finishes(second.parts)).toEqual(["end_turn"])
+      const third = await step(bridge, [...history, answer("both in"), user("next", "msg_u2")])
+      await tick(5)
+      expect(prompts.slice(4).map((p) => p.text)).toEqual(["next"])
+      prompts[4].resolve(end)
+      await third.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("stopped before the compaction ended, they go with the next message", async () => {
+    const { bridge, prompts, history, second } = await compactingChat()
+    try {
+      await bridge.handleInterrupt(SID, "Stopped")
+      await second.done.catch(() => {})
+      const third = await step(bridge, [...history, answer("partial"), user("continue", "msg_u2")])
+      await tick(5)
+      expect(prompts.at(-1)!.text).toBe("<result 1>\n\n<result 2>\n\ncontinue")
+      prompts.at(-1)!.resolve(end)
+      await third.done
+      const sent = prompts.length
+      const fourth = await step(bridge, [...history, answer("partial"), user("continue", "msg_u2"), answer("ok"), user("last", "msg_u3")])
+      await tick(5)
+      expect(prompts.slice(sent).map((p) => p.text)).toEqual(["last"])
+      prompts.at(-1)!.resolve(end)
+      await fourth.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("OpenCode folding the turn's own message into a checkpoint mid-turn doesn't lose a new one, nor repeat an old one", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      bridge.updateContextSnapshot(SID, { systemText: "", agent: "build", tools: { skill: { description: "", input: { type: "object", properties: {} } } } })
+      const hello = await step(bridge, [user("hello", "msg_u0")])
+      prompts[0].resolve(end)
+      await hello.done
+      const first = await step(bridge, [user("hello", "msg_u0"), answer("hi"), user("go", "msg_u1")])
+      const relayed = (bridge as any).handleIncomingMcpCall(SID, "skill", {}, new AbortController().signal)
+      await first.done
+      const second = await step(bridge, [ownCheckpoint(), user("hello", "msg_u0"), ...toolStep(first.parts.find((p) => p.type === "tool-call").toolCallId), user("<result 1>", "msg_r1")])
+      await relayed
+      await tick(5)
+      expect(prompts.map((p) => p.text)).toEqual(["hello", "go", "<result 1>"])
+      prompts[1].resolve(end)
+      update(chunk("got it"))
+      prompts[2].resolve(end)
       await second.done
       expect(texts(second.parts)).toEqual(["got it"])
     } finally {

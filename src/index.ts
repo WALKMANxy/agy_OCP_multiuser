@@ -12,6 +12,7 @@ import {
   findUnansweredForeignCheckpoint,
   hasUnseenNonAcpAssistantHistory,
   summaryTailForAgy,
+  unansweredPluginMessages,
   summarizeTitleFromMessages,
   sanitizeForAcpModel,
   hasAcpHostedParts,
@@ -428,6 +429,7 @@ export default Plugin.define({
             if (checkpointWithoutOwnership(input.messages as any[])) {
               restoreCheckpointOwnership(input.messages as any[], yield* readStoredContext(input.sessionID))
             }
+            rt.bridge.restoreFoldedTail(input.sessionID, input.messages as any[])
             sanitizeForAcpModel(input.messages as any[])
             // Marks an unanswered foreign checkpoint inside this request's own prompt, so
             // doStream decides the handoff for exactly this request.
@@ -506,11 +508,13 @@ export default Plugin.define({
           if (seen && owner) {
             yield* Effect.promise(() => rt.bridge.rememberOwnedSummary(input.sessionID, summary, owner, seen.pending, seen.tail).catch(() => undefined))
           }
+          // A wake-up or /btw is no message of agy's: noted, or nothing would follow the checkpoint.
+          const left = unansweredPluginMessages(messages)
           input.result = {
             summary,
             // Marked here only with no messages to put back: the restore puts them back otherwise.
             ...(seen && seen.tail.length === 0
-              ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId, ...(owner ? { acpSessionId: owner } : {}) } } }
+              ? { metadata: { [AGY_COMPACTION_METADATA_KEY]: { profileId: providerId, ...(owner ? { acpSessionId: owner } : {}), ...(left.length ? { left } : {}) } } }
               : {}),
           }
         }),
@@ -756,6 +760,11 @@ export default Plugin.define({
               const sid = evt?.data?.sessionID
               if (typeof sid !== "string" || sid.length === 0) {
                 return Effect.void
+              }
+              // These never pass the `prompt` hook (see there): remembered from here.
+              const queued = evt.type === "session.inbox.enqueued" && evt.data.item?.type === "synthetic" ? evt.data.item.payload : undefined
+              if (typeof queued?.text === "string" && typeof evt.data.inboxID === "string") {
+                for (const rt of runtimes.values()) rt.bridge.rememberPrompt(sid, { id: evt.data.inboxID, text: queued.text, attachments: Boolean(queued.files?.length) })
               }
               // A deleted chat reaches every profile, open here or not: its stored data goes too.
               const targets = [...runtimes.values()].filter((rt) => evt.type === "session.deleted" || rt.bridge.hasSession(sid))

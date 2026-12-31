@@ -962,12 +962,54 @@ export interface RecordedPrompt {
   readonly attachments: boolean
 }
 
-/** The checkpoint's kept stretch, as OpenCode folds it in: `[User]: ...` / `[Assistant]: ...` entries. */
+/**
+ * The checkpoint's kept stretch, as OpenCode folds it in: `[User]: ...` / `[Assistant]: ...` entries,
+ * whole. Subagent results, other sessions' messages and the plugin's wake-ups are `[Synthetic
+ * context]`: input like the user's. Tool calls and results count as the model's output; what the user
+ * ran in the shell, and a changed folder, are neither.
+ */
 export function recentEntries(recent: string): { role: "user" | "assistant"; text: string }[] {
-  const parts = recent.split(/^\[(User|Assistant)\]: ?/m).slice(1)
+  const parts = recent.split(/^\[(User|Assistant|Assistant tool call|Tool result|Tool error|Synthetic context|Shell)\]: ?/m).slice(1)
   const entries: { role: "user" | "assistant"; text: string }[] = []
-  for (let i = 0; i + 1 < parts.length; i += 2) entries.push({ role: parts[i] === "User" ? "user" : "assistant", text: parts[i + 1].trim() })
+  for (let i = 0; i + 1 < parts.length; i += 2) {
+    const text = parts[i + 1].trim()
+    if (parts[i] === "Shell" || (parts[i] === "User" && /^The working directory has been changed to [^\n]*\.$/.test(text))) continue
+    entries.push({ role: parts[i] === "User" || parts[i] === "Synthetic context" ? "user" : "assistant", text })
+  }
   return entries
+}
+
+/** A wake-up, /btw or /bg a compaction left unanswered, as the plugin puts it back. */
+export interface PluginMessage {
+  readonly id?: string
+  readonly text: string
+}
+
+/** Compaction hook: the plugin's own messages after the last reply, still to be answered. */
+export function unansweredPluginMessages(messages: readonly any[]): PluginMessage[] {
+  return messages.slice(messages.findLastIndex((message) => message?.role === "assistant" || message?.role === "tool") + 1).flatMap((message) => {
+    const text = plainMessageText(message)
+    const id = messageIdOf(message)
+    return message?.role === "user" && isPluginUserText(text) ? [{ ...(id === undefined ? {} : { id }), text }] : []
+  })
+}
+
+/**
+ * The same from the checkpoint: its kept stretch's text (IDs from the recorded prompts), or, when
+ * OpenCode kept nothing, what the compaction hook noted on it (`left`).
+ */
+export function foldedPluginMessages(checkpoint: any, prompts: readonly RecordedPrompt[]): PluginMessage[] {
+  const entries = recentEntries(checkpointRecent(checkpoint) ?? "")
+  if (entries.length === 0) {
+    const left = checkpoint?.metadata?.[AGY_COMPACTION_METADATA_KEY]?.left
+    return Array.isArray(left) ? left.filter((message) => typeof message?.text === "string" && isPluginUserText(message.text)) : []
+  }
+  const trailing = entries.slice(entries.findLastIndex((entry) => entry.role === "assistant") + 1)
+  if (!trailing.every((entry) => isPluginUserText(entry.text))) return []
+  return trailing.map(({ text }) => {
+    const id = prompts.findLast((prompt) => keptAs(prompt.text, text))?.id
+    return { ...(id === undefined ? {} : { id }), text }
+  })
 }
 
 /**

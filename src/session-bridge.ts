@@ -81,6 +81,7 @@ import {
   isSlashCommand,
   skipNonReply,
   checkpointRecent,
+  foldedPluginMessages,
   keptTailFromPrompts,
   type RecordedPrompt,
   messageIdOf,
@@ -345,6 +346,8 @@ interface ActiveTurn {
   deliveredSteers?: Set<string>
   /** Of those, the ones the current step still ends for, at its first safe boundary. */
   handOverDue?: Set<string>
+  /** The latest request that brought new messages while agy compacted: they go to agy right after. */
+  heldRequest?: LanguageModelV3CallOptions
   /** The step ended for a steered message: OpenCode's next request continues this turn. */
   detachedForSteer?: boolean
   steerAttachTimer?: ReturnType<typeof setTimeout>
@@ -434,6 +437,11 @@ interface BridgeSession {
   compactedCheckpoint?: string
   /** Inbox IDs of messages steered into agy (bounded): a request for one never re-sends it. */
   steeredMessages?: Set<string>
+  /**
+   * Messages OpenCode delivered while agy compacted. Behind a tool step, the next turn wouldn't look
+   * for them (missedUserMessages): those agy never got (Stop, or agy's exit, came first) go with it.
+   */
+  heldInput?: Set<string>
   /**
    * agy's shell commands still running, by tool call ID. They belong to the chat, not to a turn:
    * a background one outlives the turn that started it, until agy reports its end.
@@ -629,6 +637,10 @@ function userMessageIds(options: LanguageModelV3CallOptions): string[] {
   const header = options.headers?.["x-opencode-user-message-id"]
   if (typeof header === "string" && header && !ids.includes(header)) ids.push(header)
   return ids
+}
+
+function latestUserMessage(prompt: LanguageModelV3CallOptions["prompt"]): LanguageModelV3CallOptions["prompt"][number] | undefined {
+  return prompt.findLast((message) => message.role === "user")
 }
 
 /** The ID of the request's latest user message, if known. */
@@ -4801,10 +4813,11 @@ export class SessionBridgeManager {
   /**
    * Messages OpenCode delivered with a step of a running turn that agy doesn't have (sent while it
    * worked but not steered: with files, or refused): sent to agy now, in the same turn, told
-   * apart by their IDs. A turn agy already ended continues with them in the same reply.
+   * apart by their IDs. A turn agy already ended continues with them in the same reply. While agy
+   * compacts they are held: OpenCode delivers them only once, and nothing else would send them.
    */
   private admitNewInput(s: BridgeSession, turn: ActiveTurn, options: LanguageModelV3CallOptions): void {
-    if (!turn.userMessageId || !turn.watchPrompt || turn.promptError || turn.abortedOnApiError || turn.compacting) return
+    if (!turn.watchPrompt || turn.promptError || turn.abortedOnApiError) return
     const proc = s.proc
     const acpSessionId = s.acpSessionId
     if (!proc || proc.isClosed || !acpSessionId || s.activeTurn !== turn) return
@@ -4813,19 +4826,23 @@ export class SessionBridgeManager {
       const id = message.role === "user" ? (message.providerOptions as any)?.antigravityAcp?.messageId : undefined
       return typeof id === "string" ? id : undefined
     }
-    const own = prompt.findIndex((message) => tagged(message) === turn.userMessageId)
-    // Without the turn's own message, what is new can't be told: left alone.
-    if (own < 0) {
-      logTurnEvent("admit-no-own", { sessionID: s.sessionID, own: turn.userMessageId })
-      return
-    }
-    const fresh = prompt.slice(own + 1).filter((message) => {
+    const own = turn.userMessageId ? prompt.findIndex((message) => tagged(message) === turn.userMessageId) : -1
+    // Without the turn's own message (OpenCode folded it into a checkpoint meanwhile), what is new
+    // is what follows the checkpoint, or else the last output, and agy wasn't given.
+    const checkpoint = own < 0 ? prompt.findLastIndex(isCheckpointMessage) : -1
+    const start = own >= 0 ? own : checkpoint >= 0 ? checkpoint : prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool")
+    const fresh = prompt.slice(start + 1).filter((message) => {
       const id = tagged(message)
-      return id !== undefined && !s.steeredMessages?.has(id) && !turn.deliveredSteers?.has(id) && !isCheckpointMessage(message) &&
+      return id !== undefined && (own >= 0 || !this.wasDelivered(s.sessionID, id)) && !s.steeredMessages?.has(id) && !turn.deliveredSteers?.has(id) && !isCheckpointMessage(message) &&
         !isPluginUserText(plainMessageText(message))
     })
-    logTurnEvent("admit", { sessionID: s.sessionID, fresh: fresh.map((message) => tagged(message)!), after: prompt.length - own - 1 })
+    logTurnEvent("admit", { sessionID: s.sessionID, fresh: fresh.map((message) => tagged(message)!), after: prompt.length - start - 1, own: own >= 0, held: Boolean(turn.compacting) })
     if (fresh.length === 0) return
+    if (turn.compacting) {
+      turn.heldRequest = options
+      s.heldInput = new Set(fresh.map((message) => tagged(message)!))
+      return
+    }
     const attachments = this.attachmentOptions(s.sessionID, proc)
     const blocks = fresh.flatMap((message) => buildThinAcpPromptBlocks([message], attachments))
     let pending: Promise<AcpPromptResult>
@@ -5155,6 +5172,22 @@ export class SessionBridgeManager {
         [AGY_COMPACTION_METADATA_KEY]: { profileId: this.profileId, acpSessionId: record.acpSessionId, checkpointId: checkpoint.id ?? `summary-${hash}` },
       },
     }
+  }
+
+  /**
+   * What OpenCode compacted the chat for (a wake-up, a subagent's result) is folded into the
+   * checkpoint, and agy was then sent the whole checkpoint as its message. Put back after it, agy gets
+   * just that. A wake-up or /btw alone is that request again: the plugin answers it and sends agy
+   * nothing (agy compacts with the next message). Messages only when they are known for certain.
+   */
+  restoreFoldedTail(sessionID: string, messages: any[]): void {
+    const checkpoint = messages.findLast((message) => message?.role !== "system")
+    if (!checkpoint || !isCheckpointMessage(checkpoint)) return
+    const prompts = this.recordedPrompts.get(sessionID) ?? []
+    const plugin = foldedPluginMessages(checkpoint, prompts)
+    if (plugin.length) return void messages.push(...plugin.map(({ id, text }) => ({ ...(id === undefined ? {} : { id }), role: "user", content: [{ type: "text", text }] })))
+    if (checkpoint.metadata?.[AGY_COMPACTION_METADATA_KEY]?.profileId !== this.profileId) return
+    messages.push(...keptTailFromPrompts(checkpointRecent(checkpoint), prompts, [], (id) => this.wasDelivered(sessionID, id)) ?? [])
   }
 
   /**
@@ -5840,6 +5873,18 @@ export class SessionBridgeManager {
         const missed = !needsHandoff && !freshHandoff && !catchUp
           ? missedUserMessages(options.prompt, (id) => bridge.wasDelivered(sessionID, id))
           : []
+        const heldInput = s.heldInput
+        const newest = latestUserMessage(options.prompt)
+        if (heldInput && !(newest && isSlashCommand(plainMessageText(newest)))) {
+          s.heldInput = undefined
+          // A handoff or catch-up carries them as text.
+          if (!needsHandoff && !freshHandoff && !catchUp) {
+            missed.unshift(...options.prompt.filter((m) => {
+              const id = m.role === "user" && m !== newest ? messageIdOf(m) : undefined
+              return id !== undefined && heldInput.has(id) && !bridge.wasDelivered(sessionID, id) && !missed.includes(m)
+            }))
+          }
+        }
         const thinBlocks = needsHandoff || freshHandoff || catchUp
           ? undefined
           : buildThinAcpPromptBlocks(options.prompt, attachments, missed)
@@ -6142,7 +6187,12 @@ export class SessionBridgeManager {
           s.pendingFreshHandoff = undefined
           if (compactFor === undefined) return sendPrompt()
           void bridge.compactForCheckpoint(s, turn, proc, acpSessionId, compactFor).then(() => {
-            if (s.activeTurn === turn && !bridge.disposed && s.proc === proc && !proc.isClosed && s.acpSessionId === acpSessionId) sendPrompt()
+            if (s.activeTurn === turn && !bridge.disposed && s.proc === proc && !proc.isClosed && s.acpSessionId === acpSessionId) {
+              sendPrompt()
+              const held = turn.heldRequest
+              turn.heldRequest = undefined
+              if (held) bridge.admitNewInput(s, turn, held)
+            }
           })
         })
 
