@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- Subagent results, or messages from you or another session, that arrived while Antigravity was compacting never reached it, so it could wait for finished subagents indefinitely. They now go to it as soon as the compaction ends; if you stop it first, they go with your next message.
+- The same happened when OpenCode compacted the chat in the middle of a turn and folded that turn's own message into the checkpoint.
+- When OpenCode compacted the chat because of a wake-up (background work ended), Antigravity compacted at once and was sent the whole checkpoint as if you had written it. The wake-up now only shows what Antigravity said, without a turn. A `/btw` or `/bg` that set off the compaction was lost the same way, and is now answered.
+- When a subagent's result or another session's message set off the compaction, Antigravity got the whole checkpoint with it. It now gets just that message.
+
 ## 0.4.6 (2026-12-29)
 
 ### Added
