@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.7 (2026-12-31)
 
 ### Fixed
 - Subagent results, or messages from you or another session, that arrived while Antigravity was compacting never reached it, so it could wait for finished subagents indefinitely. They now go to it as soon as the compaction ends; if you stop it first, they go with your next message.
