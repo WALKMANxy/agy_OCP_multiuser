@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- The first message to a WSL profile while its distro was stopped could turn OpenCode tools off for the chat, with "could not locate Windows PowerShell": the check allowed 10 seconds, boot included. It now allows 60, and says so when the distro doesn't answer.
+- A chat that lost its OpenCode tools to a failed WSL check stayed without them until OpenCode restarted. The check now runs again with your next messages (at most once a minute), and the tools come back when it passes, unless you turned them off yourself. It waits while Antigravity still has commands running in the background.
+
 ## 0.4.7 (2026-12-31)
 
 ### Fixed

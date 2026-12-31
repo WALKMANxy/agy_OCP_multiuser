@@ -266,6 +266,29 @@ async function withPluginHooks(
   }
 }
 
+describe("context hook", () => {
+  test("tools the retry turns back on are in that same request", async () => {
+    let on = false
+    const retry = spyOn(SessionBridgeManager.prototype, "retryCodeMode").mockImplementation(async () => { on = true })
+    const state = spyOn(SessionBridgeManager.prototype, "getState").mockImplementation(() => ({ codeModeEnabled: on }) as any)
+    try {
+      await withPluginHooks((hooks) => Effect.gen(function* () {
+        const context: any = {
+          sessionID: SID, model: { providerID: PROFILE, modelID: "gemini-4-neon" }, agent: "build", system: [],
+          tools: { read: { description: "Read", input: { type: "object" } } },
+          messages: [{ id: "msg_u1", role: "user", content: [{ type: "text", text: "hi" }] }],
+        }
+        yield* hooks.get("context")!(context)
+        expect(retry).toHaveBeenCalledWith(SID)
+        expect(Object.keys(context.tools)).toContain("read")
+      }))
+    } finally {
+      retry.mockRestore()
+      state.mockRestore()
+    }
+  })
+})
+
 describe("compaction hook", () => {
   test("a checkpoint the host replays without its metadata is still this profile's own, and agy compacts once", async () => {
     const model = { providerID: PROFILE, modelID: "gemini-4-neon" }

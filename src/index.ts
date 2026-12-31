@@ -442,6 +442,8 @@ export default Plugin.define({
             input.messages = input.messages.map((message: any) =>
               message.role === "user" ? withMessageIdMarker(message) : message,
             ) as any
+            // Tools a failed WSL check turned off come back here, before the tools are picked below.
+            yield* Effect.promise(() => rt.bridge.retryCodeMode(input.sessionID))
             rt.bridge.updateContextSnapshot(input.sessionID, {
               systemText: "",
               agent: input.agent,

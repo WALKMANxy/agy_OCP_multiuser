@@ -1306,6 +1306,31 @@ export class SessionBridgeManager {
     if (!relay.ok && s.codeModeEnabled) this.applyCodeModeFallback(s, relay.reason ?? "relay unavailable")
   }
 
+  /**
+   * Undoes an automatic fallback (never the user's own choice) once the relay check passes.
+   * Called from the context hook, before it picks the request's tools: OpenCode runs agy's
+   * calls with those, so they must match what agy is given. Never throws.
+   */
+  async retryCodeMode(sessionID: string): Promise<void> {
+    const s = this.sessions.get(sessionID)
+    if (!s || this.runner.type !== "wsl") return
+    // New tools need a new agy session, which would stop the commands this one still runs.
+    const eligible = () =>
+      !s.codeModeEnabled && s.codeModeFallbackReason !== undefined && !s.activeTurn && !s.commands?.size
+    if (!eligible()) return
+    const generation = s.codeModeGeneration ?? 0
+    // A distro that cannot start is reported by the turn itself.
+    const relay = await this.ensureWslRelayReachable().catch(() => ({ ok: false }))
+    if (!relay.ok || (s.codeModeGeneration ?? 0) !== generation || !eligible()) return
+    s.codeModeEnabled = true
+    s.codeModeFallbackReason = undefined
+    if (s.contextSnapshot) {
+      s.contextSnapshot = { ...s.contextSnapshot, ...relayedTools(s.contextSnapshot.tools, true, this.profileId) }
+    }
+    // ensureAcpSession sees the changed tool set and opens a session with it, history included.
+    this.notifyChanged(s.sessionID)
+  }
+
   getModels(): readonly AcpDiscoveredModel[] {
     return this.catalog
   }
@@ -1837,7 +1862,15 @@ export class SessionBridgeManager {
     // Compared against the effective value (current defaults if unlocked), then locked.
     const s = this.getOrCreateSession(sessionID, true)
     // Setting the value it already has changes nothing: no reset, no rebuild.
-    if (s.codeModeEnabled === codeModeEnabled) return this.getState(sessionID)
+    if (s.codeModeEnabled === codeModeEnabled) {
+      // Off by choice now, not by a failed check: the next turn must not turn it back on.
+      if (!codeModeEnabled && s.codeModeFallbackReason !== undefined) {
+        s.codeModeFallbackReason = undefined
+        s.codeModeGeneration = (s.codeModeGeneration ?? 0) + 1
+        this.notifyChanged(sessionID)
+      }
+      return this.getState(sessionID)
+    }
     s.codeModeEnabled = codeModeEnabled
     s.codeModeFallbackReason = undefined
     s.codeModeGeneration = (s.codeModeGeneration ?? 0) + 1

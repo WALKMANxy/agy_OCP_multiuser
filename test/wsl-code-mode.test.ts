@@ -177,6 +177,52 @@ describe("Code Mode on WSL profiles", () => {
     await env.bridge.disposeAll()
   })
 
+  test("a chat that lost its tools to a failed check gets them back on a later message, with its history", async () => {
+    const env = makeWslBridge({ ok: false })
+    await turn(env.bridge, "ses-auto", "one")
+    expect(env.bridge.getState("ses-auto").codeModeEnabled).toBe(false)
+    env.interop.ok = true
+    // Within a minute the failure is still cached: no new check, no tools yet.
+    await env.bridge.retryCodeMode("ses-auto")
+    await turn(env.bridge, "ses-auto", "two")
+    expect(env.checks).toHaveLength(1)
+    expect(env.newSessionParams).toHaveLength(1)
+    ;(env.bridge as any).wslRelayCheck.at = 0
+    await env.bridge.retryCodeMode("ses-auto")
+    await turn(env.bridge, "ses-auto", "three")
+    const state = env.bridge.getState("ses-auto")
+    expect(state.codeModeEnabled).toBe(true)
+    expect(state.lastError).toBeNull()
+    expect(env.newSessionParams).toHaveLength(2)
+    expect(env.newSessionParams[1].mcpServers[0].command).toBe(PS_WSL_PATH)
+    // Back to normal: the next turn neither checks nor opens a session again.
+    await env.bridge.retryCodeMode("ses-auto")
+    await turn(env.bridge, "ses-auto", "four")
+    expect(env.checks).toHaveLength(2)
+    expect(env.newSessionParams).toHaveLength(2)
+    await env.bridge.disposeAll()
+  })
+
+  test("the retry leaves alone a chat whose tools the user turned off, or that still runs commands", async () => {
+    const env = makeWslBridge({ ok: false })
+    await turn(env.bridge, "ses-off")
+    await turn(env.bridge, "ses-cmd")
+    env.interop.ok = true
+    ;(env.bridge as any).wslRelayCheck.at = 0
+    await env.bridge.setCodeMode("ses-off", false)
+    expect(env.bridge.getState("ses-off").lastError).toBeNull()
+    const s = (env.bridge as any).sessions.get("ses-cmd")
+    s.commands = new Map([["c1", {}]])
+    await env.bridge.retryCodeMode("ses-cmd")
+    s.commands = undefined
+    await env.bridge.retryCodeMode("ses-off")
+    await turn(env.bridge, "ses-off", "two")
+    expect(env.bridge.getState("ses-off").codeModeEnabled).toBe(false)
+    expect(env.bridge.getState("ses-cmd").codeModeEnabled).toBe(false)
+    expect(env.checks).toHaveLength(1)
+    await env.bridge.disposeAll()
+  })
+
   test("a check finishing after disposal leaves no listener", async () => {
     let release!: () => void
     const gate = new Promise<void>((r) => (release = r))
