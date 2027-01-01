@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.9 (2027-01-01)
 
 ### Changed
 - A message with files or images sent while Antigravity works now reaches it during its turn, like a text message, instead of once the turn ends. So does a message sent while it compacts, right after.
