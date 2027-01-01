@@ -10,6 +10,8 @@
 - Chats could be compacted too early after long turns: the turn's output was added to a context size that already held it.
 - When OpenCode compacted the chat in the middle of a turn, the answers of OpenCode tools that had just run (a subagent's result, your reply to a question) could be lost. They are now kept as soon as each tool ends.
 - A switch to this plugin's models right after a compaction could lose the whole summary when the recent messages OpenCode keeps were long. The summary now keeps part of the room.
+- A `/btw` answer that came after Antigravity's own could be lost when OpenCode had just handed over another message. The reply now waits for it, unless you press Stop.
+- A long handoff to this plugin's models could drop the newest part of the summary, and an emoji cut in two could end up in it.
 
 ## 0.4.8 (2026-12-31)
 
