@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- A message with files or images sent while Antigravity works now reaches it during its turn, like a text message, instead of once the turn ends. So does a message sent while it compacts, right after.
+
+### Fixed
+- OpenCode 2.7 treats a reply step that showed nothing as an empty answer and asks for a visible one. With a message just sent, that stopped the running turn. Steps no longer end empty, and that request no longer stops a running turn.
+- Chats could be compacted too early after long turns: the turn's output was added to a context size that already held it.
+- When OpenCode compacted the chat in the middle of a turn, the answers of OpenCode tools that had just run (a subagent's result, your reply to a question) could be lost. They are now kept as soon as each tool ends.
+- A switch to this plugin's models right after a compaction could lose the whole summary when the recent messages OpenCode keeps were long. The summary now keeps part of the room.
+
 ## 0.4.8 (2026-12-31)
 
 ### Fixed
