@@ -493,7 +493,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
-  test("a compaction that hides a tool's result from the next request doesn't lose it", async () => {
+  for (const command of [undefined, "/bg"]) test(`a compaction that hides a tool's result from the next request doesn't lose it${command ? `, though ${command} comes with it` : ""}`, async () => {
     let settle!: (value: any) => void
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: () => ({
@@ -521,7 +521,7 @@ describe("SessionBridgeManager native ACP tool results", () => {
       bridge.captureToolResult("relay-test", { id: b.toolCallId, status: "error", error: { message: "boom" } })
       bridge.captureToolResult("relay-test", { id: "not-ours", status: "completed", result: { content: "x" } })
       // OpenCode applied a summary it had ready: the request has only the checkpoint.
-      const next = (await lm.doStream({ prompt: [text("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>")], headers } as any)).stream
+      const next = (await lm.doStream({ prompt: [text("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>"), ...(command ? [text(command)] : [])], headers } as any)).stream
       expect(await Promise.all(answers)).toEqual([
         { content: [{ type: "text", text: "as it ended" }], isError: false },
         { content: [{ type: "text", text: "boom" }], isError: true },

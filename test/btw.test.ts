@@ -77,6 +77,56 @@ describe("/btw: ask without interrupting", () => {
     }
   })
 
+  test("with Send now: an answer that comes after agy's own still shows, in the reply OpenCode's delivery goes on in", async () => {
+    const { bridge, prompts, update } = makeHost()
+    try {
+      const turn = await step(bridge, [user("run the tests", "msg_u1")])
+      bridge.requestDelivery(SID, "msg_f1")
+      update(chunk("Running them."))
+      await turn.done
+      expect(bridge.steerSession(SID, "msg_b1", "/btw how long is left?")).toBe(true)
+      await tick()
+      const next = await step(bridge, [user("run the tests", "msg_u1"), reply("Running them."), user("and lint", "msg_f1"), user("/btw how long is left?", "msg_b1")])
+      update(chunk("Done."))
+      for (const prompt of prompts.filter((p) => p.sid === ACP)) prompt.resolve({ stopReason: "end_turn" })
+      await tick(20)
+      update(chunk("About a minute."), "fork-1")
+      prompts.find((p) => p.sid === "fork-1")!.resolve({ stopReason: "end_turn" })
+      await next.done
+      expect(texts(next.parts)).toEqual(["Done.", "/btw how long is left?\n\nAbout a minute."])
+      expect(finishes(next.parts)).toEqual(["end_turn"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  for (const how of ["Stop", "failure", "Stop while only the side answer is out"] as const) test(`with Send now: a reply that ends by ${how} doesn't wait for the side answer`, async () => {
+    const { bridge, prompts, update } = makeHost()
+    try {
+      const turn = await step(bridge, [user("run the tests", "msg_u1")])
+      bridge.requestDelivery(SID, "msg_f1")
+      update(chunk("Running them."))
+      await turn.done
+      expect(bridge.steerSession(SID, "msg_b1", "/btw how long is left?")).toBe(true)
+      await tick()
+      const abort = new AbortController()
+      const next = await step(bridge, [user("run the tests", "msg_u1"), reply("Running them."), user("and lint", "msg_f1"), user("/btw how long is left?", "msg_b1")], abort.signal)
+      const main = prompts.filter((p) => p.sid === ACP)
+      if (how === "Stop") await bridge.handleInterrupt(SID, "Interrupted by user")
+      else if (how === "failure") for (const prompt of main) prompt.reject(new Error("the prompt failed"))
+      else {
+        for (const prompt of main) prompt.resolve({ stopReason: "end_turn" })
+        await tick(20)
+        abort.abort()
+      }
+      expect(await Promise.race([next.done.then(() => "ended"), tick(1_000).then(() => "waiting")])).toBe("ended")
+      expect(texts(next.parts).join("")).not.toContain("/btw")
+      expect(next.parts.at(-1).type).toBe(how === "failure" ? "error" : "finish")
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("the fork may not run or change anything: its approvals are refused, its questions declined", async () => {
     const { bridge, prompts, permission, elicitation } = makeHost()
     try {

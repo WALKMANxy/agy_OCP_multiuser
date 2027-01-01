@@ -343,6 +343,8 @@ interface ActiveTurn {
   watchPrompt?: (pending: Promise<AcpPromptResult>, steerId?: string, restorable?: boolean) => void
   /** Steered messages agy has that OpenCode hasn't delivered in a request yet (inbox IDs). */
   awaitingDelivery?: Set<string>
+  /** Side answers a request of this turn delivered that aren't shown yet: its last step waits for them (see appendNotes). */
+  sideDue?: SideAnswer[]
   /**
    * Messages agy has that a request of this turn delivered (steered, or sent with a step): never
    * sent again within the turn. Not remembered past it, so a retry of the turn sends them again.
@@ -549,6 +551,8 @@ const SIDE_QUESTION_MS = 180_000
 const STOP_REASK_MS = 15_000
 /** How long a reply's end waits for side answers added to it before saying they're late. */
 const SIDE_APPEND_WAIT_MS = 20_000
+/** A side answer for a reply. `side`: one taken with "send now", which the running turn may show first. */
+type SideNote = { readonly question: string; readonly answer: Promise<string>; readonly side?: SideAnswer }
 /** How long a turn may go without output from agy before the reply gets a notice (nothing is stopped). */
 const SILENCE_NOTICE_MS = 5 * 60_000
 /** How long agy must be quiet before a turn held open only by a background command ends. */
@@ -755,9 +759,10 @@ export function stepEnd(
   ]
 }
 
-/** OpenCode's own message after a step that showed nothing (see {@link stepEnd}): it tells a working agy nothing. */
-function isEmptyStepNudge(text: string): boolean {
-  return text.trim().startsWith("Your previous response had no visible output.")
+/** OpenCode's own message after a step that showed nothing (see {@link stepEnd}): it tells a working agy nothing. Only its exact words: a user may quote them. */
+function isEmptyStepNudge(message: LanguageModelV3CallOptions["prompt"][number]): boolean {
+  return plainMessageText(message).trim() === "Your previous response had no visible output. Continue and produce a visible response." &&
+    !(Array.isArray(message.content) && message.content.some((part) => part.type === "file"))
 }
 
 function buildUsage(
@@ -4700,25 +4705,31 @@ export class SessionBridgeManager {
   private takeLocalCommands(
     s: BridgeSession,
     options: LanguageModelV3CallOptions,
-  ): { readonly prompt: LanguageModelV3CallOptions["prompt"]; readonly answers: Array<{ readonly question: string; readonly answer: Promise<string> }>; readonly only: boolean } | undefined {
+  ): { readonly prompt: LanguageModelV3CallOptions["prompt"]; readonly answers: SideNote[]; readonly only: boolean } | undefined {
     const prompt = options.prompt
     const isLocal = (m: (typeof prompt)[number]) => m.role === "user" && isLocalCommand(plainMessageText(m))
     const boundary = prompt.findLastIndex((m) => m.role === "assistant" || m.role === "tool" || isCheckpointMessage(m))
     const tail = prompt.slice(boundary + 1)
-    if (!tail.some(isLocal)) return undefined
-    const cleaned = prompt.filter((m, i) => i <= boundary || !isLocal(m))
     const turn = s.activeTurn
+    // Side answers a step of this turn was asked for and didn't get to show (see appendNotes).
+    const due = turn?.sideDue?.splice(0) ?? []
+    if (!tail.some(isLocal) && !due.length) return undefined
+    const cleaned = prompt.filter((m, i) => i <= boundary || !isLocal(m))
     // A step of a running turn (tool results, a steered message's delivery) goes on either way.
     const continuation = !!turn && !turn.controller &&
-      (extractToolResultsFromPrompt(cleaned, turn.dispatchedCallIds).size > 0 || this.continuesSteeredTurn(turn, { ...options, prompt: cleaned }))
-    const answers: Array<{ readonly question: string; readonly answer: Promise<string> }> = []
+      (extractToolResultsFromPrompt(cleaned, turn.dispatchedCallIds).size > 0 || this.toolCallsEnded(turn) || this.continuesSteeredTurn(turn, { ...options, prompt: cleaned }))
+    const answers: SideNote[] = due.map((side) => ({ question: side.question, answer: side.answer, side }))
     for (const message of tail) {
       if (!isLocal(message)) continue
       const id = (message.providerOptions as any)?.antigravityAcp?.messageId
       const taken = typeof id === "string" ? s.sideAnswers?.get(id) : undefined
       if (taken) {
-        // Taken with "send now": the running turn shows it; otherwise here, unless it was shown.
-        if (continuation) continue
+        // Taken with "send now": the running turn shows it as soon as it comes, or its reply's end
+        // waits for it; otherwise here, unless it was shown.
+        if (continuation) {
+          if (!taken.shown) answers.push({ question: taken.question, answer: taken.answer, side: taken })
+          continue
+        }
         s.sideAnswers!.delete(id)
         if (taken.shown) continue
         taken.shown = true
@@ -4733,7 +4744,7 @@ export class SessionBridgeManager {
       else answers.push({ question, answer: question ? this.askSide(s, question) : Promise.resolve(SIDE_USAGE_TEXT) })
     }
     const others = tail.filter((m) => m.role === "user" && !isLocal(m))
-    return { prompt: cleaned, answers, only: others.length === 0 && !continuation }
+    return { prompt: cleaned, answers, only: tail.some(isLocal) && others.length === 0 && !continuation }
   }
 
   /** The plugin's own reply (side answers): not part of the conversation, never seen by agy. */
@@ -4759,12 +4770,19 @@ export class SessionBridgeManager {
     })
   }
 
-  /** Adds side answers to a reply, before its finish (one still out after a bound says so instead of holding the reply). */
+  /**
+   * Adds side answers to a reply, before its finish (one still out after a bound says so instead of
+   * holding the reply). One the running turn shows itself waits for the turn's end, not for a step's.
+   * A reply that was stopped or failed waits for none: only an answer already there is shown.
+   */
   private appendNotes(
+    s: BridgeSession,
     source: ReadableStream<LanguageModelV3StreamPart>,
-    answers: Array<{ readonly question: string; readonly answer: Promise<string> }>,
+    answers: SideNote[],
+    signal?: AbortSignal,
   ): ReadableStream<LanguageModelV3StreamPart> {
     const reader = source.getReader()
+    const turn = s.activeTurn
     const meta = { providerMetadata: { [this.profileId]: { acp: true, pluginNote: true } } }
     let n = 0
     return new ReadableStream<LanguageModelV3StreamPart>({
@@ -4773,14 +4791,28 @@ export class SessionBridgeManager {
         // Before the reply's end, however it ends (a finish, an error, or none).
         if (done || value.type === "finish" || value.type === "error") {
           for (const a of answers.splice(0)) {
+            if (a.side?.shown) continue
+            if (a.side && turn && s.activeTurn === turn) {
+              ;(turn.sideDue ??= []).push(a.side)
+              continue
+            }
+            const ended = signal?.aborted || value?.type === "error" || (value?.type === "finish" && value.finishReason.raw === "cancelled")
             let late: ReturnType<typeof setTimeout> | undefined
+            let stop: (() => void) | undefined
             const text = await Promise.race([
               a.answer,
-              new Promise<string>((resolve) => {
-                late = setTimeout(() => resolve("Antigravity hasn't answered this side question yet. Ask again in a moment."), SIDE_APPEND_WAIT_MS)
+              new Promise<string | undefined>((resolve) => {
+                stop = () => resolve(undefined)
+                signal?.addEventListener("abort", stop, { once: true })
+                late = ended
+                  ? setTimeout(stop, 0)
+                  : setTimeout(() => resolve("Antigravity hasn't answered this side question yet. Ask again in a moment."), SIDE_APPEND_WAIT_MS)
               }),
             ])
             clearTimeout(late)
+            if (stop) signal?.removeEventListener("abort", stop)
+            if (text === undefined) continue
+            if (a.side) a.side.shown = true
             const id = `n_side_${++n}`
             controller.enqueue({ type: "text-start", id, ...meta })
             controller.enqueue({ type: "text-delta", id, delta: sideAnswerText(a.question, text, a.question !== "") })
@@ -4921,10 +4953,10 @@ export class SessionBridgeManager {
     const fresh = prompt.slice(start + 1).filter((message) => {
       const id = tagged(message)
       return id !== undefined && (own >= 0 || !this.wasDelivered(s.sessionID, id)) && !s.steeredMessages?.has(id) && !turn.deliveredSteers?.has(id) && !isCheckpointMessage(message) &&
-        !isPluginUserText(plainMessageText(message)) && !isEmptyStepNudge(plainMessageText(message))
+        !isPluginUserText(plainMessageText(message)) && !isEmptyStepNudge(message)
     })
     // OpenCode's nudge took the place of the messages the step was handed over for: they still need a boundary.
-    if (turn.awaitingDelivery?.size && prompt.slice(start + 1).some((message) => message.role === "user" && isEmptyStepNudge(plainMessageText(message)))) {
+    if (turn.awaitingDelivery?.size && prompt.slice(start + 1).some((message) => message.role === "user" && isEmptyStepNudge(message))) {
       for (const id of turn.awaitingDelivery) (turn.handOverDue ??= new Set()).add(id)
       this.handOver(s, turn)
     }
@@ -4963,6 +4995,11 @@ export class SessionBridgeManager {
       turn.subagents = undefined
     }
     turn.watchPrompt(pending, tagged(fresh[fresh.length - 1]))
+  }
+
+  /** OpenCode's tools this turn waits for have all ended: a request without their results (a compaction hid them) continues it. */
+  private toolCallsEnded(turn: ActiveTurn): boolean {
+    return turn.dispatchedCallIds.size > 0 && [...turn.dispatchedCallIds].every((id) => turn.endedCalls.has(id))
   }
 
   /**
@@ -5566,7 +5603,7 @@ export class SessionBridgeManager {
         if (local) {
           if (local.only) return { stream: bridge.createSideReplyStream(local.answers) }
           const inner = await this.doStream({ ...options, prompt: local.prompt })
-          return local.answers.length > 0 ? { ...inner, stream: bridge.appendNotes(inner.stream, local.answers) } : inner
+          return local.answers.length > 0 ? { ...inner, stream: bridge.appendNotes(s, inner.stream, local.answers, options.abortSignal) } : inner
         }
 
         // Check if this is an OpenCode tool-result continuation step for an active ACP turn
@@ -5583,7 +5620,7 @@ export class SessionBridgeManager {
           )
           // OpenCode asks only once every call of the step ended: results a compaction hid from this
           // request are the ones kept as they ended.
-          if (matchedResults.size > 0 || [...existingTurn.dispatchedCallIds].every((id) => existingTurn.endedCalls.has(id))) {
+          if (matchedResults.size > 0 || bridge.toolCallsEnded(existingTurn)) {
             for (const [id, result] of existingTurn.endedCalls) if (!matchedResults.has(id)) matchedResults.set(id, result)
             existingTurn.endedCalls.clear()
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {

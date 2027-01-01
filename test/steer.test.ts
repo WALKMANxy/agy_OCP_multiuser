@@ -581,7 +581,7 @@ describe("a message only OpenCode can hand over (it has files), and OpenCode's o
       expect(texts(first.parts)).toEqual(["working"])
       expect(finishes(first.parts)).toEqual(["steer"])
       expect(prompts.map((p) => p.text)).toEqual(["go"])
-      const second = await step(bridge, [user("go", "msg_u1"), reply("working"), withFile("redesign the filter", "msg_f1")])
+      const second = await step(bridge, [user("go", "msg_u1"), reply("working"), withFile("Your previous response had no visible output. Please redesign the filter", "msg_f1")])
       await tick()
       expect(prompts).toHaveLength(2)
       expect(prompts[1].text).toContain("redesign the filter")

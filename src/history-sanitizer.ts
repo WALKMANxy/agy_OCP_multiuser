@@ -1071,6 +1071,24 @@ export function keptTailFromPrompts(
   return folded.map((prompt) => ({ id: prompt.id, role: "user", content: [{ type: "text", text: prompt.text }] }))
 }
 
+/** Claude Code's own summary in a checkpoint of the Claude plugin's, and the heading of the digest after it. */
+const CLAUDE_SUMMARY_START = "# Claude Code's own summary\n"
+const CLAUDE_SUMMARY_END = "\n\n# Digest\n"
+
+/**
+ * The part of a checkpoint up to the end of its summary, cut to `room` characters (plus the marker).
+ * With Claude Code's own summary in it, each of the two gets at least half: that one keeps its start
+ * (the request), the digest its end (the newest part).
+ */
+function clipSummary(text: string, room: number): string {
+  const at = text.includes(CLAUDE_SUMMARY_START) ? text.indexOf(CLAUDE_SUMMARY_END) : -1
+  const body = room - CLAUDE_SUMMARY_END.length
+  if (text.length <= room || at < 0 || body <= 0) return `${text.slice(0, room)}${HANDOFF_TRUNCATION_MARKER}`
+  const digest = text.slice(at + CLAUDE_SUMMARY_END.length)
+  const forDigest = Math.min(digest.length, Math.max(body - at, Math.floor(body / 2)))
+  return `${text.slice(0, body - forDigest)}${HANDOFF_TRUNCATION_MARKER}${CLAUDE_SUMMARY_END}${digest.slice(digest.length - forDigest)}`
+}
+
 /**
  * A checkpoint line cut to `room` characters (plus the marker). OpenCode's trailing recent context
  * is the newest part, the request still to be answered at its end: it is kept and the summary before
@@ -1078,10 +1096,10 @@ export function keptTailFromPrompts(
  */
 function clipCheckpointLine(line: string, room: number): string {
   const at = recentStart(line)
-  if (at < 0) return `${line.slice(0, room)}${HANDOFF_TRUNCATION_MARKER}`
+  if (at < 0) return clipSummary(line, room)
   const recent = line.slice(at)
   const forSummary = Math.min(at, Math.max(room - recent.length, Math.floor(room * 0.4)))
-  const summary = `${line.slice(0, forSummary)}${HANDOFF_TRUNCATION_MARKER}`
+  const summary = clipSummary(line.slice(0, at), forSummary)
   if (recent.length <= room - forSummary) return `${summary}${recent}`
   // One marker is on top of the room; this is the second.
   const forRecent = Math.max(0, room - forSummary - 1)
@@ -1203,18 +1221,15 @@ export function withMessageIdMarker<T extends { id?: unknown; content?: unknown 
   return content ? { ...message, content } : message
 }
 
-/** The prompt with each marker part removed and its ID tagged on the message (as before OpenCode 2.6). */
+/** The prompt with each message's marker part (the last one: earlier ones are text the user pasted) removed and its ID tagged on the message (as before OpenCode 2.6). */
 export function restoreMessageIds(prompt: LanguageModelV3Prompt): LanguageModelV3Prompt {
   if (!prompt.some((m) => m.role === "user" && m.content.some((part) => part.type === "text" && MESSAGE_ID_MARKER.test(part.text)))) return prompt
   return prompt.map((m) => {
     if (m.role !== "user") return m
-    let id: string | undefined
-    const content = m.content.filter((part) => {
-      const found = part.type === "text" ? MESSAGE_ID_MARKER.exec(part.text) : null
-      if (found) id ??= found[1]
-      return !found
-    })
-    if (id === undefined) return m
+    const at = m.content.findLastIndex((part) => part.type === "text" && MESSAGE_ID_MARKER.test(part.text))
+    if (at < 0) return m
+    const id = MESSAGE_ID_MARKER.exec((m.content[at] as { text: string }).text)![1]
+    const content = m.content.filter((_, i) => i !== at)
     return { ...m, content, providerOptions: { ...m.providerOptions, antigravityAcp: { ...(m.providerOptions as any)?.antigravityAcp, messageId: id } } }
   })
 }
@@ -1419,6 +1434,7 @@ export function buildCompactionSummary(
       : previous.context
     : undefined
 
+  // OpenCode's recent context starts at the first such pair of tags: not at one the conversation talks about.
   return [
     "## Objective",
     `- ${objective}`,
@@ -1449,7 +1465,7 @@ export function buildCompactionSummary(
     `- ${COMPACTION_NOTE}`,
     ...(earlier ? ["", "### Earlier (from the previous summary)", earlier] : []),
     ...(kept.length > 0 ? ["", ...(earlier ? ["### Since the previous summary"] : []), ...kept] : []),
-  ].join("\n")
+  ].join("\n").replace(/(<\/summary>\s*)<recent-context>/g, "$1[recent-context]")
 }
 
 /**
@@ -1632,7 +1648,8 @@ export function buildTextOnlyHandoffPromptBlocks(
   if (lines.length > 0) {
     blocks.push({
       type: "text",
-      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n`,
+      // Without halves of a character (an emoji cut in two), which make a request invalid.
+      text: `${TEXT_ONLY_HANDOFF_HEADER}\n${lines.join("\n\n")}\n`.replace(/\p{Cs}/gu, ""),
     })
   }
 
