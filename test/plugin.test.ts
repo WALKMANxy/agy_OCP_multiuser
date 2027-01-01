@@ -493,6 +493,47 @@ describe("SessionBridgeManager native ACP tool results", () => {
     }
   })
 
+  test("a compaction that hides a tool's result from the next request doesn't lose it", async () => {
+    let settle!: (value: any) => void
+    const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
+      createProc: () => ({
+        isClosed: false, initialize: async () => ({}), authenticate: async () => ({}),
+        newSession: async () => ({ sessionId: "acp-relay" }), setModel: async () => {},
+        setMode: async () => {}, notifyCancel: () => {}, dispose: async () => {},
+        prompt: () => new Promise((resolve) => { settle = resolve }),
+      } as any),
+    })
+    const lm = bridge.createLanguageModel("gemini-4-neon")
+    const headers = { "x-opencode-session-id": "relay-test" }
+    const text = (value: string) => ({ role: "user", content: [{ type: "text", text: value }] })
+    bridge.updateContextSnapshot("relay-test", {
+      systemText: "", agent: "build",
+      tools: { execute: { description: "Run JS", input: { type: "object", properties: {} } } },
+    })
+    try {
+      const stream = (await lm.doStream({ prompt: [text("Run tools")], headers } as any)).stream
+      const session = (bridge as any).sessions.get("relay-test")
+      const turn = session.activeTurn
+      const answers = ["a", "b"].map(() => (bridge as any).handleIncomingMcpCall("relay-test", "execute", {}, new AbortController().signal))
+      ;(bridge as any).tryFlushToolCalls(session, turn)
+      const [a, b] = (await readAllParts(stream)).filter((p) => p.type === "tool-call")
+      bridge.captureToolResult("relay-test", { id: a.toolCallId, status: "completed", result: { content: [{ type: "text", text: "as it ended" }] } })
+      bridge.captureToolResult("relay-test", { id: b.toolCallId, status: "error", error: { message: "boom" } })
+      bridge.captureToolResult("relay-test", { id: "not-ours", status: "completed", result: { content: "x" } })
+      // OpenCode applied a summary it had ready: the request has only the checkpoint.
+      const next = (await lm.doStream({ prompt: [text("<conversation-checkpoint>\nThe following is a summary and serialized record of earlier conversation.\n<summary>digest</summary>\n</conversation-checkpoint>")], headers } as any)).stream
+      expect(await Promise.all(answers)).toEqual([
+        { content: [{ type: "text", text: "as it ended" }], isError: false },
+        { content: [{ type: "text", text: "boom" }], isError: true },
+      ])
+      expect(session.activeTurn).toBe(turn)
+      settle({ stopReason: "end_turn" })
+      await readAllParts(next)
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   async function streamToolUpdates(updates: readonly AcpSessionUpdate[]) {
     const bridge = new SessionBridgeManager(makeMockCtx(), "/tmp/acp-test-dir", undefined, {
       createProc: ({ onUpdate }) => ({

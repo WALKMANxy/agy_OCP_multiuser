@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test"
 import { Effect, Stream } from "effect"
 import plugin from "../src/index.js"
-import { SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { QUIET_TEXT, SessionBridgeManager, resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { AGY_COMPACTION_METADATA_KEY, annotateOwnCheckpoint, restoreMessageIds, withMessageIdMarker } from "../src/history-sanitizer.js"
 
 let previousPreamble: string | undefined
@@ -137,9 +137,10 @@ describe("Send now", () => {
   })
 
   test("a retry after the continued turn failed sends the steered message again", async () => {
-    const { bridge, prompts, exit } = makeBridge()
+    const { bridge, prompts, exit, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       bridge.steerSession(SID, "msg_s1", "also do X")
       await first.done
       const continued = [user("go", "msg_u1"), user("also do X", "msg_s1")]
@@ -245,9 +246,10 @@ describe("Send now", () => {
   })
 
   test("a slash command is left to OpenCode's normal delivery; a path is not a command", async () => {
-    const { bridge, prompts } = makeBridge()
+    const { bridge, prompts, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       expect(bridge.steerSession(SID, "msg_s1", "/compact")).toBe(false)
       expect(bridge.steerSession(SID, "msg_s2", "  /review now")).toBe(false)
       expect(prompts.map((p) => p.text)).toEqual(["go"])
@@ -276,6 +278,7 @@ describe("Send now", () => {
     const { bridge, prompts, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       expect(bridge.steerSession(SID, "msg_s1", "one")).toBe(true)
       expect(bridge.steerSession(SID, "msg_s2", "two")).toBe(true)
       expect(bridge.steerSession(SID, "msg_s1", "one")).toBe(true)
@@ -314,16 +317,19 @@ describe("Send now", () => {
       await later.done
       expect(prompts).toHaveLength(2)
       expect(finishes(later.parts)).toEqual(["already_steered"])
-      expect(unified(later.parts)).toEqual(["tool-calls"])
+      // Nothing to show: an invisible text, or OpenCode would ask agy again.
+      expect(texts(later.parts)).toEqual([QUIET_TEXT])
+      expect(unified(later.parts)).toEqual(["stop"])
     } finally {
       await bridge.disposeAll()
     }
   })
 
   test("a queued message delivered after the hand-over continues the turn", async () => {
-    const { bridge, prompts } = makeBridge()
+    const { bridge, prompts, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       bridge.steerSession(SID, "msg_s1", "queued later")
       await first.done
       bridge.steerDeliveryChanged(SID, "msg_s1", "queue")
@@ -356,9 +362,10 @@ describe("Send now", () => {
   })
 
   test("Stop during the hand-over cancels agy; the message isn't sent again when OpenCode delivers it later", async () => {
-    const { bridge, prompts, cancels } = makeBridge()
+    const { bridge, prompts, cancels, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       bridge.steerSession(SID, "msg_s1", "again")
       await first.done
       await bridge.handleInterrupt(SID, "Interrupted by user")
@@ -374,9 +381,10 @@ describe("Send now", () => {
   })
 
   test("no next request after the hand-over: the turn is stopped after a bound", async () => {
-    const { bridge, cancels } = makeBridge({ steerAttachMs: 40 })
+    const { bridge, cancels, update } = makeBridge({ steerAttachMs: 40 })
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       bridge.steerSession(SID, "msg_s1", "x")
       await first.done
       expect(bridge.getState(SID).busy).toBe(true)
@@ -388,7 +396,7 @@ describe("Send now", () => {
     }
   })
 
-  test("a continuation that holds only the turn's end finishes \"tool-calls\" (no OpenCode 2.6 nudge)", async () => {
+  test("a continuation that holds only the turn's end shows nothing, and isn't an empty step for OpenCode", async () => {
     const { bridge, prompts, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
@@ -403,9 +411,9 @@ describe("Send now", () => {
       await tick()
       const second = await step(bridge, [user("go", "msg_u1"), reply("working"), user("x", "msg_s1")])
       await second.done
-      expect(texts(second.parts)).toEqual([])
+      expect(texts(second.parts)).toEqual([QUIET_TEXT])
       expect(finishes(second.parts)).toEqual(["end_turn"])
-      expect(unified(second.parts)).toEqual(["tool-calls"])
+      expect(unified(second.parts)).toEqual(["stop"])
       expect(bridge.getState(SID).busy).toBe(false)
     } finally {
       await bridge.disposeAll()
@@ -416,10 +424,10 @@ describe("Send now", () => {
     const { bridge, prompts, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       bridge.steerSession(SID, "msg_s1", "x")
       await first.done
-      // A hand-over that showed nothing ends as "tool-calls": OpenCode 2.6 asks the model again after an empty "stop".
-      expect(unified(first.parts)).toEqual(["tool-calls"])
+      expect(unified(first.parts)).toEqual(["stop"])
       prompts[0].resolve({ stopReason: "end_turn" })
       update(chunk("final"))
       prompts[1].resolve({ stopReason: "end_turn" })
@@ -455,9 +463,10 @@ describe("OpenCode's run finished", () => {
   })
 
   test("a turn waiting for a steered message's delivery, or still streaming, is left running", async () => {
-    const { bridge, prompts, cancels } = makeBridge()
+    const { bridge, prompts, cancels, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       await bridge.endDetachedTurn(SID)
       expect(bridge.getState(SID).busy).toBe(true)
       bridge.steerSession(SID, "msg_s1", "x")
@@ -508,6 +517,7 @@ describe("messages delivered with a step agy doesn't have", () => {
     const { bridge, prompts, update } = makeBridge()
     try {
       const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
       bridge.steerSession(SID, "msg_s1", "x")
       await first.done
       prompts[0].resolve({ stopReason: "end_turn" })
@@ -529,6 +539,7 @@ describe("messages delivered with a step agy doesn't have", () => {
     const { bridge, prompts, update } = makeBridge()
     try {
       const first = await step(bridge, [user26("go", "msg_u1")])
+      update(chunk("working"))
       bridge.steerSession(SID, "msg_s1", "x")
       await first.done
       prompts[0].resolve({ stopReason: "end_turn" })
@@ -542,6 +553,105 @@ describe("messages delivered with a step agy doesn't have", () => {
       prompts[2].resolve({ stopReason: "end_turn" })
       await second.done
       expect(texts(second.parts)).toEqual(["got it"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+})
+
+describe("a message only OpenCode can hand over (it has files), and OpenCode's own nudge", () => {
+  const FILE = { type: "file", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", mediaType: "image/png", filename: "filter.png" }
+  const withFile = (text: string, id: string) => {
+    const message: any = user(text, id)
+    message.content.push(FILE)
+    return message
+  }
+  const NUDGE = "Your previous response had no visible output. Continue and produce a visible response."
+
+  test("the step ends once it showed something, and the message reaches agy in the same turn", async () => {
+    const { bridge, prompts, cancels, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      bridge.requestDelivery(SID, "msg_f1")
+      await tick(20)
+      // Nothing shown yet: ending the step now would leave OpenCode an empty reply.
+      expect(finishes(first.parts)).toEqual([])
+      update(chunk("working"))
+      await first.done
+      expect(texts(first.parts)).toEqual(["working"])
+      expect(finishes(first.parts)).toEqual(["steer"])
+      expect(prompts.map((p) => p.text)).toEqual(["go"])
+      const second = await step(bridge, [user("go", "msg_u1"), reply("working"), withFile("redesign the filter", "msg_f1")])
+      await tick()
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1].text).toContain("redesign the filter")
+      prompts[0].resolve({ stopReason: "end_turn" })
+      update(chunk("redesigned"))
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await second.done
+      expect(texts(second.parts)).toEqual(["redesigned"])
+      expect(cancels).toEqual([])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("switched to the queue, or this turn's own: the step goes on; switched to \"send now\": it ends", async () => {
+    const { bridge, prompts, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      bridge.requestDelivery(SID, "msg_u1")
+      bridge.requestDelivery(SID, "msg_f1")
+      bridge.steerDeliveryChanged(SID, "msg_f1", "queue")
+      update(chunk("working"))
+      await tick(20)
+      expect(finishes(first.parts)).toEqual([])
+      bridge.steerDeliveryChanged(SID, "msg_f1", "steer")
+      await first.done
+      expect(finishes(first.parts)).toEqual(["steer"])
+      prompts[0].resolve({ stopReason: "end_turn" })
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("queued while OpenCode runs a tool: a turn OpenCode then leaves is still stopped", async () => {
+    const { bridge, cancels } = makeBridge()
+    try {
+      bridge.updateContextSnapshot(SID, { systemText: "", agent: "build", tools: { skill: { description: "", input: { type: "object", properties: {} } } } })
+      const first = await step(bridge, [user("go", "msg_u1")])
+      void (bridge as any).handleIncomingMcpCall(SID, "skill", {}, new AbortController().signal)
+      await first.done
+      bridge.requestDelivery(SID, "msg_f1")
+      bridge.steerDeliveryChanged(SID, "msg_f1", "queue")
+      await bridge.endDetachedTurn(SID)
+      expect(cancels).toEqual(["acp-steer"])
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
+  test("OpenCode's \"no visible output\" message after a hand-over neither stops agy nor reaches it, and the message still gets its boundary", async () => {
+    const { bridge, prompts, cancels, update } = makeBridge()
+    try {
+      const first = await step(bridge, [user("go", "msg_u1")])
+      update(chunk("working"))
+      bridge.requestDelivery(SID, "msg_f1")
+      await first.done
+      const nudged = await step(bridge, [user("go", "msg_u1"), reply("working"), user(NUDGE, "msg_n1")])
+      await tick(20)
+      expect(cancels).toEqual([])
+      expect(prompts.map((p) => p.text)).toEqual(["go"])
+      update(chunk("more"))
+      await nudged.done
+      expect(finishes(nudged.parts)).toEqual(["steer"])
+      const third = await step(bridge, [user("go", "msg_u1"), reply("working"), user(NUDGE, "msg_n1"), reply("more"), withFile("look", "msg_f1")])
+      await tick()
+      expect(prompts).toHaveLength(2)
+      expect(prompts[1].text).toContain("look")
+      prompts[0].resolve({ stopReason: "end_turn" })
+      prompts[1].resolve({ stopReason: "end_turn" })
+      await third.done
     } finally {
       await bridge.disposeAll()
     }
@@ -606,6 +716,25 @@ describe("messages delivered with a tool step around a compaction", () => {
     }
   })
 
+  test("a message sent while agy compacts is refused, then delivered and sent after the compaction", async () => {
+    const { bridge, prompts, update, history, second } = await compactingChat()
+    try {
+      expect(bridge.steerSession(SID, "msg_late", "D, please")).toBe(false)
+      prompts[1].resolve(end)
+      await tick(5)
+      update(chunk("first this"))
+      await second.done
+      expect(finishes(second.parts)).toEqual(["steer"])
+      const third = await step(bridge, [...history, answer("first this"), user("D, please", "msg_late")])
+      await tick(5)
+      expect(prompts.at(-1)!.text).toBe("D, please")
+      for (const p of prompts) p.resolve(end)
+      await third.done
+    } finally {
+      await bridge.disposeAll()
+    }
+  })
+
   test("stopped before the compaction ended, they go with the next message", async () => {
     const { bridge, prompts, history, second } = await compactingChat()
     try {
@@ -663,6 +792,8 @@ describe("Send now wiring", () => {
     })
     const cancelled: unknown[][] = []
     const cancel = spyOn(SessionBridgeManager.prototype, "cancelSteer").mockImplementation((...args: any[]) => void cancelled.push(args))
+    const requested: unknown[][] = []
+    const request = spyOn(SessionBridgeManager.prototype, "requestDelivery").mockImplementation((...args: any[]) => void requested.push(args))
     const changed: unknown[][] = []
     const change = spyOn(SessionBridgeManager.prototype, "steerDeliveryChanged").mockImplementation((...args: any[]) => void changed.push(args))
     const ended: unknown[][] = []
@@ -713,6 +844,7 @@ describe("Send now wiring", () => {
         ] as any)
       })))
       expect(steered).toEqual([[SID, "msg_a", "now"], [SID, "msg_r", "<subagent result>"]])
+      expect(requested).toEqual([[SID, "msg_b"]])
       expect(cancelled).toEqual([[SID, "msg_a"]])
       expect(changed).toEqual([[SID, "msg_a", "queue"]])
       expect(ended).toEqual([[SID]])
@@ -721,6 +853,7 @@ describe("Send now wiring", () => {
       steer.mockRestore()
       cancel.mockRestore()
       change.mockRestore()
+      request.mockRestore()
       end.mockRestore()
       if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
       else process.env.OPENCODE_CONFIG_DIR = previousConfigDir

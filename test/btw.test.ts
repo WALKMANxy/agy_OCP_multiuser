@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { QUIET_TEXT } from "../src/session-bridge.js"
 import { resetSharedCatalogForTests } from "../src/session-bridge.js"
 import { ACP, SID, chunk, command, commandEnd, finishes, makeHost, reply, step, texts, tick, user } from "./session-host-helpers.js"
 
@@ -68,7 +69,7 @@ describe("/btw: ask without interrupting", () => {
       // OpenCode delivers the message later: nothing more is shown, nothing goes to agy.
       const delivered = await step(bridge, [user("run the tests", "msg_u1"), reply("Running them."), user("/btw how long is left?", "msg_b1")])
       await delivered.done
-      expect(texts(delivered.parts)).toEqual([])
+      expect(texts(delivered.parts)).toEqual([QUIET_TEXT])
       expect(finishes(delivered.parts)).toEqual(["side_question_shown"])
       expect(mainPrompts(prompts)).toEqual(["run the tests"])
     } finally {

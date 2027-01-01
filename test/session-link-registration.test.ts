@@ -1,7 +1,7 @@
-import { afterEach, beforeEach, expect, test } from "bun:test"
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test"
 import { Cause, Effect, Exit, Stream } from "effect"
 import plugin from "../src/index.js"
-import { resetSharedCatalogForTests } from "../src/session-bridge.js"
+import { resetSharedCatalogForTests, SessionBridgeManager } from "../src/session-bridge.js"
 
 let previousPreamble: string | undefined
 beforeEach(() => {
@@ -20,10 +20,11 @@ const sessions: Record<string, any> = {
   ses_x: { id: "ses_x", title: "Unrelated", location: { directory: DIR } },
 }
 
-async function withPlugin(body: (tools: Map<string, any>, before: (event: any) => Effect.Effect<void, any>, delivered: any[]) => Promise<void>) {
+async function withPlugin(body: (tools: Map<string, any>, before: (event: any) => Effect.Effect<void, any>, delivered: any[], after: (event: any) => Effect.Effect<void>) => Promise<void>) {
   const tools = new Map<string, any>()
   const delivered: any[] = []
   let before: ((event: any) => Effect.Effect<void, any>) | undefined
+  let after: ((event: any) => Effect.Effect<void>) | undefined
   const editor = { get: (id: string) => tools.get(id), add: (tool: any) => tools.set(tool.name, tool) }
   const ctx = {
     options: { profiles: [{ id: "antigravity-acp", runner: { type: "native" } }] },
@@ -34,6 +35,7 @@ async function withPlugin(body: (tools: Map<string, any>, before: (event: any) =
       transform: (fn: (editor: any) => void) => Effect.sync(() => fn(editor)),
       hook: (name: string, fn: any) => Effect.sync(() => {
         if (name === "execute.before") before = fn
+        if (name === "execute.after") after = fn
         return { dispose: () => Effect.void }
       }),
     },
@@ -56,7 +58,7 @@ async function withPlugin(body: (tools: Map<string, any>, before: (event: any) =
   try {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       yield* plugin.effect(ctx as any) as any
-      yield* Effect.promise(() => body(tools, before!, delivered))
+      yield* Effect.promise(() => body(tools, before!, delivered, after!))
     })) as any)
   } finally {
     if (previousConfigDir === undefined) delete process.env.OPENCODE_CONFIG_DIR
@@ -86,4 +88,17 @@ test("OpenCode's own session create is refused with a tool error; other tools ru
     if (Exit.isFailure(refused)) expect(String((Cause.squash(refused.cause) as any)?.message)).toContain("session_spawn")
     expect(Exit.isSuccess(await Effect.runPromiseExit(before({ tool: "read", codemode: false, input: {} })))).toBe(true)
   })
+})
+
+test("a tool's answer is kept when it ends: a compaction can hide it from the next request", async () => {
+  const kept = spyOn(SessionBridgeManager.prototype, "captureToolResult")
+  try {
+    await withPlugin(async (_tools, _before, _delivered, after) => {
+      const event = { tool: "question", sessionID: "ses_a", id: "call-1", status: "completed", result: { output: "yes" } }
+      await Effect.runPromise(after(event))
+      expect(kept.mock.calls).toEqual([["ses_a", event]])
+    })
+  } finally {
+    kept.mockRestore()
+  }
 })

@@ -281,6 +281,8 @@ interface ActiveTurn {
   stepShown?: boolean
   /** Whether the current step is the one OpenCode attached after a hand-over (Send now). */
   stepAfterSteer?: boolean
+  /** Tries the due hand-over again: called at visible output, since it waits for some (and for a compaction's end). */
+  retryHandOver?: () => void
   openTextId?: string
   /** The start of agy's reply text in this turn (up to ~4 KB). */
   replyText?: string
@@ -324,6 +326,8 @@ interface ActiveTurn {
   readonly relayedUpdateIds: Set<string>
   readonly pendingMcpCalls: Map<string, PendingMcpCall>
   readonly dispatchedCallIds: Set<string>
+  /** Results of dispatched calls as they ended: a compaction can hide them from the next request. */
+  readonly endedCalls: Map<string, { text: string; isError: boolean }>
   flushTimer?: ReturnType<typeof setTimeout>
   promptSettled: boolean
   /** agy is compacting before this turn's prompt: its output and usage are not the turn's. */
@@ -717,20 +721,43 @@ function catalogSignature(models: readonly AcpDiscoveredModel[]): string {
   return JSON.stringify(models.map((m) => [m.id, m.name, m.family, m.defaultAcpModelId, m.variants]))
 }
 
-/** Whether OpenCode 2.6 counts this part as visible output of its step (reasoning doesn't). */
+/** Whether OpenCode counts this part as visible output of its step (reasoning doesn't). */
 export function isVisiblePart(part: LanguageModelV3StreamPart): boolean {
   return (part.type === "text-delta" && part.delta.trim().length > 0) ||
     part.type === "tool-input-start" || part.type === "tool-call"
 }
 
+/** Text that shows as nothing, though OpenCode counts it as visible output (see {@link stepEnd}). */
+export const QUIET_TEXT = "\u200B"
+
 /**
- * The finish of a step the plugin ends itself (a hand-over, a delivery agy already has). OpenCode
- * 2.6 answers a "stop" step that showed nothing with "Your previous response had no visible
- * output" and asks the model again (a duplicate reply). A "tool-calls" step without calls just
- * ends the turn, so an empty step ends with that instead ("unknown" finish reasons fail the run).
+ * The end of a step the plugin closes itself (a hand-over, a delivery agy already has). OpenCode
+ * answers a step that showed nothing with "Your previous response had no visible output" and asks
+ * the model again (a duplicate reply); 2.7 does so for "tool-calls" without calls too, and fails the
+ * run at the third in a row. So a step with nothing to show gets an invisible text first, marked as
+ * the plugin's own: never part of the conversation.
  */
-export function pluginStop(shown: boolean, raw: string): { unified: "stop" | "tool-calls"; raw: string } {
-  return { unified: shown ? "stop" : "tool-calls", raw }
+export function stepEnd(
+  shown: boolean,
+  raw: string,
+  rest: Pick<Extract<LanguageModelV3StreamPart, { type: "finish" }>, "usage" | "providerMetadata">,
+  profileId: string,
+): LanguageModelV3StreamPart[] {
+  const finish: LanguageModelV3StreamPart = { type: "finish", finishReason: { unified: "stop", raw }, ...rest }
+  if (shown) return [finish]
+  const id = `t_quiet_${randomUUID()}`
+  const providerMetadata = { [profileId]: { localStatus: true } }
+  return [
+    { type: "text-start", id, providerMetadata },
+    { type: "text-delta", id, delta: QUIET_TEXT, providerMetadata },
+    { type: "text-end", id, providerMetadata },
+    finish,
+  ]
+}
+
+/** OpenCode's own message after a step that showed nothing (see {@link stepEnd}): it tells a working agy nothing. */
+function isEmptyStepNudge(text: string): boolean {
+  return text.trim().startsWith("Your previous response had no visible output.")
 }
 
 function buildUsage(
@@ -750,6 +777,8 @@ function buildUsage(
     activeContextUsed !== undefined && asNum(activeContextUsed) && activeContextUsed > 0
       ? activeContextUsed
       : undefined
+  // OpenCode adds the output to the input for the context size; agy's `used` has it in already.
+  const inputUsed = contextUsed === undefined ? undefined : Math.max(1, contextUsed - (rawOutput ?? 0))
   const cached = (cacheRead ?? 0) + (cacheWrite ?? 0)
   // agy's counters are the turn's raw spend, summed over every model call in it. Measured
   // (agy 1.5.24): inputTokens is the uncached part, so a warm turn reads
@@ -768,10 +797,10 @@ function buildUsage(
   } else if (rawTotal !== undefined && rawOutput !== undefined) {
     total = Math.max(0, rawTotal - rawOutput)
     noCache = Math.max(0, total - cached)
-  } else if (contextUsed !== undefined) {
+  } else if (inputUsed !== undefined) {
     // Input cannot be derived from the prompt counters (missing, or cache counters only):
     // the context size is the only input figure there is.
-    total = contextUsed
+    total = inputUsed
   }
   // OpenCode reads inputTokens.total as the context size (context % and its compaction
   // trigger); the subscription is not billed through it. A multi-round turn's counters sum
@@ -784,12 +813,12 @@ function buildUsage(
     outCacheRead = cacheRead === undefined ? undefined : Math.min(cacheRead, total)
     outCacheWrite = cacheWrite === undefined ? undefined : Math.min(cacheWrite, total - (outCacheRead ?? 0))
     noCache = total - (outCacheRead ?? 0) - (outCacheWrite ?? 0)
-  } else if (total !== undefined && contextUsed !== undefined && total > contextUsed) {
-    const scale = contextUsed / total
+  } else if (total !== undefined && inputUsed !== undefined && total > inputUsed) {
+    const scale = inputUsed / total
     outCacheRead = cacheRead === undefined ? undefined : Math.floor(cacheRead * scale)
     outCacheWrite = cacheWrite === undefined ? undefined : Math.floor(cacheWrite * scale)
-    total = contextUsed
-    noCache = contextUsed - (outCacheRead ?? 0) - (outCacheWrite ?? 0)
+    total = inputUsed
+    noCache = inputUsed - (outCacheRead ?? 0) - (outCacheWrite ?? 0)
   }
   const text =
     rawOutput !== undefined ? Math.max(0, rawOutput - (reasoning ?? 0)) : undefined
@@ -3375,7 +3404,11 @@ export class SessionBridgeManager {
 
   private emitPart(turn: ActiveTurn, part: LanguageModelV3StreamPart): void {
     // Buffered output shows in the step that attaches next.
-    if (isVisiblePart(part)) turn.stepShown = true
+    if (isVisiblePart(part)) {
+      turn.stepShown = true
+      // Once what is being shown now is out.
+      if (turn.handOverDue?.size && turn.retryHandOver) queueMicrotask(turn.retryHandOver)
+    }
     if (turn.controller) {
       try {
         turn.controller.enqueue(part)
@@ -4369,16 +4402,14 @@ export class SessionBridgeManager {
     const stopReason = turn.promptResult?.stopReason
     // A step attached after a hand-over can hold only the turn's end: agy already finished.
     // (An answer that is empty on its own still gets OpenCode's nudge.)
-    const finishReason: LanguageModelV3FinishReason = stopReason === "max_tokens"
-      ? { unified: "length", raw: stopReason }
-      : pluginStop(turn.stepShown === true || turn.stepAfterSteer !== true, stopReason ?? "end_turn")
-
-    this.emitPart(turn, {
-      type: "finish",
-      finishReason,
+    const rest = {
       usage: buildUsage(turn.promptResult?.usage, s.lastContextUsed),
       providerMetadata: { [this.profileId]: { acp: true } },
-    })
+    }
+    const ending: LanguageModelV3StreamPart[] = stopReason === "max_tokens"
+      ? [{ type: "finish", finishReason: { unified: "length", raw: stopReason }, ...rest }]
+      : stepEnd(turn.stepShown === true || turn.stepAfterSteer !== true, stopReason ?? "end_turn", rest, this.profileId)
+    for (const part of ending) this.emitPart(turn, part)
 
     const ctrl = this.detachController(turn)
     try {
@@ -4395,12 +4426,8 @@ export class SessionBridgeManager {
     return new ReadableStream<LanguageModelV3StreamPart>({
       start: (controller) => {
         controller.enqueue({ type: "stream-start", warnings: [] })
-        controller.enqueue({
-          type: "finish",
-          finishReason: pluginStop(false, rawFinish),
-          usage: buildUsage(),
-          providerMetadata: { [this.profileId]: { localStatus: true } },
-        })
+        const rest = { usage: buildUsage(), providerMetadata: { [this.profileId]: { localStatus: true } } }
+        for (const part of stepEnd(false, rawFinish, rest, this.profileId)) controller.enqueue(part)
         controller.close()
       },
     })
@@ -4491,6 +4518,10 @@ export class SessionBridgeManager {
     if (isMoveToBackground(text)) return this.moveToBackground(s, turn, id)
     // A slash command (e.g. /compact) is a turn of its own for agy, never part of the running one.
     if (isSlashCommand(text)) return false
+    if (turn.compacting && id !== turn.userMessageId) {
+      this.requestDelivery(sessionID, id)
+      return false
+    }
     if (!turn.promptSent || turn.promptSettled || turn.compacting || turn.abortedOnApiError || !turn.watchPrompt) return false
     // OpenCode admits every message through its inbox, the one that started this turn too, and
     // its event can arrive after the turn started: agy already has that one.
@@ -4719,7 +4750,7 @@ export class SessionBridgeManager {
             controller.enqueue({ type: "text-delta", id: "t_side", delta: texts.join("\n\n") })
             controller.enqueue({ type: "text-end", id: "t_side", ...meta })
           }
-          controller.enqueue({ type: "finish", finishReason: pluginStop(texts.length > 0, texts.length ? "side_question" : "side_question_shown"), usage: buildUsage(), ...meta })
+          for (const part of stepEnd(texts.length > 0, texts.length ? "side_question" : "side_question_shown", { usage: buildUsage(), ...meta }, this.profileId)) controller.enqueue(part)
           controller.close()
         } catch {
           // Cancelled while waiting: nobody reads it any more.
@@ -4775,6 +4806,22 @@ export class SessionBridgeManager {
     await this.handleInterrupt(sessionID, "OpenCode finished without continuing the Antigravity turn.")
   }
 
+  /**
+   * A message sent into the running turn that only OpenCode can hand over (it has files, or agy is
+   * compacting): the step ends at its next good moment, and OpenCode's next request brings it
+   * (see admitNewInput).
+   */
+  requestDelivery(sessionID: string, id: string): void {
+    const s = this.sessions.get(sessionID)
+    const turn = s?.activeTurn
+    if (!s || !turn || !id || isEphemeralSession(sessionID) || turn.promptSettled || turn.abortedOnApiError) return
+    // This turn's own message, or one OpenCode delivered already (its event came late).
+    if (id === turn.userMessageId || s.steeredMessages?.has(id) || turn.deliveredSteers?.has(id)) return
+    ;(turn.awaitingDelivery ??= new Set()).add(id)
+    ;(turn.handOverDue ??= new Set()).add(id)
+    this.handOver(s, turn)
+  }
+
   /** The steered message was taken out of OpenCode's inbox: it won't be delivered (agy keeps it). */
   cancelSteer(sessionID: string, id: string): void {
     const turn = this.sessions.get(sessionID)?.activeTurn
@@ -4789,9 +4836,16 @@ export class SessionBridgeManager {
   steerDeliveryChanged(sessionID: string, id: string, delivery: string): void {
     const s = this.sessions.get(sessionID)
     const turn = s?.activeTurn
-    if (!s || !turn?.awaitingDelivery?.has(id)) return
-    if (delivery === "queue") turn.handOverDue?.delete(id)
-    else if (delivery === "steer") {
+    if (!s || !turn) return
+    if (!turn.awaitingDelivery?.has(id)) {
+      if (delivery === "steer") this.requestDelivery(sessionID, id)
+      return
+    }
+    if (delivery === "queue") {
+      turn.handOverDue?.delete(id)
+      // Not with agy yet (see requestDelivery): it gets its own turn.
+      if (!s.steeredMessages?.has(id)) turn.awaitingDelivery.delete(id)
+    } else if (delivery === "steer") {
       ;(turn.handOverDue ??= new Set()).add(id)
       this.handOver(s, turn)
     }
@@ -4800,20 +4854,20 @@ export class SessionBridgeManager {
   /**
    * Ends the current step for steered messages at its first safe boundary: no tool call open in
    * it (never between a tool's call and its result), no relayed call about to end it anyway. No
-   * deadline: agy already has the message, waiting only delays where it shows.
+   * deadline: the turn's end delivers the message otherwise (agy has one without files already).
    */
   private handOver(s: BridgeSession, turn: ActiveTurn): void {
-    if (!turn.handOverDue?.size || !turn.controller || s.activeTurn !== turn) return
+    if (!turn.handOverDue?.size || s.activeTurn !== turn) return
+    turn.retryHandOver ??= () => this.handOver(s, turn)
+    if (!turn.controller) return
     if (turn.compacting || turn.promptSettled || turn.abortedOnApiError) return
     if (turn.activeNativeTools.size || turn.pendingMcpCalls.size || turn.dispatchedCallIds.size) return
+    // A step that showed nothing yet isn't ended: it would leave an empty reply (see stepEnd).
+    if (!turn.stepShown) return
     turn.handOverDue.clear()
     this.closeOpenBlocks(turn)
-    this.emitPart(turn, {
-      type: "finish",
-      finishReason: pluginStop(turn.stepShown === true, "steer"),
-      usage: buildUsage(),
-      providerMetadata: { [this.profileId]: { acp: true } },
-    })
+    const rest = { usage: buildUsage(), providerMetadata: { [this.profileId]: { acp: true } } }
+    for (const part of stepEnd(true, "steer", rest, this.profileId)) this.emitPart(turn, part)
     turn.detachedForSteer = true
     const ctrl = this.detachController(turn)
     turn.stepAfterSteer = true
@@ -4867,8 +4921,13 @@ export class SessionBridgeManager {
     const fresh = prompt.slice(start + 1).filter((message) => {
       const id = tagged(message)
       return id !== undefined && (own >= 0 || !this.wasDelivered(s.sessionID, id)) && !s.steeredMessages?.has(id) && !turn.deliveredSteers?.has(id) && !isCheckpointMessage(message) &&
-        !isPluginUserText(plainMessageText(message))
+        !isPluginUserText(plainMessageText(message)) && !isEmptyStepNudge(plainMessageText(message))
     })
+    // OpenCode's nudge took the place of the messages the step was handed over for: they still need a boundary.
+    if (turn.awaitingDelivery?.size && prompt.slice(start + 1).some((message) => message.role === "user" && isEmptyStepNudge(plainMessageText(message)))) {
+      for (const id of turn.awaitingDelivery) (turn.handOverDue ??= new Set()).add(id)
+      this.handOver(s, turn)
+    }
     logTurnEvent("admit", { sessionID: s.sessionID, fresh: fresh.map((message) => tagged(message)!), after: prompt.length - start - 1, own: own >= 0, held: Boolean(turn.compacting) })
     if (fresh.length === 0) return
     if (turn.compacting) {
@@ -4906,10 +4965,31 @@ export class SessionBridgeManager {
     turn.watchPrompt(pending, tagged(fresh[fresh.length - 1]))
   }
 
-  /** A request delivering a steered message agy already has continues the running turn. */
+  /**
+   * A request delivering a message the running turn waits for continues that turn. So does whatever
+   * else OpenCode asks after a hand-over (its "no visible output" message): agy is still at work.
+   */
   private continuesSteeredTurn(turn: ActiveTurn, options: LanguageModelV3CallOptions): boolean {
-    if (turn.controller || !turn.awaitingDelivery?.size) return false
+    if (turn.controller) return false
+    if (turn.detachedForSteer) return true
+    if (!turn.awaitingDelivery?.size) return false
     return userMessageIds(options).some((id) => turn.awaitingDelivery!.has(id))
+  }
+
+  /** An OpenCode tool call just ended (the `execute.after` hook): kept for the turn that waits for it. */
+  captureToolResult(sessionID: string, event: any): void {
+    const turn = this.sessions.get(sessionID)?.activeTurn
+    if (!turn?.dispatchedCallIds.has(event?.id)) return
+    const { content, output } = event.result ?? {}
+    const value = content ?? output
+    turn.endedCalls.set(event.id, event.status === "completed"
+      ? {
+        isError: false,
+        text: Array.isArray(content)
+          ? content.map((part: any) => part?.type === "text" ? String(part.text) : part?.type === "file" && typeof part.uri === "string" ? `[Attachment URL: ${part.uri}]` : "[Attachment]").join("\n")
+          : typeof value === "string" ? value : value === undefined ? "" : JSON.stringify(value),
+      }
+      : { text: event.error?.message || "The OpenCode tool failed.", isError: true })
   }
 
   /** Remembers a prompt sent in a chat (the latest few): a compaction may keep it only as text. */
@@ -5501,7 +5581,11 @@ export class SessionBridgeManager {
             options.prompt,
             existingTurn.dispatchedCallIds,
           )
-          if (matchedResults.size > 0) {
+          // OpenCode asks only once every call of the step ended: results a compaction hid from this
+          // request are the ones kept as they ended.
+          if (matchedResults.size > 0 || [...existingTurn.dispatchedCallIds].every((id) => existingTurn.endedCalls.has(id))) {
+            for (const [id, result] of existingTurn.endedCalls) if (!matchedResults.has(id)) matchedResults.set(id, result)
+            existingTurn.endedCalls.clear()
             const stream = bridge.createBoundStream(s, existingTurn, options.abortSignal, (controller) => {
               while (existingTurn.bufferedParts.length > 0) {
                 controller.enqueue(existingTurn.bufferedParts.shift()!)
@@ -5948,6 +6032,7 @@ export class SessionBridgeManager {
           relayedUpdateIds: new Set(),
           pendingMcpCalls: new Map(),
           dispatchedCallIds: new Set(),
+          endedCalls: new Map(),
           promptSettled: false,
           userMessageId: latestUserMessageId(options),
         }

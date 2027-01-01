@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test"
+import { QUIET_TEXT } from "../src/session-bridge.js"
 import { resetSharedCatalogForTests } from "../src/session-bridge.js"
 const WAKE = "Antigravity reported on background work. Its follow-up is below."
 
@@ -49,7 +50,7 @@ describe("/bg: move a hung command out of the way", () => {
       // OpenCode delivers the /bg message afterwards: nothing more to show, nothing for agy.
       const delivered = await step(bridge, [user("run the tests", "msg_u1"), reply("Running the tests."), user("/bg", "msg_g1")])
       await delivered.done
-      expect(texts(delivered.parts)).toEqual([])
+      expect(texts(delivered.parts)).toEqual([QUIET_TEXT])
       expect(prompts).toHaveLength(2)
     } finally {
       await bridge.disposeAll()

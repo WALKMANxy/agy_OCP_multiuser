@@ -600,6 +600,13 @@ describe("delivery walk and persistence", () => {
     expect(text).toContain("<summary>")
     expect(text).toContain("[truncated]")
     expect(text.length).toBeLessThan(4_400)
+    // Recent messages too long by themselves: their end stays, and the summary's start.
+    const long = { ...checkpoint, content: [{ type: "text", text: checkpoint.content[0].text.replace("[Assistant]: done", `[Assistant]: ${"r".repeat(20_000)}`) }] }
+    const both = buildTextOnlyHandoffPromptBlocks([long, user("newest", "msg_new")] as any, { maxChars: 4_000 }).map((b: any) => b.text ?? "").join("")
+    expect(both).toContain("[User]: now rename the file")
+    expect(both.match(/old detail\./g)!.length).toBeGreaterThan(80)
+    expect(both.match(/r{9,}/)![0].length).toBeGreaterThan(1_500)
+    expect(both.length).toBeLessThan(4_400)
   })
 
   test("title: the wrapper is the outer tag, even when the first message quotes the other one", () => {

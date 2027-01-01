@@ -107,13 +107,14 @@ describe("turn usage", () => {
       totalTokens: 309_000,
     })
     // The summed 305k input would read as a context five times too large: OpenCode gets
-    // the 60k context, scaled from agy's counters (integers summing to it).
+    // the 60k context, scaled from agy's counters (integers summing to it). The output is in
+    // those 60k, and OpenCode adds it to the input: the input is what is left.
     const { total, noCache, cacheRead, cacheWrite } = usage.inputTokens
-    expect(total).toBe(60_000)
-    expect(cacheRead).toBe(57_049)
-    expect(cacheWrite).toBe(983)
-    expect(noCache).toBe(1_968)
-    expect(noCache + cacheRead + cacheWrite).toBe(60_000)
+    expect(total).toBe(56_000)
+    expect(cacheRead).toBe(53_245)
+    expect(cacheWrite).toBe(918)
+    expect(noCache).toBe(1_837)
+    expect(noCache + cacheRead + cacheWrite + usage.outputTokens.total).toBe(60_000)
     expect(usage.outputTokens.total).toBe(4_000)
     expect(usage.outputTokens.text).toBe(3_000)
     // The raw per-turn counters stay for reference.
@@ -219,7 +220,7 @@ describe("agy auto-compaction threshold", () => {
 describe("context-size fallback", () => {
   test("cache-only usage with zero cache reads falls back to the context size", async () => {
     const usage = await finishUsage(5_000, { cachedReadTokens: 0, outputTokens: 10 })
-    expect(usage.inputTokens).toEqual({ total: 5_000, noCache: 5_000, cacheRead: 0, cacheWrite: undefined })
+    expect(usage.inputTokens).toEqual({ total: 4_990, noCache: 4_990, cacheRead: 0, cacheWrite: undefined })
     expect(usage.raw).toMatchObject({ cachedReadTokens: 0, contextUsed: 5_000 })
   })
 

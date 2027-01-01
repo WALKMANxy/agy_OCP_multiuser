@@ -1073,15 +1073,19 @@ export function keptTailFromPrompts(
 
 /**
  * A checkpoint line cut to `room` characters (plus the marker). OpenCode's trailing recent context
- * is the newest part, the request still to be answered at its end: it is kept, from its end when it
- * alone is too long, and the summary before it is cut instead.
+ * is the newest part, the request still to be answered at its end: it is kept and the summary before
+ * it cut instead, down to 40% of the room. Then the recent context loses its start.
  */
 function clipCheckpointLine(line: string, room: number): string {
   const at = recentStart(line)
   if (at < 0) return `${line.slice(0, room)}${HANDOFF_TRUNCATION_MARKER}`
   const recent = line.slice(at)
-  if (recent.length >= room) return `${HANDOFF_TRUNCATION_MARKER}${line.slice(line.length - room)}`
-  return `${line.slice(0, room - recent.length)}${HANDOFF_TRUNCATION_MARKER}${recent}`
+  const forSummary = Math.min(at, Math.max(room - recent.length, Math.floor(room * 0.4)))
+  const summary = `${line.slice(0, forSummary)}${HANDOFF_TRUNCATION_MARKER}`
+  if (recent.length <= room - forSummary) return `${summary}${recent}`
+  // One marker is on top of the room; this is the second.
+  const forRecent = Math.max(0, room - forSummary - 1)
+  return `${summary}\n${recent.slice(recent.length - forRecent)}`
 }
 
 /**

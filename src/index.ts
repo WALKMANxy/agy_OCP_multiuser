@@ -342,6 +342,9 @@ export default Plugin.define({
           const reason = blockedSessionTool(String(event?.tool ?? ""))
           return reason ? Effect.fail(new Tool.Error({ message: reason })) : Effect.void
         }).pipe(Effect.catch(() => Effect.void)) as Effect.Effect<void>
+        yield* toolDomain.hook("execute.after", (event: any) => Effect.sync(() => {
+          for (const rt of runtimes.values()) rt.bridge.captureToolResult(String(event?.sessionID), event)
+        })).pipe(Effect.catch(() => Effect.void)) as Effect.Effect<void>
       }
 
       // Register unscoped AISDK hooks once during setup so dynamically added profiles
@@ -771,16 +774,18 @@ export default Plugin.define({
               // A deleted chat reaches every profile, open here or not: its stored data goes too.
               const targets = [...runtimes.values()].filter((rt) => evt.type === "session.deleted" || rt.bridge.hasSession(sid))
               if (targets.length === 0) return Effect.void
-              // Send now: a text-only message sent while a turn runs goes to agy at once (files,
-              // skills and agents wait for OpenCode's own delivery).
+              // Send now: a text-only message sent while a turn runs goes to agy at once. With files,
+              // skills or agents only OpenCode can hand it over: the turn's step ends soon for it.
               const inboxID = evt.data.inboxID
               if (evt.type === "session.inbox.enqueued") {
                 const item = evt.data.item
                 const payload = item?.payload
                 // A subagent's result or another session's message (synthetic) too: agy gets it
                 // mid-answer, as Claude Code would, not only once its whole answer ends.
-                if ((item?.type === "user" || item?.type === "synthetic") && item.delivery === "steer" && typeof payload?.text === "string" &&
-                    !payload.files?.length && !payload.skills?.length && !payload.agents?.length) {
+                if ((item?.type === "user" || item?.type === "synthetic") && item.delivery === "steer" && typeof payload?.text === "string") {
+                  if (payload.files?.length || payload.skills?.length || payload.agents?.length) {
+                    return Effect.sync(() => targets.forEach((rt) => rt.bridge.requestDelivery(sid, inboxID)))
+                  }
                   return Effect.sync(() => void targets.some((rt) => rt.bridge.steerSession(sid, inboxID, payload.text)))
                 }
                 return Effect.void
